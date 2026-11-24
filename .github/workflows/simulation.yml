@@ -1,0 +1,62 @@
+name: Simulation on Linux and Apple Silicon
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  simulation:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            architecture: x86_64
+            mujoco_gl: egl
+          - os: macos-15
+            architecture: arm64
+            mujoco_gl: cgl
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    env:
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MUJOCO_GL: ${{ matrix.mujoco_gl }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        with:
+          enable-cache: true
+      - name: Install Linux compiler and offscreen rendering libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y build-essential libegl1 libgl1 libgl1-mesa-dri
+      - name: Build simulator and native collision kernel
+        run: ./scripts/setup_sim.sh
+      - name: Confirm native architecture and binary imports
+        env:
+          EXPECTED_ARCH: ${{ matrix.architecture }}
+        run: |
+          .venv/bin/python -c "import os, platform; assert platform.machine() == os.environ['EXPECTED_ARCH']; import pinocchio, hppfcl, _hexfellow_collision_kernel, mujoco"
+      - name: Install optional wire-format test dependency
+        run: uv pip install --python .venv/bin/python 'hex-device==1.4.10'
+      - name: Runtime and controller tests
+        run: .venv/bin/python -m pytest tests -q
+      - name: Calibration tests in a separate process
+        run: .venv/bin/python -m pytest calibration/tests -q
+      - name: Shared controller smoke test with default process startup
+        run: .venv/bin/python scripts/smoke_sim.py --output runs/ci-default
+      - name: Shared controller smoke test with spawned processes
+        run: .venv/bin/python scripts/smoke_sim.py --start-method spawn --output runs/ci-spawn
+      - name: Preserve simulator diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: simulation-${{ matrix.os }}
+          path: |
+            runs/ci-default/*.json
+            runs/ci-spawn/*.json
+          if-no-files-found: ignore

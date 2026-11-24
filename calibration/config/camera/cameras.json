@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "board_config": "config/camera/charuco_87mm.json",
+  "base_frame": "maver_x4_asm_maver_x4_base_link",
+  "cameras": {
+    "head": {
+      "model": "ZED 2i",
+      "serial": "32701991",
+      "parent_frame": "maver_x4_asm_URDF_link_1",
+      "camera_frame": "zed_left_camera_frame_optical",
+      "kind": "eye_to_hand",
+      "candidate": "config/camera/zed_landmark_candidate_20260930.json",
+      "pose_plan": "config/camera/right_centered_candidates.json",
+      "worker": "calibration_camera_worker.py"
+    },
+    "right": {
+      "model": "RealSense D435i",
+      "serial": "243222074562",
+      "parent_frame": "maver_x4_asm_mount2",
+      "camera_frame": "realsense_243222074562_color_optical",
+      "kind": "eye_in_hand",
+      "mount": "fixed 33 degrees; outside right arm at default",
+      "pose_plan": "config/camera/realsense_d435i_right_fixed33_outside_plan.json",
+      "worker": "wrist_camera_worker.py",
+      "candidate": "config/camera/realsense_d435i_right_candidate_20261008.json",
+      "calibration_status": "candidate_requires_physical_validation",
+      "intrinsics": "config/camera/realsense_d435i_rgb_intrinsics_20261008.json",
+      "status": "Physical measured-FK fit saved; candidate requires independent validation"
+    },
+    "left": {
+      "model": "RealSense D405",
+      "serial": "230422271628",
+      "parent_frame": "maver_x4_asm_mount1",
+      "camera_frame": "realsense_230422271628_color_optical",
+      "kind": "eye_in_hand",
+      "pose_plan": "config/camera/realsense_d405_left_fixed32_plan.json",
+      "worker": "wrist_camera_worker.py",
+      "status": "Physical measured-FK fit saved; candidate requires independent validation",
+      "calibration_status": "candidate_requires_physical_validation",
+      "nominal_pose_plan": "config/camera/realsense_d405_left_fixed32_plan.json",
+      "intrinsics": "config/camera/realsense_d405_rgb_intrinsics_20261008.json",
+      "candidate": "config/camera/realsense_d405_left_candidate_20261008.json"
+    }
+  },
+  "parameter_snapshot": "config/camera/camera_parameters_20261008.json"
+}

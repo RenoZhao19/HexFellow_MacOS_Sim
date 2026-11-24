@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+*.egg-info/
+.pytest_cache/
+.venv/
+runs/
+configs/local/
+
+# Locally built native extension and build intermediates.
+*.so
+build/
