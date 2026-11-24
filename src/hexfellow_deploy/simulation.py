@@ -216,10 +216,26 @@ class SimulationPlant:
 
     def _run(self):
         try:
+            timestep = float(self.model.opt.timestep)
+            deadline = time.monotonic()
             while not self.stop_event.is_set():
-                started = time.monotonic()
+                # Keep an absolute schedule. Timed waits can wake several
+                # milliseconds late on macOS; restarting a relative 2-ms wait
+                # after every cycle would permanently slow the physical plant
+                # while the controller continues advancing its wall-clock
+                # references. Repay ordinary wakeup delay with full, unchanged
+                # MuJoCo steps, checking cancellation between every step.
+                lag = time.monotonic() - deadline
+                if lag > .1:
+                    raise RuntimeError(
+                        f'Simulation physics fell {lag:.3f}s behind wall time; '
+                        'stopping instead of replaying an unbounded backlog'
+                    )
                 self._cycle()
-                self.stop_event.wait(max(0., self.model.opt.timestep - (time.monotonic()-started)))
+                deadline += timestep
+                remaining = deadline - time.monotonic()
+                if remaining > 0.:
+                    self.stop_event.wait(remaining)
         except BaseException as error:
             self.error = f"{type(error).__name__}: {error}"
 

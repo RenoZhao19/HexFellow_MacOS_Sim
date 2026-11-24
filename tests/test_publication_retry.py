@@ -1,6 +1,6 @@
 """Exercise real DA semaphore contention without acquiring robot devices."""
 import json
-import threading
+from contextlib import ExitStack
 import time
 import uuid
 
@@ -31,23 +31,25 @@ def pending(frames):
 def test_real_shm_lock_delay_retries_exact_reference_without_advancing_ik():
     frames = ReferenceTopic('retry_'+uuid.uuid4().hex)
     frames.initialize()
-    locked = threading.Event()
-    def reader():
-        with frames._hold(None) as acquired:
-            assert acquired
-            locked.set()
-            time.sleep(.020)
-    thread = threading.Thread(target=reader)
-    thread.start()
     try:
-        assert locked.wait(1.)
-        proxy, frame, mit = pending(frames)
-        owner = ReferenceOwner()
-        solves = []
-        sequence, _ = owner.generate(lambda: solves.append(1))
-        waits = []
-        result = proxy.submit(sequence, frame['command'], mit, dict.fromkeys(JOINTS,0.), on_wait=waits.append)
-        assert result['retries'] > 0 and waits
+        # Release a real contended semaphore only after observing a failed
+        # publication. A sleeping test thread cannot promise to run before the
+        # production 100-ms deadline on a loaded runner, especially on macOS.
+        with ExitStack() as reader:
+            assert reader.enter_context(frames._hold(None))
+            proxy, frame, mit = pending(frames)
+            owner = ReferenceOwner()
+            solves = []
+            sequence, _ = owner.generate(lambda: solves.append(1))
+            waits = []
+
+            def release_after_retry(retries):
+                waits.append(retries)
+                reader.close()
+
+            result = proxy.submit(sequence, frame['command'], mit, dict.fromkeys(JOINTS,0.),
+                                  on_wait=release_after_retry)
+        assert result['retries'] == 1 and waits == [1]
         assert solves == [1] and owner.pending == sequence and owner.accepted == 0
         assert owner.generate(lambda: solves.append(2)) is None
         actual = frames.get(timeout=.01)
@@ -57,7 +59,6 @@ def test_real_shm_lock_delay_retries_exact_reference_without_advancing_ik():
         owner.acknowledge(Receipt(sequence, time.monotonic(), 'simulator_applied'))
         assert owner.pending is None and owner.accepted == sequence and solves == [1]
     finally:
-        thread.join(1.)
         frames.clean_up()
 
 

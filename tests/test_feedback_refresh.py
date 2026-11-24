@@ -1,5 +1,5 @@
 """Feedback lock contention must not feed stale cache into stateful PinkIK."""
-import threading
+from contextlib import ExitStack
 import time
 import uuid
 
@@ -33,39 +33,35 @@ def test_real_shm_busy_read_reproduces_stale_cache_then_refresh_recovers():
     topic = FeedbackTopic('feedback_retry_'+uuid.uuid4().hex)
     topic.initialize()
     proxy = proxy_for(topic)
-    locked, release = threading.Event(), threading.Event()
     published = []
-    def writer():
-        with topic._hold(None):
-            locked.set()
-            release.wait(1.)
-        fresh = row(time.monotonic())
-        published.append(fresh)
-        assert topic.put(fresh, timeout=.02)
-    thread = threading.Thread(target=writer)
-    thread.start()
     try:
-        assert locked.wait(1.)
-        old = proxy.read()
-        assert proxy.feedback_read['acquired'] is False
-        with pytest.raises(FeedbackAgeError):
-            validate_received(proxy.received_for(old), time.monotonic())
-        timer = threading.Timer(.012, release.set)
-        timer.start()
-        owner = ReferenceOwner()
-        solves = []
-        measured = proxy.read_for_control(timeout_s=.1, min_validity_s=.006)
+        # Synchronize the publication with the retry itself, rather than relying
+        # on a timer thread to run inside a real command/sensor health deadline.
+        with ExitStack() as writer:
+            assert writer.enter_context(topic._hold(None))
+            old = proxy.read()
+            assert proxy.feedback_read['acquired'] is False
+            with pytest.raises(FeedbackAgeError):
+                validate_received(proxy.received_for(old), time.monotonic())
+
+            def publish_after_retry(retries):
+                assert retries == 1
+                writer.close()
+                fresh = row(time.monotonic())
+                published.append(fresh)
+                assert topic.put(fresh, timeout=.02)
+
+            owner = ReferenceOwner()
+            solves = []
+            measured = proxy.read_for_control(timeout_s=.1, min_validity_s=.006,
+                                              on_wait=publish_after_retry)
         owner.generate(lambda: solves.append(measured))
-        thread.join(1.)
-        timer.join(1.)
-        assert proxy.feedback_refresh['retries'] > 0
+        assert proxy.feedback_refresh['retries'] == 1
         assert solves == [published[0]['measured']]
         assert measured['timestamp_s'] == published[0]['measured']['timestamp_s']
         assert proxy.received_for(measured) == published[0]['received']
         validate_received(proxy.received_for(measured), time.monotonic())
     finally:
-        release.set()
-        thread.join(1.)
         topic.clean_up()
 
 

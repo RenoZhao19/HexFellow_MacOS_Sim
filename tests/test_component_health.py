@@ -81,7 +81,12 @@ def test_component_failure_visible_without_blocking_control(monkeypatch, tmp_pat
         assert health.get(timeout=.01)['fault'] == snapshot['fault']
         assert json.loads((tmp_path/'component_health.json').read_text())['fault'] == snapshot['fault']
         before = control.ticks.value
-        time.sleep(.1)
+        # Verify progress, not that the OS schedules a fresh spawned worker
+        # within an arbitrary 100-ms sleep on a shared CI host.
+        deadline = time.monotonic()+5.
+        while control.ticks.value <= before and time.monotonic() < deadline:
+            manager._poll_health()
+            time.sleep(.01)
         assert control.ticks.value > before
         assert not control.stopping
         if behavior == 'exception':
