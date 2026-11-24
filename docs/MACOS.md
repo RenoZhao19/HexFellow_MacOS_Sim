@@ -141,6 +141,14 @@ checks. Consult the workflow's actual result for the selected commit. Native Mac
 UI input, camera output, performance and physical robot operation need their own
 validation; this guide does not claim those checks have passed.
 
+Some hosted macOS runners cannot provide the accelerated CGL pixel format
+requested by MuJoCo 3.10 (including 4x multisampling). The macOS CI job probes
+that context in a separate process. Only a confirmed `CGLChoosePixelFormat:
+invalid pixel format` skips the four calibration tests that render images;
+the job prints the reason. Other probe errors still fail, and a working context
+runs all four tests. Linux EGL CI and local Mac runs never use this exception.
+Those four skips do not verify native Mac camera rendering or the GUI.
+
 The project keeps its existing IK, feedback validation, actuator limits and
 explicit hardware authorization requirements. This port targets local simulation
 and development. Physical Hexfellow deployment and ZED/RealSense device SDKs are

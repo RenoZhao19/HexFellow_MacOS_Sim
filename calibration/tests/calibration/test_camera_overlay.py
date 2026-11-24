@@ -12,7 +12,7 @@ sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'tools/camera'))
 from validate_camera_overlay import camera_remap, inject_camera, mask_metrics, CAMERA
 
 
-def test_rendered_fiducials_match_pinhole_and_follow_lift(tmp_path):
+def test_rendered_fiducials_match_pinhole_and_follow_lift(tmp_path, offscreen_rendering):
     k=np.array([[420.,0,240.3],[0,390.,168.7],[0,0,1.]])
     x=np.eye(4);x[:3,:3]=Rotation.from_euler('xyz',[.2,-.3,.1]).as_matrix()
     x[:3,3]=[.02,-.04,.07]

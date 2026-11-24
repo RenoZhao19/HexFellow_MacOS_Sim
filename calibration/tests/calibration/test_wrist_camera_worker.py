@@ -90,7 +90,7 @@ def test_metadata_counter_wrap_preserves_small_exposure_difference():
     assert signed_counter_delta_us(3000, 2**32-5000) == 8000
 
 
-def test_simulation_camera_uses_offcentre_principal_point_and_unequal_focal_lengths(tmp_path):
+def test_simulation_camera_uses_offcentre_principal_point_and_unequal_focal_lengths(tmp_path, offscreen_rendering):
     import mujoco
     scene, points = camera_scene(tmp_path)
     k = np.array([[930., 0., 617.3], [0., 900., 389.7], [0., 0., 1.]])
@@ -111,7 +111,7 @@ def test_simulation_camera_uses_offcentre_principal_point_and_unequal_focal_leng
         camera.close()
 
 
-def test_simulation_worker_cli_first_capture_and_rejected_vision_continue(tmp_path):
+def test_simulation_worker_cli_first_capture_and_rejected_vision_continue(tmp_path, offscreen_rendering):
     """Exercise the actual process/JSON/image boundary, including timing merge."""
     scene, _ = camera_scene(tmp_path)
     directory = tmp_path/'camera-ipc'
@@ -163,7 +163,7 @@ def test_simulation_worker_cli_first_capture_and_rejected_vision_continue(tmp_pa
     assert process.returncode == 0, output
 
 
-def test_simulated_left_open_jaws_match_geometry_checker(tmp_path):
+def test_simulated_left_open_jaws_match_geometry_checker(tmp_path, offscreen_rendering):
     scene,_=camera_scene(tmp_path)
     tree=ET.parse(scene);world=tree.getroot().find('worldbody')
     for side in ('positive','negative'):

@@ -46,7 +46,11 @@ jobs:
       - name: Runtime and controller tests
         run: .venv/bin/python -m pytest tests -q
       - name: Calibration tests in a separate process
-        run: .venv/bin/python -m pytest calibration/tests -q
+        env:
+          # Only the exact unavailable CGL pixel format may skip four image tests.
+          # Linux and local Mac runs still require rendering.
+          HEXFELLOW_CI_ALLOW_UNAVAILABLE_CGL: ${{ runner.os == 'macOS' && '1' || '0' }}
+        run: .venv/bin/python -m pytest calibration/tests -q -ra
       - name: Shared controller smoke test with default process startup
         run: .venv/bin/python scripts/smoke_sim.py --output runs/ci-default
       - name: Shared controller smoke test with spawned processes
