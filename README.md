@@ -1,4 +1,4 @@
-# Hexfellow Deploy — macOS and Linux
+# HexFellow_MacOS_Sim
 
 Deployment runtime for the **Hexfellow Maver X4** mobile manipulator (swerve base, lift,
 two 7-DoF arms, GP80 grippers, ZED 2i head camera): robot model, IK, control stack and a
@@ -25,13 +25,15 @@ See [the validation record](docs/MACOS_VALIDATION.md) for results and limitation
 ARM64 terminal. **Ubuntu:** install `build-essential` and `uv`. The setup script
 installs Python 3.10 and the pinned simulation/native-build dependencies.
 
-If using the source ZIP, extract it and open Terminal in the extracted
-`hexfellow-deploy-106-macos` directory, then start with `./scripts/setup_sim.sh`
-below. The clone URL is the intended GitHub destination; publication is pending.
+If using a source ZIP, extract it and open Terminal in the project directory
+(the folder containing `README.md` and `pyproject.toml`), then start with
+`./scripts/setup_sim.sh` below. GitHub's **Code → Download ZIP** normally extracts
+as `HexFellow_MacOS_Sim-main`; an earlier download may have a different folder
+name. To clone this repository instead:
 
 ```bash
-git clone https://github.com/RenoZhao19/hexfellow-deploy-106-macos.git
-cd hexfellow-deploy-106-macos
+git clone https://github.com/RenoZhao19/HexFellow_MacOS_Sim.git
+cd HexFellow_MacOS_Sim
 ./scripts/setup_sim.sh
 
 # Check the actual controller and simulator without opening a window.

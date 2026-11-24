@@ -1,4 +1,4 @@
-# Run Hexfellow on an Apple Silicon Mac
+# Run HexFellow_MacOS_Sim on an Apple Silicon Mac
 
 This macOS adaptation updates the existing PinkIK controller's runtime, native collision kernel and MuJoCo
 simulator for native macOS. An M2 Max runs the ARM64 Python packages directly. The
@@ -28,23 +28,20 @@ the native M2 Max acceptance work still required.
    brew install uv
    ```
 
-4. If using the downloaded source ZIP, extract it, then enter its project directory
-   and run setup:
+4. Clone the repository and run setup:
 
    ```bash
-   cd hexfellow-deploy-106-macos
+   git clone https://github.com/RenoZhao19/HexFellow_MacOS_Sim.git
+   cd HexFellow_MacOS_Sim
    ./scripts/setup_sim.sh
    ```
 
-   The intended GitHub publication destination is
-   `RenoZhao19/hexfellow-deploy-106-macos`; it had not been created when this guide
-   was prepared. Once it is published, cloning is an alternative to the ZIP:
-
-   ```bash
-   git clone https://github.com/RenoZhao19/hexfellow-deploy-106-macos.git
-   cd hexfellow-deploy-106-macos
-   ./scripts/setup_sim.sh
-   ```
+   If you already cloned the repository or downloaded a source ZIP, use that
+   existing project folder instead. Open Terminal in the folder containing
+   `README.md` and `pyproject.toml`, then run `./scripts/setup_sim.sh`.
+   GitHub's **Code → Download ZIP** normally extracts as
+   `HexFellow_MacOS_Sim-main`; an earlier download may have a different folder
+   name. The GitHub repository name does not rename an existing local folder.
 
    Setup creates `.venv` with Python 3.10, installs pinned native ARM64 packages,
    and compiles `_hexfellow_collision_kernel`. It uses Eigen headers supplied by
