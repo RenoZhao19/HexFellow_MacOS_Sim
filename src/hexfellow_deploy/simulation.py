@@ -214,6 +214,10 @@ class SimulationPlant:
             self.model.actuator_biasprm[self.arm_ids,1] = -selected.kp
             self.model.actuator_biasprm[self.arm_ids,2] = -selected.kd
             self.data.ctrl[self.arm_ids] = selected.motor_input()
+            #########################################################################
+            # This remembers the target joint angles currently being sent to the motors.
+            self.next_q_cmd = selected.position.copy()
+            #########################################################################
             from hexfellow_deploy.robot.joints import LIFT
             self.lift_servo.target = command['joint_positions'][LIFT]
             self.have_reference = True
@@ -237,6 +241,23 @@ class SimulationPlant:
         self.mj.mj_forward(self.model, self.data)
         from hexfellow_deploy.sim.transport import check_numerics
         check_numerics(self.data)
+        #########################################################################
+        if self.next_q_cmd is not None:
+            self.next_steps += 1
+
+            # Because we want to record every multiple of stride step
+            # Ex: Stride could be 5 meaning record every 5 physical step
+            if self.next_steps % self.next_stride == 0:
+                # Now we record the snap shoot robot data
+                # Later we can save all the recording in the npz file using save() I wrote in recorder
+                self.next_recorder.record(
+                    time_s=float(self.data.time),
+                    q=self.data.qpos[self.next_qpos_indices],
+                    qdot=self.data.qvel[self.next_dof_indices],
+                    q_cmd=self.next_q_cmd,
+                    tau_motor=self.data.qfrc_actuator[self.next_dof_indices],
+                )
+        #########################################################################
         self.physics_audit.step(self.data)
         self.max_torque = np.maximum(self.max_torque, np.abs(self.data.actuator_force[self.arm_ids]))
         self.max_lift_speed = max(self.max_lift_speed, abs(float(self.data.qvel[self.lift_servo.dof])))
@@ -348,3 +369,8 @@ class SimulationPlant:
             maximum_observed_lift_speed_m_s=self.max_lift_speed,
             gravity_compensation='arm_MIT_feedforward_and_lift_inner_servo',
             lift_servo=self.lift_servo.metadata()), indent=2))
+        #####################################################################
+        # If the samples are not empty then we save it 
+        if self.next_recorder.samples:
+            self.next_recorder.save(self.next_output)
+        #####################################################################
