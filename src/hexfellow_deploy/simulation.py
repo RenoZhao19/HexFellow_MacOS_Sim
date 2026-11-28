@@ -146,6 +146,35 @@ class SimulationPlant:
         self.have_reference = False
         from hexfellow_deploy.sim.recording import SceneRecorder
         self.recorder = SceneRecorder(self.scene, output, video=False, sensors=False)
+
+        ###################### Importing Recorder and getting ready to record joints data #######################
+        from .next.recorder import Recorder
+        self.next_recorder = Recorder(self.arm_names)
+        self.next_output = Path(output) / "next_data.npz" # this / joins path since left side is a Path object
+
+        # MuJoCo stores positions and velocities in different arrays.
+        # Indicies of where the position of each joints are stored
+        self.next_qpos_indices = np.array(arm_qpos)
+
+        # Indicies of where the velocity of each joints are stored
+        self.next_dof_indices = np.array(arm_dofs)
+
+        self.next_q_cmd = None
+        self.next_steps = 0
+
+        # Record once every 0.01 seconds of simulated time: 100 Hz.
+        # dt is how fast the physics step updates (ex: 1 miliseconds, 2 miliseconds...)
+        dt = float(self.model.opt.timestep)
+        # Since we want to record 100 times every simulated seconds
+        # we can get how frequent we are recording (ex: dt = 2 miliseconds, next_stride = 5, record once every 5 step or record every 10 miliseconds)
+        # 1 sec = 1000 miliseconds so record every 10 miliseconds
+        self.next_stride = round(0.01 / dt)
+
+        if self.next_stride < 1 or not np.isclose(self.next_stride * dt, 0.01):
+            raise ValueError("100 Hz recording requires a compatible physics timestep")
+
+        ###################################################################################
+
         from .physics_audit import PhysicsAudit
         self.physics_audit = PhysicsAudit(self.model, self.data)
         self.max_torque = np.zeros(14)
