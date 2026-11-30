@@ -31,7 +31,7 @@ class Recorder:
         for name, values in {"q": q, "qdot": qdot, "q_cmd": q_cmd, "tau_motor": tau_motor}.items():
             array = np.array(values, dtype=float, copy=True)
             
-            # I'm checking each recorded data must only have 7 joints values
+            # I'm checking each recorded data must only have 14 joints values (left and right each 7)
             if array.shape != (len(self.joint_names),):
                 raise ValueError(f"{name}: expected one value per joint")
 
@@ -52,7 +52,7 @@ class Recorder:
         path.parent.mkdir(parents=True, exist_ok=True)
 
         # An dictionary that stores the every time step data for each item(q, qdot...)
-        # A (N, 7) matrix for everything except times_s
+        # A (N, 14) matrix for everything except times_s
         episode_data = {
             name: np.array([sample[name] for sample in self.samples]) for name in self.samples[0]
         }
