@@ -168,6 +168,7 @@ class SimulationPlant:
         # Since we want to record 100 times every simulated seconds
         # we can get how frequent we are recording (ex: dt = 2 miliseconds, next_stride = 5, record once every 5 step or record every 10 miliseconds)
         # 1 sec = 1000 miliseconds so record every 10 miliseconds
+        # Think like dt(timestep) * stride = how frequently I'm sampling
         self.next_stride = round(0.01 / dt)
 
         if self.next_stride < 1 or not np.isclose(self.next_stride * dt, 0.01):
@@ -247,6 +248,7 @@ class SimulationPlant:
 
             # Because we want to record every multiple of stride step
             # Ex: Stride could be 5 meaning record every 5 physical step
+            # If each physical step is 0.002 sec then recording at every 0.01 sec 100hz
             if self.next_steps % self.next_stride == 0:
                 # Now we record the snap shoot robot data
                 # Later we can save all the recording in the npz file using save() I wrote in recorder
