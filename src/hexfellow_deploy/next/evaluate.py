@@ -1,4 +1,4 @@
-"""Evaluate a frozen NEXT checkpoint on separate free-motion recordings.
+"""Evaluate a trained NEXT checkpoint with fixed weights on separate recordings.
 
 Run from the repository root with python -m hexfellow_deploy.next.evaluate.
 Nothing here trains weights, fits normalization, or controls a robot.
@@ -9,6 +9,7 @@ import argparse
 import csv
 import hashlib
 import json
+import re
 from datetime import datetime
 from pathlib import Path
 
@@ -86,8 +87,57 @@ def source_path(value):
     return path if path.is_absolute() else ROOT / path
 
 
+def dataset_records(checkpoint):
+    """Validate version-2 dataset identities, including sources that have moved."""
+    splits = checkpoint.get("dataset_splits")
+    if not isinstance(splits, dict):
+        raise ValueError("Version-2 checkpoint lacks dataset_splits.")
+    records, paths, hashes = [], set(), set()
+    for split in ("train", "validation"):
+        rows = splits.get(split)
+        if not isinstance(rows, list) or not rows:
+            raise ValueError(f"Checkpoint requires a nonempty {split} episode list.")
+        for row in rows:
+            if not isinstance(row, dict):
+                raise ValueError(f"Invalid {split} episode metadata.")
+            path, sha = row.get("path"), row.get("sha256")
+            if not isinstance(path, str) or not path or not Path(path).is_absolute():
+                raise ValueError("Saved episode paths must be absolute.")
+            if not isinstance(sha, str) or re.fullmatch(r"[0-9a-fA-F]{64}", sha) is None:
+                raise ValueError("Saved episode identities require a 64-digit SHA-256 digest.")
+            path, sha = Path(path).resolve(), sha.lower()
+            if path in paths or sha in hashes:
+                raise ValueError("Duplicate recording identity in training/validation metadata.")
+            paths.add(path)
+            hashes.add(sha)
+            records.append({"path": path, "sha256": sha, "split": split})
+    return records
+
+
 def resolve_training(checkpoint, override, names, dt, history, validation_override=None):
-    """Reconstruct the baseline from ONLY the rows used by our starter trainer."""
+    """Use a saved suite baseline, or reconstruct our legacy trainer's baseline."""
+    schema = checkpoint.get("schema_version", 1)
+    if schema == 2:
+        if override is not None or validation_override is not None:
+            raise ValueError("Version-2 checkpoints already store their baseline and dataset "
+                             "identities; omit --train-data and --validation-data.")
+        records = dataset_records(checkpoint)
+        raw_baseline = checkpoint.get("baseline_torque_nm")
+        if not isinstance(raw_baseline, torch.Tensor) or raw_baseline.is_complex():
+            raise ValueError("Checkpoint baseline_torque_nm must be a real tensor.")
+        baseline = raw_baseline.detach().cpu().to(torch.float64).numpy()
+        if baseline.shape != (len(names),) or not np.isfinite(baseline).all():
+            raise ValueError("Saved baseline must contain one finite torque per joint.")
+        description = checkpoint.get("baseline_source")
+        if not isinstance(description, str) or not description.strip():
+            raise ValueError("Checkpoint lacks a baseline_source description.")
+        excluded = [row["path"] for row in records if row["path"].is_file()]
+        info = {"source": "Saved checkpoint baseline", "split": description,
+                "training_episodes": len(checkpoint["dataset_splits"]["train"]),
+                "validation_episodes": len(checkpoint["dataset_splits"]["validation"])}
+        return baseline, excluded, info
+    if schema != 1:
+        raise ValueError(f"Unsupported checkpoint schema_version: {schema}")
     original = checkpoint.get("training_source")
     val_source = checkpoint.get("validation_source", "")
     if not original:
@@ -180,7 +230,7 @@ def plot_results(output, names, episodes, metrics):
                 ax.plot(times, ep["actual"][:, joint], color="#142d4e", lw=1.3,
                         label="Recorded actuator torque" if episode_index == 0 else None)
                 ax.plot(times, ep["predicted"][:, joint], color="#e97132", lw=1.1,
-                        linestyle="--", label="Frozen model" if episode_index == 0 else None)
+                        linestyle="--", label="Trained model (fixed weights)" if episode_index == 0 else None)
                 ax.set_ylabel(f"J{joint % 7 + 1}\nN·m")
                 ax.grid(alpha=0.18)
                 if episode_index:
@@ -200,9 +250,9 @@ def plot_results(output, names, episodes, metrics):
             ax.text(0.5, 0.5, "No samples above the movement threshold", ha="center")
             continue
         x = np.arange(len(names))
-        ax.bar(x - 0.2, item["rmse_nm"], width=0.4, color="#e97132", label="Frozen model")
+        ax.bar(x - 0.2, item["rmse_nm"], width=0.4, color="#e97132", label="Trained model (fixed weights)")
         ax.bar(x + 0.2, item["baseline_rmse_nm"], width=0.4, color="#8ea3b7",
-               label="Training-mean baseline")
+               label="Mean training torque")
         short_names = [f"{side}{joint}" for side in ("L", "R") for joint in range(1, 8)]
         ax.set_xticks(x, short_names)
         ax.set_ylabel("RMSE (N·m)")
@@ -229,6 +279,7 @@ def main():
     if args.batch_size < 1 or not np.isfinite(args.moving_threshold) or args.moving_threshold < 0:
         parser.error("Batch size must be positive and movement threshold finite and nonnegative.")
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
+    print("Checkpoint:", args.checkpoint.resolve())
     names, history = checkpoint["joint_names"], int(checkpoint["history"])
     dt = float(checkpoint["sample_interval_s"])
     if (checkpoint["feature_order"] != FEATURE_ORDER or checkpoint["target"] != "tau_motor"
@@ -247,6 +298,9 @@ def main():
     baseline, excluded, baseline_info = resolve_training(
         checkpoint, args.train_data, names, dt, history, args.validation_data)
     excluded_hashes = {digest(path) for path in excluded}
+    if checkpoint.get("schema_version", 1) == 2:
+        # File hashes still identify used episodes after moving or deleting sources.
+        excluded_hashes.update(row["sha256"] for row in dataset_records(checkpoint))
     episodes = []
     for path in paths:
         if path in excluded or digest(path) in excluded_hashes:
@@ -294,7 +348,7 @@ def main():
         item = metrics[key]
         if item:
             print(f"{key.capitalize():6s} RMSE: {item['pooled_rmse_nm']:.4f} Nm | "
-                  f"training-mean baseline: {item['pooled_baseline_rmse_nm']:.4f} Nm")
+                  f"mean-training-torque baseline: {item['pooled_baseline_rmse_nm']:.4f} Nm")
     print(f"Movement samples: {100*moving.mean():.1f}%")
     print("Plots and metrics:", output.resolve())
 
