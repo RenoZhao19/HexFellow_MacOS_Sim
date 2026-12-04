@@ -1,0 +1,246 @@
+"""Train the existing 14-joint NEXT model on complete, separate episodes.
+
+Uses train-only input normalization. Validation chooses the checkpoint; test
+recordings are never loaded here. The existing single-recording train.py can stay.
+"""
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import time
+from pathlib import Path
+
+import numpy as np
+import torch
+from torch.utils.data import ConcatDataset, DataLoader, Dataset
+
+from .evaluate import FEATURE_ORDER, collect_paths, digest, read_episode
+from .model import TorqueEstimator
+
+
+class WindowDataset(Dataset):
+    def __init__(self, episode, mean, scale, history=50, moving_threshold=0.02):
+        self.history = history
+        if len(episode["features"]) < history:
+            raise ValueError("Every episode must contain at least one complete history.")
+        self.features = torch.from_numpy(
+            ((episode["features"] - mean) / scale).astype(np.float32))
+        self.targets = torch.from_numpy(episode["torque"].astype(np.float32))
+        self.moving = torch.from_numpy(
+            np.max(np.abs(episode["qdot"]), axis=1) > moving_threshold)
+
+    def __len__(self):
+        return len(self.features) - self.history + 1
+
+    def __getitem__(self, index):
+        end = index + self.history
+        return self.features[index:end], self.targets[end-1], self.moving[end-1]
+
+
+def build_dataset(episodes, mean, scale, history, moving_threshold):
+    # Concatenate DATASETS, not raw rows: no window crosses an episode reset.
+    return ConcatDataset([WindowDataset(ep, mean, scale, history, moving_threshold)
+                          for ep in episodes])
+
+
+def fit_statistics(episodes, history):
+    """Call only on training episodes. The torque baseline uses final-row labels."""
+    rows = np.concatenate([ep["features"] for ep in episodes]).astype(np.float64)
+    mean = rows.mean(axis=0).astype(np.float32)
+    scale = rows.std(axis=0).astype(np.float32)
+    scale[scale < 1e-6] = 1.0
+    labels = np.concatenate([ep["torque"][history-1:] for ep in episodes]).astype(np.float64)
+    baseline = labels.mean(axis=0)
+    return mean, scale, baseline
+
+
+def manifest_info(source):
+    path = source / "manifest.json" if source.is_dir() else source
+    return json.loads(path.read_text()) if path.suffix == ".json" else {}
+
+
+def load_split(source, role, names=None, history=50, dt=0.01):
+    info = manifest_info(source)
+    if info.get("split_role", role) != role:
+        raise ValueError(f"The {role} source is marked {info['split_role']!r}.")
+    paths, audit = collect_paths(source)
+    if names is None:
+        with np.load(paths[0], allow_pickle=False) as data:
+            names = data["joint_names"].astype(str).tolist()
+    if len(names) != 14 or len(set(names)) != 14:
+        raise ValueError("Expected 14 distinct arm joints.")
+    episodes, records, hashes = [], [], set()
+    for path in paths:
+        sha = digest(path)
+        if sha in hashes:
+            raise ValueError(f"Duplicate episode contents within {role}: {path}")
+        hashes.add(sha)
+        ep = read_episode(path, names, dt)
+        if len(ep["features"]) < history:
+            raise ValueError(f"Episode too short: {path}")
+        episodes.append(ep)
+        records.append({"path": str(path.resolve()), "sha256": sha})
+    return episodes, records, names, audit
+
+
+def validate_split_separation(train_source, val_source, train_records, val_records):
+    train_info, val_info = manifest_info(train_source), manifest_info(val_source)
+    if (train_info.get("seed") is not None
+            and train_info.get("seed") == val_info.get("seed")):
+        raise ValueError("Use different collection seeds for training and validation; "
+                         "different durations with the same seed replay the same paths.")
+    paths = {r["path"] for r in train_records}
+    hashes = {r["sha256"] for r in train_records}
+    if any(r["path"] in paths or r["sha256"] in hashes for r in val_records):
+        raise ValueError("Training and validation share an episode or a copied recording.")
+
+
+def train_epoch(model, loader, optimizer):
+    model.train()
+    total_sse, total_values = 0.0, 0
+    for inputs, targets, _ in loader:
+        optimizer.zero_grad(set_to_none=True)
+        prediction = model(inputs)
+        loss = torch.nn.functional.mse_loss(prediction, targets)
+        if not torch.isfinite(loss):
+            raise ValueError("Training loss became nonfinite.")
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
+        optimizer.step()
+        total_sse += loss.item() * targets.numel()
+        total_values += targets.numel()
+    return (total_sse / total_values) ** 0.5
+
+
+def validate(model, loader, baseline):
+    model.eval()
+    sse, moving_sse, baseline_sse = (torch.zeros(14, dtype=torch.float64) for _ in range(3))
+    count = moving_count = 0
+    with torch.inference_mode():
+        for inputs, targets, moving in loader:
+            prediction = model(inputs)
+            if not torch.isfinite(prediction).all():
+                raise ValueError("Validation prediction became nonfinite.")
+            squared = (prediction.double() - targets.double()).square()
+            sse += squared.sum(dim=0)
+            baseline_sse += (torch.as_tensor(baseline) - targets.double()).square().sum(dim=0)
+            moving_sse += squared[moving].sum(dim=0)
+            count += len(targets)
+            moving_count += int(moving.sum())
+    return dict(rmse_nm=float(torch.sqrt(sse.sum() / (count * 14))),
+                moving_rmse_nm=float(torch.sqrt(moving_sse.sum() / (moving_count * 14)))
+                    if moving_count else None,
+                baseline_rmse_nm=float(torch.sqrt(baseline_sse.sum() / (count * 14))),
+                per_joint_rmse_nm=torch.sqrt(sse/count).tolist(),
+                windows=count, moving_windows=moving_count)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--train", type=Path, required=True, help="Training suite folder or manifest")
+    p.add_argument("--val", type=Path, required=True, help="Independent validation suite folder or manifest")
+    p.add_argument("--output", type=Path, required=True, help="New folder for best.pt and learning curves")
+    p.add_argument("--epochs", type=int, default=50)
+    p.add_argument("--batch-size", type=int, default=128)
+    p.add_argument("--learning-rate", type=float, default=1e-3)
+    p.add_argument("--patience", type=int, default=10)
+    p.add_argument("--threads", type=int, default=4, help="CPU threads; CPU training keeps Mac setup simple")
+    p.add_argument("--seed", type=int, default=0, help="Model initialization/shuffle seed, not collection seed")
+    args = p.parse_args()
+    if min(args.epochs, args.batch_size, args.patience, args.threads) < 1 or args.seed < 0:
+        p.error("Epochs, batch size, patience and threads must be positive; seed must be nonnegative.")
+    if not np.isfinite(args.learning_rate) or args.learning_rate <= 0:
+        p.error("Learning rate must be finite and positive.")
+    if args.output.exists():
+        p.error("Output exists; use a new folder to retain previous checkpoints.")
+    torch.set_num_threads(args.threads)
+    torch.manual_seed(args.seed)
+    history, dt, threshold = 50, 0.01, 0.02
+
+    train_episodes, train_records, names, train_audit = load_split(args.train, "train", history=history)
+    val_episodes, val_records, _, val_audit = load_split(args.val, "validation", names, history)
+    validate_split_separation(args.train, args.val, train_records, val_records)
+    mean, scale, baseline = fit_statistics(train_episodes, history)
+    training = build_dataset(train_episodes, mean, scale, history, threshold)
+    validation = build_dataset(val_episodes, mean, scale, history, threshold)
+    train_loader = DataLoader(training, batch_size=args.batch_size, shuffle=True, num_workers=0)
+    val_loader = DataLoader(validation, batch_size=args.batch_size, shuffle=False, num_workers=0)
+    model = TorqueEstimator(n_joints=14)  # A fresh model; no test results enter training.
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=1e-6)
+    args.output.mkdir(parents=True, exist_ok=False)
+    checkpoint_path = args.output / "best.pt"
+    print(f"Training: {len(train_episodes)} episodes, {len(training)} windows, {len(train_loader)} batches/epoch")
+    print(f"Validation: {len(val_episodes)} episodes, {len(validation)} windows")
+    print("Training on CPU; each epoch uses every training window.", flush=True)
+
+    initial = validate(model, val_loader, baseline)
+    print(f"Initial validation RMSE: {initial['rmse_nm']:.4f} Nm; "
+          f"mean-torque baseline: {initial['baseline_rmse_nm']:.4f} Nm", flush=True)
+    best, best_epoch, stale = float("inf"), 0, 0
+    records = []
+    with (args.output / "history.csv").open("w", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=["epoch", "train_rmse_nm", "val_rmse_nm",
+                                                  "val_moving_rmse_nm", "seconds"])
+        writer.writeheader()
+        for epoch in range(1, args.epochs + 1):
+            started = time.perf_counter()
+            train_rmse = train_epoch(model, train_loader, optimizer)
+            val = validate(model, val_loader, baseline)
+            row = dict(epoch=epoch, train_rmse_nm=train_rmse, val_rmse_nm=val["rmse_nm"],
+                       val_moving_rmse_nm=val["moving_rmse_nm"], seconds=time.perf_counter()-started)
+            records.append(row)
+            writer.writerow(row)
+            stream.flush()
+            improved = val["rmse_nm"] < best
+            if improved:
+                best, best_epoch, stale = val["rmse_nm"], epoch, 0
+                torch.save(dict(
+                    schema_version=2, model_state_dict=model.state_dict(), n_joints=14,
+                    joint_names=names, input_mean=torch.from_numpy(mean), input_scale=torch.from_numpy(scale),
+                    history=history, sample_interval_s=dt, feature_order=FEATURE_ORDER,
+                    target="tau_motor", target_units="Nm", epoch=epoch, val_mse=best**2,
+                    baseline_torque_nm=torch.from_numpy(baseline),
+                    baseline_source="Mean of training targets, excluding each episode's history warm-up",
+                    dataset_splits={"train": train_records, "validation": val_records},
+                    training_source=str(args.train.resolve()), validation_source=str(args.val.resolve()),
+                    validation_metrics=val, moving_threshold_rad_s=threshold,
+                    hyperparameters={"batch_size": args.batch_size, "learning_rate": args.learning_rate,
+                                     "seed": args.seed, "weight_decay": 1e-6},
+                ), checkpoint_path)
+            else:
+                stale += 1
+            moving_text = "n/a" if val["moving_rmse_nm"] is None else f"{val['moving_rmse_nm']:.4f}"
+            print(f"Epoch {epoch:03d} | train {train_rmse:.4f} | val {val['rmse_nm']:.4f} | "
+                  f"moving val {moving_text} Nm | {row['seconds']:.1f}s" + (" *best" if improved else ""),
+                  flush=True)
+            if epoch >= 10 and stale >= args.patience:
+                print("Early stopping: validation has not improved.")
+                break
+
+    summary = dict(best_epoch=best_epoch, best_val_rmse_nm=best, epochs_completed=len(records),
+                   training_episodes=len(train_episodes), validation_episodes=len(val_episodes),
+                   training_windows=len(training), validation_windows=len(validation),
+                   train_audit=train_audit, validation_audit=val_audit,
+                   initial_validation=initial, checkpoint=str(checkpoint_path.resolve()))
+    (args.output / "training_summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False)+"\n")
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    fig, ax = plt.subplots(figsize=(8, 4.5), layout="constrained")
+    for field, label in (("train_rmse_nm", "Training (dropout on)"), ("val_rmse_nm", "Validation"),
+                         ("val_moving_rmse_nm", "Validation during movement")):
+        ax.plot([r["epoch"] for r in records],
+                [np.nan if r[field] is None else r[field] for r in records], label=label)
+    ax.axvline(best_epoch, color="0.6", linestyle=":", label="Saved checkpoint")
+    ax.set(xlabel="Epoch", ylabel="RMSE (N·m)", title="NEXT training on separate simulated episodes")
+    ax.grid(alpha=0.2)
+    ax.legend()
+    fig.savefig(args.output / "learning_curve.png", dpi=180)
+    plt.close(fig)
+    print(f"Best validation RMSE: {best:.4f} Nm (epoch {best_epoch})")
+    print("Saved:", checkpoint_path.resolve())
+
+
+if __name__ == "__main__":
+    main()
