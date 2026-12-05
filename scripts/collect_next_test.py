@@ -110,6 +110,8 @@ def main():
     parser.add_argument("--duration-s", type=float, default=120.0,
                         help="Minimum accepted recorded simulation seconds, summed over episodes")
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--purpose", choices=("train", "validation", "test"), default="test",
+                        help="Record the intended split; use a different seed for each split")
     parser.add_argument("--speed-scale", type=float, default=1.0,
                         help="Multiplier for requested TCP speeds (default range 0.04–0.12 m/s)")
     parser.add_argument("--max-episodes", type=int, default=40,
@@ -132,6 +134,7 @@ def main():
         "schema_version": 1,
         "kind": "next_free_motion_test_suite",
         "seed": args.seed,
+        "split_role": args.purpose,
         "requested_duration_s": args.duration_s,
         "accepted_duration_s": 0.0,
         "duration_definition": "Sum of last-minus-first recorded timestamps for accepted episodes",
@@ -145,6 +148,7 @@ def main():
     for index in range(args.max_episodes):
         name = f"episode_{index:03d}"
         spec = make_spec(rng, index)
+        spec["purpose"] = f"NEXT {args.purpose} free-motion dataset"
         # Cycle slow, medium and faster requested motion; randomize within each band.
         low, high = [(0.04, 0.06), (0.07, 0.09), (0.10, 0.12)][index % 3]
         speed = float(rng.uniform(low, high) * args.speed_scale)
