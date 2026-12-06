@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Visible, simulation-only NEXT push test. Put this file in scripts/.
+"""Visible, simulation-only NEXT push and surface-contact tests. Put in scripts/.
 
 Run from the repository root:
   python scripts/next_push_demo.py --checkpoint runs/next_training_varied_v4/best.pt
+  python scripts/next_push_demo.py --checkpoint runs/next_training_varied_v4/best.pt --mode surface --auto --duration 46
 
 Open the printed local URL. Hold the push button, or run the automatic sequence.
 Ctrl-C saves the raw 100 Hz recording, metrics, and plots. No weights are trained.
@@ -11,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 from collections import deque
+from contextlib import nullcontext
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
@@ -35,7 +37,8 @@ if (ROOT / "src/hexfellow_deploy").is_dir():
 
 class Shared:
     """HTTP threads exchange plain data; only the main thread touches physics."""
-    def __init__(self):
+    def __init__(self, mode="push"):
+        self.mode = mode
         self.lock = threading.Lock()
         self.command = None
         self.serial = 0
@@ -47,8 +50,12 @@ class Shared:
         if not isinstance(value, dict):
             raise ValueError("Command must be an object")
         action = value.get("action")
-        if action not in ("push", "stop", "auto"):
+        if action not in ("push", "stop", "auto", "surface"):
             raise ValueError("Unknown action")
+        if action == "surface" and self.mode != "surface":
+            raise ValueError("Start the script with --mode surface for table contact")
+        if action in ("push", "auto") and self.mode == "surface":
+            raise ValueError("Use Run surface sequence in surface mode")
         normalized = {"action": action}
         if action == "push":
             arm, axis = value.get("arm"), value.get("axis")
@@ -210,6 +217,47 @@ class ForceProgram:
         return self.arm, self.force.copy()
 
 
+class SurfaceProgram:
+    """Predeclared motion commands only; no truth or learned-torque feedback."""
+    def __init__(self, shared, surface, start, automatic=False):
+        self.shared, self.surface, self.start = shared, surface, start
+        self.started = 0. if automatic else None
+        self.retract_started = None
+        self.retract_from = None
+        self.last_serial = 0
+        self.phase = "Surface: ready"
+        self.latest = {side: pose.copy() for side, pose in start.items()}
+
+    def sample(self, now):
+        with self.shared.lock:
+            incoming = self.shared.command
+        if incoming is not None and incoming[0] != self.last_serial:
+            self.last_serial, _, command = incoming
+            if command["action"] == "stop" and (self.started is not None or self.retract_started is not None):
+                self.retract_from = {side: pose.copy() for side, pose in self.latest.items()}
+                self.retract_started, self.started = now, None
+            elif command["action"] == "surface" and self.started is None and self.retract_started is None:
+                self.started = now
+        target = {side: pose.copy() for side, pose in self.start.items()}
+        if self.retract_started is not None:
+            u = min(1., max(0., (now-self.retract_started)/3.))
+            blend = 10*u**3-15*u**4+6*u**5
+            for side in target:
+                target[side].translation[:] = ((1.-blend)*self.retract_from[side].translation
+                                               +blend*self.start[side].translation)
+            self.phase = "Surface: cancel / retract"
+            if u >= 1.:
+                self.retract_started = None
+                self.phase = "Surface: stopped / retracted"
+        elif self.started is not None:
+            target, self.phase = self.surface.targets(now, self.start, self.started)
+            if now-self.started >= self.surface.DURATION_S:
+                self.started = None
+                self.phase = "Surface: complete"
+        self.latest = target
+        return target
+
+
 def render_worker(model_path, snapshots, frames, stopped, fps):
     """Own OpenGL on this process's main thread; never block the physics loop.
 
@@ -242,14 +290,14 @@ def render_worker(model_path, snapshots, frames, stopped, fps):
             except Empty:
                 pass
             started = time.monotonic()
-            qpos, qvel, force, arm, timestamp = snapshot
+            qpos, qvel, force, arm, timestamp, *extra = snapshot
             data.qpos[:], data.qvel[:], data.time = qpos, qvel, timestamp
             mujoco.mj_forward(model, data)
             renderer.update_scene(data, camera=camera)
             renderer.scene.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = False
             renderer.scene.flags[mujoco.mjtRndFlag.mjRND_REFLECTION] = False
             if np.linalg.norm(force) > .01 and renderer.scene.ngeom < renderer.scene.maxgeom:
-                point = data.site(arm+"_tcp").xpos.copy()
+                point = extra[0] if extra else data.site(arm+"_tcp").xpos.copy()
                 geom = renderer.scene.geoms[renderer.scene.ngeom]
                 mujoco.mjv_initGeom(geom, mujoco.mjtGeom.mjGEOM_ARROW, np.zeros(3),
                     np.zeros(3), np.eye(3).ravel(), np.array([1., .48, .12, 1.], dtype=np.float32))
@@ -277,12 +325,17 @@ def save_results(output, rows, estimator, audit, failure, args):
     arrays = {name: np.asarray([row[name] for row in rows]) for name in rows[0]} if rows else {}
     summary = {"checkpoint": str(estimator.checkpoint_path), "checkpoint_epoch": estimator.checkpoint_epoch,
         "failure": failure, "samples": len(rows), "joint_names": estimator.joint_names,
-        "sign_convention": "Arrow: force ON robot. Plots: reaction = -J^T F, estimate = tau_motor - predicted_free.",
-        "truth_scope": "Only the scripted/manual Cartesian TCP push; other contacts flagged separately.",
-        "timing": "100 Hz post-step recorder; truth is exact generalized force held over final 2 ms physics step.",
+        "sign_convention": "Arrow: force ON robot. Plots: negative generalized external torque, estimate = tau_motor - predicted_free.",
+        "truth_scope": ("Actual MuJoCo table/tool-pad contact wrenches projected at their contact points; unrelated contacts flagged separately."
+            if args.mode == "surface" else "Only the scripted/manual Cartesian TCP push; other contacts flagged separately."),
+        "timing": ("100 Hz synchronized post-step state, actuator torque and solved contact wrench after mj_forward."
+            if args.mode == "surface" else "100 Hz post-step recorder; truth is exact generalized force held over final 2 ms physics step."),
         "controller": "Existing MIT/IK position controller; estimator is read-only and never drives feedback.",
         "model_inputs": ["q", "qdot", "q_cmd_minus_q"], "arguments": vars(args)}
     if rows:
+        for source, name in (("tau_truth_reaction", "tau_truth_norm_per_arm"),
+                             ("tau_estimated_reaction", "tau_estimated_norm_per_arm")):
+            arrays[name] = np.linalg.norm(arrays[source].reshape(-1, 2, 7), axis=2)
         with (output/"push_data.npz").open("xb") as stream:
             np.savez_compressed(stream, joint_names=np.array(estimator.joint_names), **arrays)
         summary["metrics_raw"] = push_metrics(arrays["time_s"], arrays["tau_truth_reaction"],
@@ -293,6 +346,15 @@ def save_results(output, rows, estimator, audit, failure, args):
         summary["metrics_without_contact_or_saturation"] = push_metrics(arrays["time_s"],
             arrays["tau_truth_reaction"], clean, arrays["force_world"], arrays["push_arm"])
         summary["flagged_rows"] = int(invalid.sum())
+        norm_rows = (arrays["time_s"] >= 2.) & np.isfinite(clean).all(axis=1)
+        norm_difference = arrays["tau_estimated_norm_per_arm"]-arrays["tau_truth_norm_per_arm"]
+        summary["torque_norm"] = dict(units="Nm", definition="L2 norm of seven joint torques per arm; no rescaling or normalization; not Cartesian force.",
+            samples=int(norm_rows.sum()), arm_order=["left", "right"],
+            rmse_per_arm_nm=(np.sqrt(np.mean(norm_difference[norm_rows]**2, axis=0)).tolist() if np.any(norm_rows) else [None, None]))
+        if "surface_contact_count" in arrays:
+            summary["surface_contact"] = dict(samples=int(np.count_nonzero(arrays["surface_contact_count"])),
+                peak_resultant_force_n=float(np.max(np.linalg.norm(arrays["surface_force_world"], axis=1))),
+                injected_force_max_n=float(np.max(np.linalg.norm(arrays["injected_force_world"], axis=1))))
         summary["maximum_base_displacement_x_y_yaw"] = np.max(np.abs(arrays["base_displacement"]), axis=0).tolist()
         summary["maximum_jacobian_projection_difference_nm"] = float(np.max(arrays["projection_error"]))
         summary["median_inference_ms"] = float(np.median(arrays["inference_ms"][arrays["inference_ms"] > 0])) if np.any(arrays["inference_ms"] > 0) else None
@@ -315,16 +377,29 @@ def save_results(output, rows, estimator, audit, failure, args):
             for side, offset in (("left", 0), ("right", 7)):
                 fig, axes = plt.subplots(7, 1, figsize=(14, 12), sharex=True)
                 for j, ax in enumerate(axes):
-                    ax.plot(arrays["time_s"], arrays["tau_truth_reaction"][:, j+offset], color="#159a99", lw=1.5, label="MuJoCo reaction (-J^T F)")
+                    ax.plot(arrays["time_s"], arrays["tau_truth_reaction"][:, j+offset], color="#159a99", lw=1.5, label="MuJoCo external reaction torque")
                     ax.plot(arrays["time_s"], arrays["tau_estimated_reaction"][:, j+offset], color="#e58537", lw=1., label="NEXT residual (motor - predicted free)")
                     ax.set_ylabel(f"{side[0].upper()}{j+1}\nNm")
                     ax.grid(alpha=.2)
                 axes[0].legend(loc="upper right", fontsize=9)
                 axes[-1].set_xlabel("Simulation time (s)")
-                fig.suptitle(f"{side.capitalize()} arm — known TCP pushes, unchanged checkpoint")
+                fig.suptitle(f"{side.capitalize()} arm — {'physical table contact' if args.mode == 'surface' else 'known TCP pushes'}, unchanged checkpoint")
                 fig.tight_layout()
                 fig.savefig(output/f"{side}_push_torque.png", dpi=160)
                 plt.close(fig)
+            fig, axes = plt.subplots(2, 1, figsize=(13, 7), sharex=True)
+            for i, side in enumerate(("Left", "Right")):
+                axes[i].plot(arrays["time_s"], arrays["tau_truth_norm_per_arm"][:, i], color="#159a99", label="MuJoCo torque magnitude")
+                axes[i].plot(arrays["time_s"], arrays["tau_estimated_norm_per_arm"][:, i], color="#e58537", label="Estimated torque magnitude")
+                axes[i].set_ylabel(f"{side} arm ||tau||2 (Nm)")
+                axes[i].grid(alpha=.2)
+                axes[i].set_ylim(bottom=0)
+            axes[0].legend()
+            axes[-1].set_xlabel("Simulation time (s)")
+            fig.suptitle("Joint-torque magnitude — seven joints per arm, same scale, no rescaling")
+            fig.tight_layout()
+            fig.savefig(output/"torque_magnitude.png", dpi=160)
+            plt.close(fig)
         except ImportError:
             print("Matplotlib missing: raw data and summary saved; static PNG plots skipped.", flush=True)
     return summary
@@ -481,12 +556,190 @@ def push_metrics(time_s, truth_reaction, predicted_external, force_world,
         result.update(pushed_arm=summarize(applied, selected), other_arm=summarize(applied, ~selected))
     return result
 
+"""Standalone evaluator helpers for a real MuJoCo TCP-pad/table experiment.
+
+The small pad is an explicit collision proxy, not a force source. All contact
+forces come from MuJoCo's solver. No value in this module is a model input.
+"""
+from contextlib import contextmanager
+
+
+class SurfaceContact:
+    TABLE = "next_surface_tabletop"
+    PAD = "next_surface_contact_pad"
+    BODY = "next_surface_table"
+    DURATION_S = 36.
+
+    def __init__(self, arm="right", gap_m=.025, radius_m=.025):
+        if arm not in ("left", "right"):
+            raise ValueError("Surface arm must be left or right")
+        self.arm, self.gap_m, self.radius_m = arm, float(gap_m), float(radius_m)
+        if not .005 <= self.gap_m <= .05 or not .01 <= self.radius_m <= .05:
+            raise ValueError("Invalid contact-pad geometry")
+        self.metadata = None
+
+    @contextmanager
+    def builder(self):
+        """Decorate this one scene build, before MIT configuration and logging.
+
+        Call only on the main thread while no other scene is being constructed.
+        Restores the original builder immediately, including if construction fails.
+        """
+        import hexfellow_deploy.sim.scene as scene_module
+        original = scene_module.build_scene
+        def decorated(config, output):
+            return self._add_geometry(original(config, output))
+        scene_module.build_scene = decorated
+        try:
+            yield
+        finally:
+            scene_module.build_scene = original
+
+    def _add_geometry(self, scene):
+        import xml.etree.ElementTree as ET
+        import numpy as np
+        import mujoco
+        old_model, old_data = scene.model, scene.data
+        site = old_model.site(self.arm+"_tcp")
+        body_name = old_model.body(int(old_model.site_bodyid[site.id])).name
+        tcp = old_data.site_xpos[site.id].copy()
+        root = ET.parse(scene.xml_path).getroot()
+        body = root.find(f"./worldbody//body[@name='{body_name}']")
+        if body is None:
+            raise ValueError("Could not locate TCP parent body in scene XML")
+        def values(x):
+            return " ".join(format(float(v), ".17g") for v in x)
+        ET.SubElement(body, "geom", name=self.PAD, type="sphere", size=str(self.radius_m),
+            pos=values(old_model.site_pos[site.id]), mass="0", contype="0", conaffinity="0",
+            rgba="0.15 0.75 0.8 1", group="0")
+        top = float(tcp[2]-self.radius_m-self.gap_m)
+        table = ET.SubElement(root.find("worldbody"), "body", name=self.BODY,
+            pos=values([tcp[0]+.06, tcp[1], 0.]))
+        ET.SubElement(table, "geom", name=self.TABLE, type="box", size=".22 .21 .02",
+            pos=values([0., 0., top-.02]), contype="0", conaffinity="0",
+            rgba="0.43 0.51 0.59 1", group="0")
+        # Visible supports are noncolliding, keeping this a deliberately isolated
+        # hand/surface experiment rather than untested whole-body obstacle motion.
+        half_leg = max(.01, (top-.04)/2)
+        for i, (x, y) in enumerate(((-.18, -.17), (-.18, .17), (.18, -.17), (.18, .17))):
+            ET.SubElement(table, "geom", name=f"next_surface_leg_{i}", type="box",
+                size=values([.018, .018, half_leg]), pos=values([x, y, half_leg]),
+                contype="0", conaffinity="0", rgba=".22 .28 .34 1", group="0")
+        contact = root.find("contact")
+        if contact is None:
+            contact = ET.SubElement(root, "contact")
+        ET.SubElement(contact, "pair", name="next_surface_pad_pair", geom1=self.PAD,
+            geom2=self.TABLE, condim="6", friction=".6 .6 .005 .0001 .0001",
+            solref=".02 1", solimp=".9 .95 .001", margin="0", gap="0")
+        ET.indent(root, space="  ")
+        scene.xml_path.write_text(ET.tostring(root, encoding="unicode")+"\n")
+        model = mujoco.MjModel.from_xml_path(str(scene.xml_path))
+        data = mujoco.MjData(model)
+        if (model.nq, model.nv, model.nu) != (old_model.nq, old_model.nv, old_model.nu):
+            raise ValueError("Contact scene must preserve all original robot coordinates and actuators")
+        mujoco.mj_resetDataKeyframe(model, data, model.key("initial").id)
+        data.qpos[:], data.qvel[:], data.ctrl[:] = old_data.qpos, old_data.qvel, old_data.ctrl
+        mujoco.mj_forward(model, data)
+        scene.model, scene.data = model, data
+        self.metadata = dict(mode="table", arm=self.arm, initial_tcp_world_m=tcp.tolist(),
+            tabletop_z_m=top, pad_radius_m=self.radius_m, initial_gap_m=self.gap_m,
+            press_depths_m=[.004, .007], duration_s=self.DURATION_S,
+            geometry="Visible massless spherical TCP collision pad, static tabletop; explicit pad/table collision pair only.",
+            truth="Solver contact force and moment transformed to world at actual contact position, mapped to joints; no injected wrench.")
+        return scene
+
+    def targets(self, simulation_time, start, start_time=0.):
+        """Fixed predeclared approach/hold/retract trajectory; no force feedback."""
+        elapsed = max(0., float(simulation_time)-float(start_time))
+        target = {side: pose.copy() for side, pose in start.items()}
+        distance = 0.
+        phase = "Surface: baseline"
+        if 4. <= elapsed < self.DURATION_S:
+            slot = min(1, int((elapsed-4.)//16.))
+            local = elapsed-4.-16.*slot
+            full_depth = self.gap_m+(.004 if slot == 0 else .007)
+            if local < 4.:
+                u = local/4.
+                distance = full_depth*(10*u**3-15*u**4+6*u**5)
+                phase = "Surface: approach"
+            elif local < 8.:
+                distance = full_depth
+                phase = "Surface: press"
+            elif local < 12.:
+                u = (local-8.)/4.
+                distance = full_depth*(1.-(10*u**3-15*u**4+6*u**5))
+                phase = "Surface: retract"
+            else:
+                phase = "Surface: recovery"
+        elif elapsed >= self.DURATION_S:
+            phase = "Surface: complete"
+        target[self.arm].translation[2] -= distance
+        return target, phase
+
+    def read(self, model, data):
+        """Return actual contact wrench projection, preserving signed directions.
+
+        mj_contactForce is force/torque ON geom2 expressed in contact coordinates.
+        Contact.frame rows are contact axes in world coordinates, so frame.T
+        rotates the wrench to world. Flip it if the robot pad is geom1.
+        """
+        import numpy as np
+        import mujoco
+        table_id, pad_id = model.geom(self.TABLE).id, model.geom(self.PAD).id
+        robot_body = int(model.geom_bodyid[pad_id])
+        generalized = np.zeros(model.nv)
+        force = np.zeros(3)
+        torque_at_tcp = np.zeros(3)
+        point_sum = np.zeros(3)
+        point_weight = 0.
+        selected = []
+        other_contacts = 0
+        min_distance = 0.
+        contact_constraint_weights = np.zeros(data.nefc)
+        for i in range(data.ncon):
+            c = data.contact[i]
+            if c.efc_address < 0:
+                continue
+            ids = {int(c.geom1), int(c.geom2)}
+            if ids != {table_id, pad_id}:
+                other_contacts += 1
+                continue
+            wrench = np.zeros(6)
+            mujoco.mj_contactForce(model, data, i, wrench)
+            rotate = c.frame.reshape(3, 3).T
+            sign = 1. if int(c.geom2) == pad_id else -1.
+            f, moment = sign*(rotate@wrench[:3]), sign*(rotate@wrench[3:])
+            point = c.pos.copy()
+            mujoco.mj_applyFT(model, data, f, moment, point, robot_body, generalized)
+            force += f
+            tcp = data.site(self.arm+"_tcp").xpos
+            torque_at_tcp += moment+np.cross(point-tcp, f)
+            weight = float(np.linalg.norm(f))
+            point_sum += weight*point
+            point_weight += weight
+            min_distance = min(min_distance, float(c.dist))
+            selected.append(i)
+            count = (1 if c.dim == 1 else 2*(int(c.dim)-1)) if int(model.opt.cone) == int(mujoco.mjtCone.mjCONE_PYRAMIDAL) else int(c.dim)
+            address = int(c.efc_address)
+            contact_constraint_weights[address:address+count] = data.efc_force[address:address+count]
+        point = point_sum/point_weight if point_weight else data.site(self.arm+"_tcp").xpos.copy()
+        constraint_projection = np.zeros(model.nv)
+        if data.nefc:
+            mujoco.mj_mulJacTVec(model, data, constraint_projection, contact_constraint_weights)
+        projection_error = float(np.max(np.abs(generalized-constraint_projection)))
+        return dict(generalized_on_robot=generalized, force_world=force,
+            torque_world_at_tcp=torque_at_tcp, contact_point_world=point,
+            contact_count=len(selected), contact_ids=selected, other_contacts=other_contacts,
+            minimum_distance_m=min_distance, timestamp_s=float(data.time),
+            generalized_from_constraint_rows=constraint_projection,
+            contact_projection_error=projection_error)
+
 DASHBOARD_HTML = r"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>NEXT · MuJoCo push test</title>
+  <title>NEXT · MuJoCo contact test</title>
   <style>
     :root{color-scheme:dark;--bg:#0b1017;--panel:#111923;--panel2:#16212d;--border:#273542;--text:#edf3f7;--muted:#91a4b4;--cyan:#5cd4d0;--orange:#ffad68;--red:#ff7e86;--green:#8bdfaf}
     *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}button,input,select{font:inherit}button,select{color:var(--text)}button{cursor:pointer}button:disabled{cursor:not-allowed;opacity:.45}button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--cyan);outline-offset:3px}header,main,.metrics,footer{max-width:1600px;margin:auto}header{padding:24px 28px 18px;display:flex;justify-content:space-between;gap:24px;align-items:center}.eyebrow{font-size:11px;font-weight:700;letter-spacing:.16em;color:var(--cyan);text-transform:uppercase}h1{font-size:25px;letter-spacing:-.6px;margin:3px 0 2px;font-weight:650}p{margin:0}.subtle{color:var(--muted);font-size:12px}.status-pill{display:flex;align-items:center;gap:8px;white-space:nowrap;border:1px solid var(--border);padding:8px 12px;border-radius:30px;font-size:12px}.dot{height:7px;width:7px;background:#b29460;border-radius:100%}.status-pill.live .dot{background:var(--green);box-shadow:0 0 12px #8bdfaf55}.status-pill.bad .dot{background:var(--red)}
@@ -496,12 +749,13 @@ DASHBOARD_HTML = r"""<!doctype html>
     .graph-head{padding-bottom:9px}.segmented{display:flex;background:#0a1119;border:1px solid var(--border);border-radius:7px;padding:3px;gap:3px}.segmented button{border:0;border-radius:4px;padding:5px 12px;background:transparent;font-size:11px;color:var(--muted)}.segmented button.active{background:#293c4b;color:var(--text)}.legend{display:flex;gap:17px;flex-wrap:wrap;padding:0 17px 9px;font-size:11px;color:var(--muted)}.legend span{display:inline-flex;align-items:center;gap:6px}.line{display:inline-block;width:19px;height:2px;background:var(--cyan)}.line.orange{background:var(--orange)}.formula{padding:0 17px 12px;font-size:11px;color:var(--muted)}.chart-wrap{position:relative;border-top:1px solid var(--border);padding:5px 9px 0}canvas{display:block;width:100%;height:560px}.chart-hint{display:flex;justify-content:space-between;gap:10px;padding:7px 17px 13px;font-size:10px;color:var(--muted)}.warning-strip{margin:12px 16px 0;padding:8px 10px;border-radius:6px;background:#332129;color:#ffa0a6;font-size:11px;display:none}.warning-strip.visible{display:block}.tooltip{display:none;position:absolute;z-index:3;pointer-events:none;background:#071018f2;border:1px solid #425462;border-radius:6px;padding:8px 10px;font-size:11px;min-width:170px;box-shadow:0 8px 24px #0007;font-variant-numeric:tabular-nums}.tooltip .cyan{color:var(--cyan)}.tooltip .orange{color:var(--orange)}footer{padding:16px 28px 23px;color:var(--muted);font-size:11px;display:flex;justify-content:space-between;gap:20px}footer strong{color:#c1cfdb;font-weight:500}.nojs{margin:25px;padding:15px;background:#442833;color:#fff}
     @media(max-width:1050px){main{grid-template-columns:1fr}.scene{aspect-ratio:16/9}.metrics{grid-template-columns:repeat(5,1fr)}.metric{padding:9px}.metric .value{font-size:16px}.metric .value.small{font-size:12px}.scene-panel{max-width:none}.controls{margin-bottom:2px}canvas{height:610px}}
     @media(max-width:620px){header{padding:20px 15px 15px;align-items:flex-start}h1{font-size:21px}.status-pill{font-size:10px;padding:7px 9px}.metrics{padding:0 15px 14px;grid-template-columns:repeat(3,1fr)}main{padding:0 15px;gap:14px}.metric:nth-child(4),.metric:nth-child(5){display:none}.metric .label{font-size:10px}.metric .value.small{font-size:11px}.actions{grid-template-columns:1fr 1fr}.actions #stop{grid-column:1/-1;min-height:35px}.legend{gap:12px;font-size:10px}.formula{font-size:10px}.panel-head{padding:12px 14px}.graph-head{align-items:flex-start}.graph-head h2{font-size:13px}.segmented button{padding:5px 9px}.force-now{display:block}.force-now strong{display:block;margin-top:3px}.chart-hint{font-size:9px}footer{padding:15px;display:block}footer p+p{margin-top:5px}}
+    .scenario-line{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;padding:9px 10px;background:#0b131c;border:1px solid var(--border);border-radius:6px;font-size:11px;color:var(--muted)}.scenario-line strong{color:var(--text);font-weight:600}.surface-copy{font-size:12px;color:var(--muted);line-height:1.6;margin:2px 0 12px}.actions #surface{background:var(--cyan);border-color:var(--cyan);color:#092326;grid-column:span 2}.actions.surface-actions{grid-template-columns:1fr auto}.actions.surface-actions #surface{grid-column:auto}.norm-section{border-top:1px solid var(--border);background:#0c151e;padding:13px 16px 10px}.norm-heading{display:flex;justify-content:space-between;gap:10px;align-items:baseline}.norm-heading h3{font-size:13px;margin:0;font-weight:600}.norm-heading span{font-size:10px;color:var(--muted)}.norm-values{display:grid;grid-template-columns:1fr 1fr;gap:15px;margin:9px 0 5px}.norm-value{font-variant-numeric:tabular-nums}.norm-value label{display:block;color:var(--muted);font-size:10px}.norm-value strong{font-size:25px;font-weight:600;letter-spacing:-.4px}.norm-value.cyan strong{color:var(--cyan)}.norm-value.orange strong{color:var(--orange)}.norm-value .unit{font-size:11px;margin-left:4px}.norm-chart{position:relative}#normCanvas{height:145px}.norm-caption{font-size:10px;color:var(--muted);margin-top:3px}.signed-title{padding:12px 17px 0;display:flex;justify-content:space-between;gap:8px;font-size:11px;color:var(--muted)}#torqueCanvas{height:490px}[hidden]{display:none!important}.surface-contact{padding:10px 0 0;margin-top:10px;border-top:1px solid var(--border);font-size:11px;color:var(--muted)}.surface-contact strong{color:var(--cyan);font-variant-numeric:tabular-nums;font-size:15px;margin-left:7px}@media(max-width:620px){.norm-value strong{font-size:22px}.norm-heading{display:block}.norm-heading span{display:block;margin-top:3px}.actions.surface-actions #stop{grid-column:auto}.norm-values{gap:8px}#torqueCanvas{height:560px}}
   </style>
 </head>
 <body>
   <noscript><div class="nojs">Enable JavaScript to show the live simulation and torque plots.</div></noscript>
   <header>
-    <div><div class="eyebrow">NEXT · Hexfellow</div><h1>MuJoCo push test</h1><p class="subtle">Watch a known push become joint torque.</p></div>
+    <div><div class="eyebrow">NEXT · Hexfellow</div><h1>MuJoCo contact test</h1><p class="subtle">Compare measured interaction with learned joint torque.</p></div>
     <div id="connection" class="status-pill" role="status"><span class="dot"></span><span id="connectionText">Connecting</span></div>
   </header>
   <section class="metrics" aria-label="Simulation status">
@@ -515,11 +769,14 @@ DASHBOARD_HTML = r"""<!doctype html>
     <div>
       <section class="panel scene-panel" aria-label="Live MuJoCo rendering">
         <div class="panel-head"><h2>Robot view</h2><span class="tag">MuJoCo physics</span></div>
-        <div class="scene"><img id="sceneImage" alt="Live MuJoCo rendering of the Hexfellow robot and applied push arrow"><div id="sceneEmpty" class="scene-empty">Waiting for the first rendered frame…</div><div class="scene-note">Arrow = force applied to the robot</div></div>
+        <div class="scene"><img id="sceneImage" alt="Live MuJoCo rendering of the Hexfellow robot and applied push arrow"><div id="sceneEmpty" class="scene-empty">Waiting for the first rendered frame…</div><div class="scene-note" id="arrowNote">Arrow = force applied to the robot</div></div>
         <p class="scene-caption">The plots use the opposite, reaction-torque sign to match the NEXT residual.</p>
       </section>
       <section class="panel controls" aria-labelledby="controlsHeading">
-        <div class="controls-top"><h2 id="controlsHeading">Apply a push</h2><span class="tag">World coordinates</span></div>
+        <div class="controls-top"><h2 id="controlsHeading">Apply a push</h2><span class="tag" id="controlsTag">World coordinates</span></div>
+        <div class="scenario-line"><span>Scenario</span><strong id="scenarioName">External push</strong></div>
+        <p id="surfaceCopy" class="surface-copy" hidden>The arm approaches the surface, presses gently, then retracts. The reference torque comes from MuJoCo's physical contact forces.</p>
+        <div id="manualFields">
         <div class="fields">
           <label class="field" for="pushArm">Arm to push<select id="pushArm"><option value="left">Left arm</option><option value="right">Right arm</option></select></label>
           <label class="field" for="pushAxis">Force direction<select id="pushAxis"><option value="x">X axis</option><option value="y">Y axis</option><option value="z">Z axis · vertical</option></select></label>
@@ -527,9 +784,11 @@ DASHBOARD_HTML = r"""<!doctype html>
         <div class="force-label"><label for="forceSlider">Requested force</label><output id="forceValue" for="forceSlider">+5.0 N</output></div>
         <input id="forceSlider" type="range" min="-15" max="15" step="0.5" value="5" aria-label="Requested push force in newtons">
         <div class="range-labels"><span>−15 N</span><span>0</span><span>+15 N</span></div>
-        <div class="actions"><button id="push" type="button" disabled>Hold to push</button><button id="auto" type="button" disabled>Run push sequence</button><button id="stop" type="button">Stop force</button></div>
-        <p class="key-hint">Hold <kbd>Space</kbd> to push · <kbd>Esc</kbd> stops manual or automatic force.</p>
-        <div class="force-now"><span>Applied force <strong id="forceMagnitude">0.00 N</strong></span><span>World [X, Y, Z] <strong id="forceVector">[0.00, 0.00, 0.00] N</strong></span></div>
+        </div>
+        <div class="actions" id="actions"><button id="surface" type="button" disabled hidden>Run surface sequence</button><button id="push" type="button" disabled>Hold to push</button><button id="auto" type="button" disabled>Run push sequence</button><button id="stop" type="button">Stop force</button></div>
+        <p class="key-hint" id="keyHint">Hold <kbd>Space</kbd> to push · <kbd>Esc</kbd> stops manual or automatic force.</p>
+        <div class="force-now" id="manualForce"><span>Applied force <strong id="forceMagnitude">0.00 N</strong></span><span>World [X, Y, Z] <strong id="forceVector">[0.00, 0.00, 0.00] N</strong></span></div>
+        <div class="surface-contact" id="surfaceContact" hidden>MuJoCo contact force <strong id="surfaceForce">0.00 N</strong><p class="subtle" id="surfaceContactCount">No active contacts</p></div>
         <p id="message" class="message" role="status">Waiting for simulation status.</p>
       </section>
     </div>
@@ -538,6 +797,13 @@ DASHBOARD_HTML = r"""<!doctype html>
       <div class="legend"><span><i class="line"></i>MuJoCo reaction torque</span><span><i class="line orange"></i>NEXT estimate</span></div>
       <p class="formula">NEXT estimate = measured motor torque − predicted free-motion torque</p>
       <div id="physicsWarning" class="warning-strip" role="status"></div>
+      <section class="norm-section" aria-labelledby="normHeading">
+        <div class="norm-heading"><h3 id="normHeading">Left arm · torque magnitude</h3><span>Euclidean norm · 7 joints</span></div>
+        <div class="norm-values"><div class="norm-value cyan"><label>MuJoCo reference ‖τ‖₂</label><strong id="truthNorm">—</strong><span class="unit">Nm</span></div><div class="norm-value orange"><label>NEXT estimate ‖τ̂‖₂</label><strong id="estimateNorm">—</strong><span class="unit">Nm</span></div></div>
+        <div class="norm-chart"><canvas id="normCanvas" role="img" aria-label="Live Euclidean joint torque magnitude, in newton metres, for the selected arm"></canvas></div>
+        <p class="norm-caption">‖τ‖₂ = √(τ₁² + … + τ₇²) · Both curves use the same Nm scale.</p>
+      </section>
+      <div class="signed-title"><span>Signed joint torques</span><span>Magnitude alone does not show direction.</span></div>
       <div class="chart-wrap"><canvas id="torqueCanvas" role="img" aria-label="Seven live joint torque plots in newton metres comparing MuJoCo reaction torque with the NEXT estimate"></canvas><div id="tooltip" class="tooltip"></div></div>
       <div class="chart-hint"><span>Each joint has its own Nm scale · hover for values</span><span>Time is simulation time</span></div>
     </section>
@@ -546,16 +812,16 @@ DASHBOARD_HTML = r"""<!doctype html>
   <script>
   'use strict';
   const $=id=>document.getElementById(id);
-  const ui={push:$('push'),auto:$('auto'),stop:$('stop'),arm:$('pushArm'),axis:$('pushAxis'),slider:$('forceSlider'),canvas:$('torqueCanvas'),tooltip:$('tooltip')};
-  const ctx=ui.canvas.getContext('2d');
+  const ui={push:$('push'),auto:$('auto'),surface:$('surface'),normCanvas:$('normCanvas'),stop:$('stop'),arm:$('pushArm'),axis:$('pushAxis'),slider:$('forceSlider'),canvas:$('torqueCanvas'),tooltip:$('tooltip')};
+  const ctx=ui.canvas.getContext('2d'),normCtx=ui.normCanvas.getContext('2d');
   const clientId=globalThis.crypto?.randomUUID?.()||('page-'+Date.now()+'-'+Math.random().toString(16).slice(2));
-  let state=null, connected=false, lastGood=0, graphArm='left', held=null, sequence=0, hover=null;
-  let scales=Array(7).fill(.1), frameSerial=0, frameBusy=false, stopped=false;
+  let state=null, connected=false, lastGood=0, graphArm='left', held=null, sequence=0, hover=null, initialArmApplied=false;
+  let normScale=.1, scales=Array(7).fill(.1), frameSerial=0, frameBusy=false, stopped=false;
   const finite=x=>typeof x==='number'&&Number.isFinite(x);
   const num=(x,n=2)=>finite(x)?x.toFixed(n):'—';
   const signed=(x,n=2)=>finite(x)?(x>=0?'+':'')+x.toFixed(n):'—';
   function setMessage(message,error=false){$('message').textContent=message;$('message').classList.toggle('error',error);}
-  function setConnection(ok){connected=ok;const pill=$('connection');pill.classList.toggle('live',ok);pill.classList.toggle('bad',!ok&&lastGood>0);$('connectionText').textContent=ok?'Live':lastGood?'Disconnected':'Connecting';ui.push.disabled=!ok||!state?.ready;ui.auto.disabled=!ok||!state?.ready;}
+  function setConnection(ok){connected=ok;const pill=$('connection');pill.classList.toggle('live',ok);pill.classList.toggle('bad',!ok&&lastGood>0);$('connectionText').textContent=ok?'Live':lastGood?'Disconnected':'Connecting';ui.push.disabled=!ok||!state?.ready;ui.auto.disabled=!ok||!state?.ready;ui.surface.disabled=!ok||!state?.ready||!!state?.surface_running;}
   async function command(payload){
     const body={...payload,client_id:clientId,client_seq:++sequence};
     try{
@@ -568,7 +834,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   }
   function updateForceLabel(){$('forceValue').textContent=signed(Number(ui.slider.value),1)+' N';}
   function startPush(){
-    if(held||!connected||!state?.ready)return;
+    if(held||!connected||!state?.ready||state?.mode==='surface')return;
     held={action:'push',arm:ui.arm.value,axis:ui.axis.value,newtons:Number(ui.slider.value)};
     ui.push.classList.add('held');ui.push.textContent='Pushing · release to stop';
     [ui.arm,ui.axis,ui.slider,ui.auto].forEach(x=>x.disabled=true);
@@ -588,6 +854,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   window.addEventListener('pointerup',()=>releasePush());
   ui.stop.addEventListener('click',stopForce);
   ui.auto.addEventListener('click',()=>{releasePush(false);command({action:'auto'});});
+  ui.surface.addEventListener('click',()=>{releasePush(false);command({action:'surface'});});
   window.addEventListener('keydown',event=>{
     if(event.code==='Escape'){event.preventDefault();stopForce();return;}
     const tag=document.activeElement?.tagName;
@@ -599,10 +866,26 @@ DASHBOARD_HTML = r"""<!doctype html>
   document.addEventListener('visibilitychange',()=>{if(document.hidden)releasePush();});
   window.addEventListener('pagehide',()=>{releasePush(false);const payload=JSON.stringify({action:'stop',client_id:clientId,client_seq:++sequence});navigator.sendBeacon('/command',new Blob([payload],{type:'application/json'}));stopped=true;});
   setInterval(()=>{if(held)command(held);},100);
-  function chooseArm(arm){graphArm=arm;scales=Array(7).fill(.1);hover=null;ui.tooltip.style.display='none';$('plotLeft').classList.toggle('active',arm==='left');$('plotRight').classList.toggle('active',arm==='right');$('plotLeft').setAttribute('aria-pressed',String(arm==='left'));$('plotRight').setAttribute('aria-pressed',String(arm==='right'));draw();}
+  function chooseArm(arm){graphArm=arm;scales=Array(7).fill(.1);normScale=.1;hover=null;ui.tooltip.style.display='none';$('plotLeft').classList.toggle('active',arm==='left');$('plotRight').classList.toggle('active',arm==='right');$('plotLeft').setAttribute('aria-pressed',String(arm==='left'));$('plotRight').setAttribute('aria-pressed',String(arm==='right'));draw();}
   $('plotLeft').addEventListener('click',()=>chooseArm('left'));$('plotRight').addEventListener('click',()=>chooseArm('right'));
   function updateState(next){
     state=next;lastGood=performance.now();setConnection(true);
+    const surfaceMode=state.mode==='surface';
+    if(!initialArmApplied&&surfaceMode){chooseArm(state.surface_arm==='left'?'left':'right');initialArmApplied=true;}
+    else if(!initialArmApplied&&state.mode==='push')initialArmApplied=true;
+    ui.surface.textContent=state.surface_running?(String(state.phase||'').toLowerCase().includes('retract')?'Retracting…':'Sequence running'):'Run surface sequence';
+    $('manualFields').hidden=surfaceMode;ui.push.hidden=surfaceMode;ui.auto.hidden=surfaceMode;ui.surface.hidden=!surfaceMode;
+    $('surfaceCopy').hidden=!surfaceMode;$('surfaceContact').hidden=!surfaceMode;$('manualForce').hidden=surfaceMode;
+    $('actions').classList.toggle('surface-actions',surfaceMode);
+    $('scenarioName').textContent=surfaceMode?'Physical surface contact':'External push';
+    $('controlsHeading').textContent=surfaceMode?'Press the surface':'Apply a push';
+    $('controlsTag').textContent=surfaceMode?'Approach · press · retract':'World coordinates';
+    ui.stop.textContent=surfaceMode?'Stop / retract':'Stop force';
+    $('keyHint').innerHTML=surfaceMode?'<kbd>Esc</kbd> cancels the sequence and retracts.':'Hold <kbd>Space</kbd> to push · <kbd>Esc</kbd> stops manual or automatic force.';
+    $('arrowNote').textContent=surfaceMode?'Arrow = surface force on the robot':'Arrow = force applied to the robot';
+    $('surfaceForce').textContent=num(state.surface_force_norm_n,2)+' N';
+    const contactCount=Number(state.surface_contacts)||0;
+    $('surfaceContactCount').textContent=contactCount?`${contactCount} active surface contact${contactCount===1?'':'s'} · ground truth only`:'No active surface contacts';
     $('simTime').textContent=num(state.time_s,2);
     $('phase').textContent=String(state.phase||state.status||'Running').replaceAll('_',' ');
     $('modelState').textContent=state.ready?'Ready':`${state.history_fill||0} / ${state.history_required||50} samples`;
@@ -611,7 +894,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     const force=Array.isArray(state.force_world)?state.force_world:[0,0,0];
     $('forceMagnitude').textContent=num(Math.hypot(...force),2)+' N';$('forceVector').textContent='['+force.map(x=>num(x,2)).join(', ')+'] N';
     const warnings=[];
-    if(state.contacts)warnings.push('Other modeled contact detected: the applied-push reference may not include every external torque.');
+    if(state.contacts)warnings.push('Additional contact detected: check the contact audit before interpreting the reference.');
     if(state.saturated)warnings.push('Actuator saturation detected.');
     $('physicsWarning').textContent=warnings.join(' ');$('physicsWarning').classList.toggle('visible',warnings.length>0);
     if(state.error)setMessage(state.error,true);
@@ -631,8 +914,27 @@ DASHBOARD_HTML = r"""<!doctype html>
   scene.addEventListener('error',()=>{frameBusy=false;$('sceneEmpty').textContent='Waiting for the renderer…';$('sceneEmpty').style.display='flex';if(!stopped)setTimeout(getFrame,700);});
   function niceMax(value){const exp=10**Math.floor(Math.log10(Math.max(.02,value)));const u=value/exp;return(u<=1?1:u<=2?2:u<=5?5:10)*exp;}
   function plotData(){const rows=Array.isArray(state?.trace)?state.trace:[];const end=finite(state?.time_s)?state.time_s:(rows.length?rows[rows.length-1].t:12);const start=Math.max(0,end-12);return{rows:rows.filter(r=>finite(r.t)&&r.t>=start-.05&&r.t<=end+.01),start,end:Math.max(start+1,end)};}
-  function chartSize(){const rect=ui.canvas.getBoundingClientRect();const dpr=Math.min(window.devicePixelRatio||1,2);const width=Math.round(rect.width*dpr),height=Math.round(rect.height*dpr);if(ui.canvas.width!==width||ui.canvas.height!==height){ui.canvas.width=width;ui.canvas.height=height;}ctx.setTransform(dpr,0,0,dpr,0,0);return{w:rect.width,h:rect.height};}
+  function chartSize(canvas=ui.canvas,context=ctx){const rect=canvas.getBoundingClientRect();const dpr=Math.min(window.devicePixelRatio||1,2);const width=Math.round(rect.width*dpr),height=Math.round(rect.height*dpr);if(canvas.width!==width||canvas.height!==height){canvas.width=width;canvas.height=height;}context.setTransform(dpr,0,0,dpr,0,0);return{w:rect.width,h:rect.height};}
+  function torqueNorm(values,offset){if(!Array.isArray(values)||values.length<offset+7)return null;const arm=values.slice(offset,offset+7);return arm.every(finite)?Math.hypot(...arm):null;}
+  function drawMagnitude(){
+    const{w,h}=chartSize(ui.normCanvas,normCtx),c=normCtx; c.clearRect(0,0,w,h);
+    const{rows,start,end}=plotData(),offset=graphArm==='left'?0:7,span=end-start;
+    const points=rows.map(r=>({t:r.t,truth:torqueNorm(r.truth,offset),estimate:torqueNorm(r.estimate,offset)}));
+    const latest=points[points.length-1];
+    $('truthNorm').textContent=num(latest?.truth,3);$('estimateNorm').textContent=num(latest?.estimate,3);
+    $('normHeading').textContent=(graphArm==='left'?'Left':'Right')+' arm · torque magnitude';
+    let maximum=.02;for(const p of points){if(finite(p.truth))maximum=Math.max(maximum,p.truth);if(finite(p.estimate))maximum=Math.max(maximum,p.estimate);}
+    normScale=Math.max(niceMax(maximum*1.12),normScale*.98);
+    const left=43,right=10,top=9,bottom=23,pw=w-left-right,ph=h-top-bottom,x=t=>left+(t-start)/span*pw,y=v=>top+ph-v/normScale*ph;
+    c.font='10px -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif';c.textBaseline='middle';c.lineWidth=1;
+    for(let i=0;i<=2;i++){const value=i*normScale/2,yy=y(value);c.strokeStyle='#35475788';c.beginPath();c.moveTo(left,yy);c.lineTo(w-right,yy);c.stroke();c.fillStyle='#91a4b4';c.textAlign='right';c.fillText(value.toFixed(normScale<1?2:1),left-7,yy);}
+    for(let i=0;i<=4;i++){const t=start+i*span/4,xx=x(t);c.strokeStyle='#2b3a4844';c.beginPath();c.moveTo(xx,top);c.lineTo(xx,h-bottom);c.stroke();c.fillStyle='#91a4b4';c.textAlign=i===4?'right':i===0?'left':'center';c.fillText(t.toFixed(1)+' s',xx,h-9);}
+    function line(key,color){c.beginPath();c.strokeStyle=color;c.lineWidth=2;let pen=false,lastT=null;for(const p of points){if(!finite(p[key])){pen=false;continue;}if(!pen||(lastT!==null&&p.t-lastT>.1)){c.moveTo(x(p.t),y(p[key]));pen=true;}else c.lineTo(x(p.t),y(p[key]));lastT=p.t;}c.stroke();}
+    line('truth','#5cd4d0');line('estimate','#ffad68');
+    if(!points.length){c.textAlign='center';c.fillStyle='#91a4b4';c.fillText('Waiting for torque samples…',w/2,h/2);}
+  }
   function draw(){
+    drawMagnitude();
     const{w,h}=chartSize();ctx.clearRect(0,0,w,h);const left=56,right=w<500?76:94,top=7,bottom=22;const plotWidth=w-left-right,rowHeight=(h-top-bottom)/7;
     const{rows,start,end}=plotData();const span=end-start,offset=graphArm==='left'?0:7;const x=t=>left+(t-start)/span*plotWidth;
     ctx.font='10px -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif';ctx.textBaseline='middle';
@@ -656,6 +958,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   }
   ui.canvas.addEventListener('pointermove',event=>{const r=ui.canvas.getBoundingClientRect();hover={x:event.clientX-r.left,y:event.clientY-r.top};draw();});ui.canvas.addEventListener('pointerleave',()=>{hover=null;ui.tooltip.style.display='none';draw();});
   new ResizeObserver(()=>draw()).observe(ui.canvas);
+  new ResizeObserver(()=>drawMagnitude()).observe(ui.normCanvas);
   updateForceLabel();draw();pollState();getFrame();
   </script>
 </body>
@@ -666,9 +969,11 @@ DASHBOARD_HTML = r"""<!doctype html>
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--checkpoint", required=True)
+    parser.add_argument("--mode", choices=("push", "surface"), default="push")
+    parser.add_argument("--surface-arm", choices=("left", "right"), default="right")
     parser.add_argument("--output", default="runs/next_push_"+datetime.now().strftime("%Y%m%d_%H%M%S"))
     parser.add_argument("--duration", type=float, default=0., help="Simulation seconds; 0 runs until Ctrl-C")
-    parser.add_argument("--auto", action="store_true", help="Start a 44-second repeatable six-push sequence")
+    parser.add_argument("--auto", action="store_true", help="Start the selected mode's repeatable sequence")
     parser.add_argument("--force", type=float, default=5., help="Automatic sequence magnitude, N (0 < F <= 15)")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--fps", type=float, default=10., help="Render rate; inference remains at 100 Hz")
@@ -725,12 +1030,15 @@ def main():
     adapter.track({s: (p.translation, p.rotation) for s, p in policy_start.items()})
     adapter.initialize_reference(dict(timestamp_s=0., joint_positions=dict(zip(JOINTS, map(float, q))),
         joint_velocities=dict(zip(JOINTS, [0.]*len(JOINTS))), gripper_state=dict(left="closed", right="closed")))
-    shared = Shared()
-    force_program = ForceProgram(shared, np, args.auto, args.force)
+    shared = Shared(args.mode)
+    force_program = ForceProgram(shared, np, args.auto and args.mode == "push", args.force)
+    surface = SurfaceContact(args.surface_arm) if args.mode == "surface" else None
+    surface_program = SurfaceProgram(shared, surface, start, args.auto) if surface is not None else None
 
     class PushPlant(SimulationPlant):
         def _cycle(self):
-            arm, force = force_program.sample(float(self.data.time), float(self.model.opt.timestep))
+            arm, force = ((surface.arm, np.zeros(3)) if surface is not None else
+                force_program.sample(float(self.data.time), float(self.model.opt.timestep)))
             site = self.model.site(arm+"_tcp")
             point = self.data.site_xpos[site.id].copy()
             self.push_time = float(self.data.time)
@@ -743,6 +1051,12 @@ def main():
             self.mj.mj_jacSite(self.model, self.data, jp, jr, site.id)
             self.projection_error = float(np.max(np.abs(self.data.qfrc_applied-jp.T@force)))
             super()._cycle()
+            self.surface_result = surface.read(self.model, self.data) if surface is not None else None
+            if self.surface_result is not None:
+                self.interval_other_contacts |= bool(self.surface_result["other_contacts"])
+                difference = (self.surface_result["generalized_on_robot"]
+                              -self.surface_result["generalized_from_constraint_rows"])
+                self.projection_error = float(np.max(np.abs(difference[self.next_dof_indices])))
 
     plant = rendering = server = audit = None
     rows, trace = [], deque(maxlen=601)
@@ -750,8 +1064,11 @@ def main():
     try:
         print(f"Loading checkpoint: {estimator.checkpoint_path}", flush=True)
         print("Building MuJoCo scene…", flush=True)
-        plant = PushPlant(scene_for_run(output, q, .01), output/"plant", profile=profile,
-            effort_limits=profile.mit_servo.torque_limit_nm, realtime=False)
+        with surface.builder() if surface is not None else nullcontext():
+            plant = PushPlant(scene_for_run(output, q, .01), output/"plant", profile=profile,
+                effort_limits=profile.mit_servo.torque_limit_nm, realtime=False)
+        if surface is not None:
+            (output/"surface_setup.json").write_text(json.dumps(surface.metadata, indent=2)+"\n")
         audit = ContactAudit(plant.physics_audit, plant.model)
         plant.physics_audit = audit
         base_q = [int(plant.model.joint(n).qposadr[0]) for n in plant.base_joints]
@@ -765,7 +1082,8 @@ def main():
             rendering.start()
             server = start_server(shared, args.port)
             url = f"http://127.0.0.1:{server.server_port}"
-            print(f"\nDashboard: {url}\nHold to push, or click Run push sequence. Ctrl-C saves and exits.\n", flush=True)
+            instructions = "Click Run surface sequence to approach, press and retract." if surface is not None else "Hold to push, or click Run push sequence."
+            print(f"\nDashboard: {url}\n{instructions} Ctrl-C saves and exits.\n", flush=True)
             if not args.no_browser:
                 webbrowser.open(url)
         plant.acquire()
@@ -779,12 +1097,14 @@ def main():
             now = float(measured["timestamp_s"])
             q = np.array([measured["joint_positions"][n] for n in JOINTS])
             velocity = np.array([measured["joint_velocities"][n] for n in JOINTS])
-            result = core.step(q, start, measured_velocity=velocity, state_timestamp=now,
+            targets = surface_program.sample(now) if surface_program is not None else start
+            result = core.step(q, targets, measured_velocity=velocity, state_timestamp=now,
                 control_timestamp=now, feedback_received={s: now for s in ("left", "right", "theta", "base")},
                 feedback_policy="strict")
             if not result.executable or result.diagnostics.fault:
                 raise RuntimeError(result.diagnostics.fault or result.diagnostics.status)
             before_contact, before_saturation = audit.steps, audit.saturated_steps
+            plant.interval_other_contacts = False
             count = len(plant.next_recorder.samples)
             plant.submit(sequence, dict(joint_positions=dict(zip(JOINTS, map(float, result.positions))),
                 base_velocity_body=[0., 0., 0.], gripper_open=dict(left=None, right=None)), result.mit)
@@ -798,13 +1118,31 @@ def main():
             inference_ms = inference["inference_ms"]
             prediction = inference["prediction"]
             residual = inference["residual"]
-            truth = -plant.data.qfrc_applied[plant.next_dof_indices].copy()
-            contacts, saturated = audit.steps > before_contact, audit.saturated_steps > before_saturation
+            surface_result = plant.surface_result
+            if surface_result is not None:
+                truth = -surface_result["generalized_on_robot"][plant.next_dof_indices].copy()
+                external_force = surface_result["force_world"].copy()
+                external_point = surface_result["contact_point_world"].copy()
+                external_time = surface_result["timestamp_s"]
+                contacts = plant.interval_other_contacts
+            else:
+                truth = -plant.data.qfrc_applied[plant.next_dof_indices].copy()
+                external_force = plant.push_force.copy()
+                external_point = plant.push_point.copy()
+                external_time = plant.push_time
+                contacts = audit.steps > before_contact
+            phase = surface_program.phase if surface_program is not None else force_program.phase
+            saturated = audit.saturated_steps > before_saturation
             row.update(tau_predicted_free=np.full(14, np.nan) if prediction is None else prediction,
                 tau_estimated_reaction=np.full(14, np.nan) if residual is None else residual,
                 tau_truth_reaction=truth, tau_push_on_robot=-truth,
-                force_world=plant.push_force.copy(), push_arm=plant.push_arm,
-                force_application_point_world=plant.push_point.copy(), force_application_time_s=plant.push_time,
+                force_world=external_force, push_arm=plant.push_arm,
+                force_application_point_world=external_point, force_application_time_s=external_time,
+                injected_force_world=plant.push_force.copy(),
+                surface_force_world=(np.zeros(3) if surface_result is None else surface_result["force_world"].copy()),
+                surface_moment_at_tcp=(np.zeros(3) if surface_result is None else surface_result["torque_world_at_tcp"].copy()),
+                surface_contact_count=0 if surface_result is None else surface_result["contact_count"],
+                surface_minimum_distance_m=0. if surface_result is None else surface_result["minimum_distance_m"],
                 other_contacts=contacts, saturated=saturated,
                 base_displacement=plant.data.qpos[base_q].copy()-initial_base,
                 base_velocity=plant.data.qvel[base_v].copy(), projection_error=plant.projection_error,
@@ -812,17 +1150,23 @@ def main():
             rows.append(row)
             current = float(row["time_s"])
             if sequence % 2 == 0:
-                trace.append(dict(t=current, truth=truth.tolist(), estimate=None if residual is None else residual.tolist(), force=plant.push_force.tolist()))
+                trace.append(dict(t=current, truth=truth.tolist(), estimate=None if residual is None else residual.tolist(), force=external_force.tolist()))
             elapsed = time.monotonic()-beginning
             rtf = current/max(elapsed, 1e-9)
             if elapsed >= next_publish:
                 with shared.lock:
-                    shared.state = dict(time_s=current, phase=force_program.phase, force_world=plant.push_force.tolist(),
+                    shared.state = dict(time_s=current, phase=phase, force_world=external_force.tolist(),
+                        mode=args.mode, surface_arm=args.surface_arm,
+                        surface_running=(surface_program is not None and
+                            (surface_program.started is not None or surface_program.retract_started is not None)),
+                        surface_force_norm_n=float(np.linalg.norm(external_force)) if surface_result is not None else 0.,
+                        surface_contacts=0 if surface_result is None else surface_result["contact_count"],
                         push_arm=plant.push_arm, ready=prediction is not None and current >= 2.,
                         history_fill=estimator.history_fill, history_required=estimator.history_required,
                         rtf=rtf, inference_ms=inference_ms, contacts=contacts, saturated=saturated,
                         trace=list(trace), frame_time_s=frame_time_s,
-                        status="Live estimator test · Ctrl-C saves recording")
+                        status=("Physical table contact through the visible TCP pad · estimator is observation-only" if surface_result is not None else
+                                "Live estimator test · Ctrl-C saves recording"))
                 next_publish = elapsed+.08
             if rendering is not None:
                 try:
@@ -838,12 +1182,12 @@ def main():
                 if elapsed >= next_render:
                     try:
                         snapshots.put_nowait((plant.data.qpos.copy(), plant.data.qvel.copy(),
-                            plant.push_force.copy(), plant.push_arm, current))
+                            external_force.copy(), plant.push_arm, current, external_point.copy()))
                     except Full:
                         pass
                     next_render = elapsed+1./args.fps
             if current >= next_report:
-                print(f"t={current:6.2f}s | {force_program.phase} | force={np.linalg.norm(plant.push_force):.2f}N | {rtf:.2f}x real time | inference={inference_ms:.2f}ms", flush=True)
+                print(f"t={current:6.2f}s | {phase} | force={np.linalg.norm(external_force):.2f}N | {rtf:.2f}x real time | inference={inference_ms:.2f}ms", flush=True)
                 next_report += 5.
             sequence += 1
             if not args.fast:
