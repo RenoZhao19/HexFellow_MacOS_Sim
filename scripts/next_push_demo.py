@@ -331,7 +331,9 @@ def save_results(output, rows, estimator, audit, failure, args):
         "timing": ("100 Hz synchronized post-step state, actuator torque and solved contact wrench after mj_forward."
             if args.mode == "surface" else "100 Hz post-step recorder; truth is exact generalized force held over final 2 ms physics step."),
         "controller": "Existing MIT/IK position controller; estimator is read-only and never drives feedback.",
-        "model_inputs": ["q", "qdot", "q_cmd_minus_q"], "arguments": vars(args)}
+        "model_inputs": estimator.feature_order,
+        "model_architecture": estimator.model_architecture,
+        "checkpoint_schema_version": estimator.schema_version, "arguments": vars(args)}
     if rows:
         for source, name in (("tau_truth_reaction", "tau_truth_norm_per_arm"),
                              ("tau_estimated_reaction", "tau_estimated_norm_per_arm")):
@@ -414,7 +416,7 @@ class RollingEstimator:
         import time
         import numpy as np
         import torch
-        from hexfellow_deploy.next.model import TorqueEstimator
+        from hexfellow_deploy.next.checkpoint import load_estimator, make_features
 
         self.np, self.torch, self._clock = np, torch, time.perf_counter
         if isinstance(threads, bool) or not isinstance(threads, int) or not 1 <= threads <= 32:
@@ -424,13 +426,12 @@ class RollingEstimator:
         checkpoint = torch.load(self.checkpoint_path, map_location="cpu", weights_only=True)
         self.joint_names = list(joint_names)
         if (len(self.joint_names) != 14 or len(set(self.joint_names)) != 14
-                or checkpoint.get("schema_version") != 2
+                or checkpoint.get("schema_version") not in (2, 3)
                 or checkpoint.get("joint_names") != self.joint_names
                 or checkpoint.get("n_joints") != 14
-                or checkpoint.get("feature_order") != ["q", "qdot", "q_cmd_minus_q"]
                 or checkpoint.get("target") != "tau_motor"
                 or checkpoint.get("target_units") != "Nm"):
-            raise ValueError("Expected a schema-2 NEXT checkpoint with the exact fourteen recorded arm joints")
+            raise ValueError("Expected a schema-2 or schema-3 NEXT checkpoint with the exact fourteen recorded arm joints")
         history = checkpoint.get("history")
         if isinstance(history, bool) or not isinstance(history, int) or not 1 <= history <= 1000:
             raise ValueError("Checkpoint history must be an integer in [1, 1000]")
@@ -438,16 +439,10 @@ class RollingEstimator:
         if not np.isfinite(dt) or not np.isclose(dt, .01, rtol=0, atol=1e-12):
             raise ValueError("The live push test requires the checkpoint's 100 Hz sample interval")
         self.history_required, self.sample_interval_s = history, float(dt)
-        self.mean = torch.as_tensor(checkpoint["input_mean"], dtype=torch.float32).clone()
-        self.scale = torch.as_tensor(checkpoint["input_scale"], dtype=torch.float32).clone()
-        if (self.mean.shape != (42,) or self.scale.shape != (42,)
-                or not torch.isfinite(self.mean).all() or not torch.isfinite(self.scale).all()
-                or not (self.scale > 0).all()):
-            raise ValueError("Checkpoint input normalization must contain finite 42-vectors and positive scales")
-        self.model = TorqueEstimator(n_joints=14)
-        self.model.load_state_dict(checkpoint["model_state_dict"], strict=True)
-        if not all(torch.isfinite(p).all() for p in self.model.parameters()):
-            raise ValueError("Checkpoint model contains nonfinite weights")
+        self.model, self.mean, self.scale, self.feature_order = load_estimator(checkpoint)
+        self.make_features = make_features
+        self.schema_version = checkpoint["schema_version"]
+        self.model_architecture = checkpoint.get("model_architecture", "shared_lstm")
         self.model.eval()
         self.rows = deque(maxlen=history)
         self.last_time_s = None
@@ -471,7 +466,7 @@ class RollingEstimator:
         if any(value.shape != (14,) or not np.isfinite(value).all() for value in [*arrays, torque]):
             raise ValueError("Inference needs four finite fourteen-joint vectors")
         position, velocity, command = arrays
-        features = np.concatenate([position, velocity, command-position])
+        features = self.make_features(position, velocity, command, self.feature_order)
         self.rows.append(features)
         self.last_time_s = time_s
         result = dict(prediction=None, residual=None, inference_ms=0., history_fill=len(self.rows))
@@ -749,7 +744,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     .graph-head{padding-bottom:9px}.segmented{display:flex;background:#0a1119;border:1px solid var(--border);border-radius:7px;padding:3px;gap:3px}.segmented button{border:0;border-radius:4px;padding:5px 12px;background:transparent;font-size:11px;color:var(--muted)}.segmented button.active{background:#293c4b;color:var(--text)}.legend{display:flex;gap:17px;flex-wrap:wrap;padding:0 17px 9px;font-size:11px;color:var(--muted)}.legend span{display:inline-flex;align-items:center;gap:6px}.line{display:inline-block;width:19px;height:2px;background:var(--cyan)}.line.orange{background:var(--orange)}.formula{padding:0 17px 12px;font-size:11px;color:var(--muted)}.chart-wrap{position:relative;border-top:1px solid var(--border);padding:5px 9px 0}canvas{display:block;width:100%;height:560px}.chart-hint{display:flex;justify-content:space-between;gap:10px;padding:7px 17px 13px;font-size:10px;color:var(--muted)}.warning-strip{margin:12px 16px 0;padding:8px 10px;border-radius:6px;background:#332129;color:#ffa0a6;font-size:11px;display:none}.warning-strip.visible{display:block}.tooltip{display:none;position:absolute;z-index:3;pointer-events:none;background:#071018f2;border:1px solid #425462;border-radius:6px;padding:8px 10px;font-size:11px;min-width:170px;box-shadow:0 8px 24px #0007;font-variant-numeric:tabular-nums}.tooltip .cyan{color:var(--cyan)}.tooltip .orange{color:var(--orange)}footer{padding:16px 28px 23px;color:var(--muted);font-size:11px;display:flex;justify-content:space-between;gap:20px}footer strong{color:#c1cfdb;font-weight:500}.nojs{margin:25px;padding:15px;background:#442833;color:#fff}
     @media(max-width:1050px){main{grid-template-columns:1fr}.scene{aspect-ratio:16/9}.metrics{grid-template-columns:repeat(5,1fr)}.metric{padding:9px}.metric .value{font-size:16px}.metric .value.small{font-size:12px}.scene-panel{max-width:none}.controls{margin-bottom:2px}canvas{height:610px}}
     @media(max-width:620px){header{padding:20px 15px 15px;align-items:flex-start}h1{font-size:21px}.status-pill{font-size:10px;padding:7px 9px}.metrics{padding:0 15px 14px;grid-template-columns:repeat(3,1fr)}main{padding:0 15px;gap:14px}.metric:nth-child(4),.metric:nth-child(5){display:none}.metric .label{font-size:10px}.metric .value.small{font-size:11px}.actions{grid-template-columns:1fr 1fr}.actions #stop{grid-column:1/-1;min-height:35px}.legend{gap:12px;font-size:10px}.formula{font-size:10px}.panel-head{padding:12px 14px}.graph-head{align-items:flex-start}.graph-head h2{font-size:13px}.segmented button{padding:5px 9px}.force-now{display:block}.force-now strong{display:block;margin-top:3px}.chart-hint{font-size:9px}footer{padding:15px;display:block}footer p+p{margin-top:5px}}
-    .scenario-line{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;padding:9px 10px;background:#0b131c;border:1px solid var(--border);border-radius:6px;font-size:11px;color:var(--muted)}.scenario-line strong{color:var(--text);font-weight:600}.surface-copy{font-size:12px;color:var(--muted);line-height:1.6;margin:2px 0 12px}.actions #surface{background:var(--cyan);border-color:var(--cyan);color:#092326;grid-column:span 2}.actions.surface-actions{grid-template-columns:1fr auto}.actions.surface-actions #surface{grid-column:auto}.norm-section{border-top:1px solid var(--border);background:#0c151e;padding:13px 16px 10px}.norm-heading{display:flex;justify-content:space-between;gap:10px;align-items:baseline}.norm-heading h3{font-size:13px;margin:0;font-weight:600}.norm-heading span{font-size:10px;color:var(--muted)}.norm-values{display:grid;grid-template-columns:1fr 1fr;gap:15px;margin:9px 0 5px}.norm-value{font-variant-numeric:tabular-nums}.norm-value label{display:block;color:var(--muted);font-size:10px}.norm-value strong{font-size:25px;font-weight:600;letter-spacing:-.4px}.norm-value.cyan strong{color:var(--cyan)}.norm-value.orange strong{color:var(--orange)}.norm-value .unit{font-size:11px;margin-left:4px}.norm-chart{position:relative}#normCanvas{height:145px}.norm-caption{font-size:10px;color:var(--muted);margin-top:3px}.signed-title{padding:12px 17px 0;display:flex;justify-content:space-between;gap:8px;font-size:11px;color:var(--muted)}#torqueCanvas{height:490px}[hidden]{display:none!important}.surface-contact{padding:10px 0 0;margin-top:10px;border-top:1px solid var(--border);font-size:11px;color:var(--muted)}.surface-contact strong{color:var(--cyan);font-variant-numeric:tabular-nums;font-size:15px;margin-left:7px}@media(max-width:620px){.norm-value strong{font-size:22px}.norm-heading{display:block}.norm-heading span{display:block;margin-top:3px}.actions.surface-actions #stop{grid-column:auto}.norm-values{gap:8px}#torqueCanvas{height:560px}}
+    .scenario-line{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px;padding:9px 10px;background:#0b131c;border:1px solid var(--border);border-radius:6px;font-size:11px;color:var(--muted)}.scenario-line strong{color:var(--text);font-weight:600}.surface-copy{font-size:12px;color:var(--muted);line-height:1.6;margin:2px 0 12px}.actions #surface{background:var(--cyan);border-color:var(--cyan);color:#092326;grid-column:span 2}.actions.surface-actions{grid-template-columns:1fr auto}.actions.surface-actions #surface{grid-column:auto}.norm-section{border-top:1px solid var(--border);background:#0c151e;padding:13px 16px 10px}.norm-heading{display:flex;justify-content:space-between;gap:10px;align-items:baseline}.norm-heading h3{font-size:13px;margin:0;font-weight:600}.norm-heading span{font-size:10px;color:var(--muted)}.norm-values{display:grid;grid-template-columns:1fr 1fr;gap:15px;margin:9px 0 5px}.norm-value{font-variant-numeric:tabular-nums}.norm-value label{display:block;color:var(--muted);font-size:10px}.norm-value strong{font-size:25px;font-weight:600;letter-spacing:-.4px}.norm-value.cyan strong{color:var(--cyan)}.norm-value.orange strong{color:var(--orange)}.norm-value .unit{font-size:11px;margin-left:4px}.norm-grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.norm-arm{min-width:0}.norm-arm+.norm-arm{border-left:1px solid var(--border);padding-left:12px}.norm-chart{position:relative}.norm-chart canvas{height:140px}.norm-caption{font-size:10px;color:var(--muted);margin-top:3px}.signed-title{padding:12px 17px;display:flex;justify-content:space-between;gap:8px;align-items:center;font-size:11px;color:var(--muted)}.model-note{margin-top:7px;padding-top:8px;border-top:1px solid var(--border);font-size:11px;color:var(--muted)}#torqueCanvas{height:490px}[hidden]{display:none!important}.surface-contact{padding:10px 0 0;margin-top:10px;border-top:1px solid var(--border);font-size:11px;color:var(--muted)}.surface-contact strong{color:var(--cyan);font-variant-numeric:tabular-nums;font-size:15px;margin-left:7px}@media(max-width:620px){.norm-grid{grid-template-columns:1fr}.norm-arm+.norm-arm{border-left:0;border-top:1px solid var(--border);padding:12px 0 0}.norm-value strong{font-size:22px}.norm-heading{display:block}.norm-heading span{display:block;margin-top:3px}.actions.surface-actions #stop{grid-column:auto}.norm-values{gap:8px}#torqueCanvas{height:560px}}
   </style>
 </head>
 <body>
@@ -793,17 +788,27 @@ DASHBOARD_HTML = r"""<!doctype html>
       </section>
     </div>
     <section class="panel" aria-labelledby="torqueHeading">
-      <div class="panel-head graph-head"><div><h2 id="torqueHeading">External joint torque</h2><span class="subtle">Live · last 12 simulation seconds</span></div><div class="segmented" role="group" aria-label="Arm shown in torque plots"><button class="active" id="plotLeft" aria-pressed="true">Left arm</button><button id="plotRight" aria-pressed="false">Right arm</button></div></div>
+      <div class="panel-head graph-head"><div><h2 id="torqueHeading">External joint torque</h2><span class="subtle">Both arms · last 12 simulation seconds</span></div><span class="tag">Live estimate</span></div>
       <div class="legend"><span><i class="line"></i>MuJoCo reaction torque</span><span><i class="line orange"></i>NEXT estimate</span></div>
       <p class="formula">NEXT estimate = measured motor torque − predicted free-motion torque</p>
       <div id="physicsWarning" class="warning-strip" role="status"></div>
-      <section class="norm-section" aria-labelledby="normHeading">
-        <div class="norm-heading"><h3 id="normHeading">Left arm · torque magnitude</h3><span>Euclidean norm · 7 joints</span></div>
-        <div class="norm-values"><div class="norm-value cyan"><label>MuJoCo reference ‖τ‖₂</label><strong id="truthNorm">—</strong><span class="unit">Nm</span></div><div class="norm-value orange"><label>NEXT estimate ‖τ̂‖₂</label><strong id="estimateNorm">—</strong><span class="unit">Nm</span></div></div>
-        <div class="norm-chart"><canvas id="normCanvas" role="img" aria-label="Live Euclidean joint torque magnitude, in newton metres, for the selected arm"></canvas></div>
-        <p class="norm-caption">‖τ‖₂ = √(τ₁² + … + τ₇²) · Both curves use the same Nm scale.</p>
+      <section class="norm-section" aria-label="External torque magnitude for both arms">
+        <div class="norm-grid">
+          <section class="norm-arm" aria-labelledby="leftNormHeading">
+            <div class="norm-heading"><h3 id="leftNormHeading">Left torque magnitude</h3></div>
+            <div class="norm-values"><div class="norm-value cyan"><label>MuJoCo ‖τ‖₂</label><strong id="leftTruthNorm">—</strong><span class="unit">Nm</span></div><div class="norm-value orange"><label>NEXT ‖τ̂‖₂</label><strong id="leftEstimateNorm">—</strong><span class="unit">Nm</span></div></div>
+            <div class="norm-chart"><canvas id="leftNormCanvas" role="img" aria-label="Left arm external torque magnitude in newton metres: MuJoCo versus NEXT"></canvas></div>
+          </section>
+          <section class="norm-arm" aria-labelledby="rightNormHeading">
+            <div class="norm-heading"><h3 id="rightNormHeading">Right torque magnitude</h3></div>
+            <div class="norm-values"><div class="norm-value cyan"><label>MuJoCo ‖τ‖₂</label><strong id="rightTruthNorm">—</strong><span class="unit">Nm</span></div><div class="norm-value orange"><label>NEXT ‖τ̂‖₂</label><strong id="rightEstimateNorm">—</strong><span class="unit">Nm</span></div></div>
+            <div class="norm-chart"><canvas id="rightNormCanvas" role="img" aria-label="Right arm external torque magnitude in newton metres: MuJoCo versus NEXT"></canvas></div>
+          </section>
+        </div>
+        <p class="norm-caption">‖τ‖₂ = √(τ₁² + … + τ₇²) · Seven joints per arm · All four curves share one Nm scale. This is torque magnitude, not Cartesian force.</p>
+        <p class="model-note" id="modelArchitecture">Loading estimator…</p>
       </section>
-      <div class="signed-title"><span>Signed joint torques</span><span>Magnitude alone does not show direction.</span></div>
+      <div class="signed-title"><span>Signed joint torques<br><span class="subtle">Select an arm to inspect direction.</span></span><div class="segmented" role="group" aria-label="Arm shown in signed joint torque plots"><button class="active" id="plotLeft" aria-pressed="true">Left arm</button><button id="plotRight" aria-pressed="false">Right arm</button></div></div>
       <div class="chart-wrap"><canvas id="torqueCanvas" role="img" aria-label="Seven live joint torque plots in newton metres comparing MuJoCo reaction torque with the NEXT estimate"></canvas><div id="tooltip" class="tooltip"></div></div>
       <div class="chart-hint"><span>Each joint has its own Nm scale · hover for values</span><span>Time is simulation time</span></div>
     </section>
@@ -812,8 +817,9 @@ DASHBOARD_HTML = r"""<!doctype html>
   <script>
   'use strict';
   const $=id=>document.getElementById(id);
-  const ui={push:$('push'),auto:$('auto'),surface:$('surface'),normCanvas:$('normCanvas'),stop:$('stop'),arm:$('pushArm'),axis:$('pushAxis'),slider:$('forceSlider'),canvas:$('torqueCanvas'),tooltip:$('tooltip')};
-  const ctx=ui.canvas.getContext('2d'),normCtx=ui.normCanvas.getContext('2d');
+  const ui={push:$('push'),auto:$('auto'),surface:$('surface'),stop:$('stop'),arm:$('pushArm'),axis:$('pushAxis'),slider:$('forceSlider'),canvas:$('torqueCanvas'),tooltip:$('tooltip')};
+  const ctx=ui.canvas.getContext('2d');
+  const normCharts=['left','right'].map((side,index)=>({side,offset:index*7,canvas:$(side+'NormCanvas'),context:$(side+'NormCanvas').getContext('2d')}));
   const clientId=globalThis.crypto?.randomUUID?.()||('page-'+Date.now()+'-'+Math.random().toString(16).slice(2));
   let state=null, connected=false, lastGood=0, graphArm='left', held=null, sequence=0, hover=null, initialArmApplied=false;
   let normScale=.1, scales=Array(7).fill(.1), frameSerial=0, frameBusy=false, stopped=false;
@@ -866,7 +872,7 @@ DASHBOARD_HTML = r"""<!doctype html>
   document.addEventListener('visibilitychange',()=>{if(document.hidden)releasePush();});
   window.addEventListener('pagehide',()=>{releasePush(false);const payload=JSON.stringify({action:'stop',client_id:clientId,client_seq:++sequence});navigator.sendBeacon('/command',new Blob([payload],{type:'application/json'}));stopped=true;});
   setInterval(()=>{if(held)command(held);},100);
-  function chooseArm(arm){graphArm=arm;scales=Array(7).fill(.1);normScale=.1;hover=null;ui.tooltip.style.display='none';$('plotLeft').classList.toggle('active',arm==='left');$('plotRight').classList.toggle('active',arm==='right');$('plotLeft').setAttribute('aria-pressed',String(arm==='left'));$('plotRight').setAttribute('aria-pressed',String(arm==='right'));draw();}
+  function chooseArm(arm){graphArm=arm;scales=Array(7).fill(.1);hover=null;ui.tooltip.style.display='none';$('plotLeft').classList.toggle('active',arm==='left');$('plotRight').classList.toggle('active',arm==='right');$('plotLeft').setAttribute('aria-pressed',String(arm==='left'));$('plotRight').setAttribute('aria-pressed',String(arm==='right'));draw();}
   $('plotLeft').addEventListener('click',()=>chooseArm('left'));$('plotRight').addEventListener('click',()=>chooseArm('right'));
   function updateState(next){
     state=next;lastGood=performance.now();setConnection(true);
@@ -890,6 +896,7 @@ DASHBOARD_HTML = r"""<!doctype html>
     $('phase').textContent=String(state.phase||state.status||'Running').replaceAll('_',' ');
     $('modelState').textContent=state.ready?'Ready':`${state.history_fill||0} / ${state.history_required||50} samples`;
     $('modelState').style.color=state.ready?'var(--green)':'var(--muted)';
+    $('modelArchitecture').textContent=state.model_architecture==='independent_arms_lstm'?'Two independent arm LSTMs · measured position + velocity':'Shared arm LSTM · position + velocity + tracking error';
     $('rtf').textContent=num(state.rtf,2);$('inference').textContent=num(state.inference_ms,1);
     const force=Array.isArray(state.force_world)?state.force_world:[0,0,0];
     $('forceMagnitude').textContent=num(Math.hypot(...force),2)+' N';$('forceVector').textContent='['+force.map(x=>num(x,2)).join(', ')+'] N';
@@ -917,21 +924,24 @@ DASHBOARD_HTML = r"""<!doctype html>
   function chartSize(canvas=ui.canvas,context=ctx){const rect=canvas.getBoundingClientRect();const dpr=Math.min(window.devicePixelRatio||1,2);const width=Math.round(rect.width*dpr),height=Math.round(rect.height*dpr);if(canvas.width!==width||canvas.height!==height){canvas.width=width;canvas.height=height;}context.setTransform(dpr,0,0,dpr,0,0);return{w:rect.width,h:rect.height};}
   function torqueNorm(values,offset){if(!Array.isArray(values)||values.length<offset+7)return null;const arm=values.slice(offset,offset+7);return arm.every(finite)?Math.hypot(...arm):null;}
   function drawMagnitude(){
-    const{w,h}=chartSize(ui.normCanvas,normCtx),c=normCtx; c.clearRect(0,0,w,h);
-    const{rows,start,end}=plotData(),offset=graphArm==='left'?0:7,span=end-start;
-    const points=rows.map(r=>({t:r.t,truth:torqueNorm(r.truth,offset),estimate:torqueNorm(r.estimate,offset)}));
-    const latest=points[points.length-1];
-    $('truthNorm').textContent=num(latest?.truth,3);$('estimateNorm').textContent=num(latest?.estimate,3);
-    $('normHeading').textContent=(graphArm==='left'?'Left':'Right')+' arm · torque magnitude';
-    let maximum=.02;for(const p of points){if(finite(p.truth))maximum=Math.max(maximum,p.truth);if(finite(p.estimate))maximum=Math.max(maximum,p.estimate);}
+    const{rows,start,end}=plotData(),span=end-start;
+    const series=normCharts.map(chart=>({...chart,points:rows.map(r=>({t:r.t,truth:torqueNorm(r.truth,chart.offset),estimate:torqueNorm(r.estimate,chart.offset)}))}));
+    let maximum=.02;
+    for(const chart of series)for(const p of chart.points){if(finite(p.truth))maximum=Math.max(maximum,p.truth);if(finite(p.estimate))maximum=Math.max(maximum,p.estimate);}
     normScale=Math.max(niceMax(maximum*1.12),normScale*.98);
-    const left=43,right=10,top=9,bottom=23,pw=w-left-right,ph=h-top-bottom,x=t=>left+(t-start)/span*pw,y=v=>top+ph-v/normScale*ph;
-    c.font='10px -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif';c.textBaseline='middle';c.lineWidth=1;
-    for(let i=0;i<=2;i++){const value=i*normScale/2,yy=y(value);c.strokeStyle='#35475788';c.beginPath();c.moveTo(left,yy);c.lineTo(w-right,yy);c.stroke();c.fillStyle='#91a4b4';c.textAlign='right';c.fillText(value.toFixed(normScale<1?2:1),left-7,yy);}
-    for(let i=0;i<=4;i++){const t=start+i*span/4,xx=x(t);c.strokeStyle='#2b3a4844';c.beginPath();c.moveTo(xx,top);c.lineTo(xx,h-bottom);c.stroke();c.fillStyle='#91a4b4';c.textAlign=i===4?'right':i===0?'left':'center';c.fillText(t.toFixed(1)+' s',xx,h-9);}
-    function line(key,color){c.beginPath();c.strokeStyle=color;c.lineWidth=2;let pen=false,lastT=null;for(const p of points){if(!finite(p[key])){pen=false;continue;}if(!pen||(lastT!==null&&p.t-lastT>.1)){c.moveTo(x(p.t),y(p[key]));pen=true;}else c.lineTo(x(p.t),y(p[key]));lastT=p.t;}c.stroke();}
-    line('truth','#5cd4d0');line('estimate','#ffad68');
-    if(!points.length){c.textAlign='center';c.fillStyle='#91a4b4';c.fillText('Waiting for torque samples…',w/2,h/2);}
+    for(const{side,canvas,context:c,points}of series){
+      const{w,h}=chartSize(canvas,c);c.clearRect(0,0,w,h);
+      const latest=points[points.length-1];
+      $(side+'TruthNorm').textContent=num(latest?.truth,3);$(side+'EstimateNorm').textContent=num(latest?.estimate,3);
+      canvas.dataset.scaleMax=String(normScale);
+      const left=38,right=7,top=9,bottom=23,pw=w-left-right,ph=h-top-bottom,x=t=>left+(t-start)/span*pw,y=v=>top+ph-v/normScale*ph;
+      c.font='10px -apple-system,BlinkMacSystemFont,Segoe UI,sans-serif';c.textBaseline='middle';c.lineWidth=1;
+      for(let i=0;i<=2;i++){const value=i*normScale/2,yy=y(value);c.strokeStyle='#35475788';c.beginPath();c.moveTo(left,yy);c.lineTo(w-right,yy);c.stroke();c.fillStyle='#91a4b4';c.textAlign='right';c.fillText(value.toFixed(normScale<1?2:1),left-6,yy);}
+      for(let i=0;i<=2;i++){const t=start+i*span/2,xx=x(t);c.strokeStyle='#2b3a4844';c.beginPath();c.moveTo(xx,top);c.lineTo(xx,h-bottom);c.stroke();c.fillStyle='#91a4b4';c.textAlign=i===2?'right':i===0?'left':'center';c.fillText(t.toFixed(1)+' s',xx,h-9);}
+      function line(key,color){c.beginPath();c.strokeStyle=color;c.lineWidth=2;let pen=false,lastT=null;for(const p of points){if(!finite(p[key])){pen=false;continue;}if(!pen||(lastT!==null&&p.t-lastT>.1)){c.moveTo(x(p.t),y(p[key]));pen=true;}else c.lineTo(x(p.t),y(p[key]));lastT=p.t;}c.stroke();}
+      line('truth','#5cd4d0');line('estimate','#ffad68');
+      if(!points.length){c.textAlign='center';c.fillStyle='#91a4b4';c.fillText('Waiting for torque samples…',w/2,h/2);}
+    }
   }
   function draw(){
     drawMagnitude();
@@ -958,7 +968,8 @@ DASHBOARD_HTML = r"""<!doctype html>
   }
   ui.canvas.addEventListener('pointermove',event=>{const r=ui.canvas.getBoundingClientRect();hover={x:event.clientX-r.left,y:event.clientY-r.top};draw();});ui.canvas.addEventListener('pointerleave',()=>{hover=null;ui.tooltip.style.display='none';draw();});
   new ResizeObserver(()=>draw()).observe(ui.canvas);
-  new ResizeObserver(()=>drawMagnitude()).observe(ui.normCanvas);
+  const normObserver=new ResizeObserver(()=>drawMagnitude());
+  normCharts.forEach(chart=>normObserver.observe(chart.canvas));
   updateForceLabel();draw();pollState();getFrame();
   </script>
 </body>
@@ -1063,6 +1074,7 @@ def main():
     failure = None
     try:
         print(f"Loading checkpoint: {estimator.checkpoint_path}", flush=True)
+        print(f"Estimator: {estimator.model_architecture}; inputs: {estimator.feature_order}", flush=True)
         print("Building MuJoCo scene…", flush=True)
         with surface.builder() if surface is not None else nullcontext():
             plant = PushPlant(scene_for_run(output, q, .01), output/"plant", profile=profile,
@@ -1157,6 +1169,7 @@ def main():
                 with shared.lock:
                     shared.state = dict(time_s=current, phase=phase, force_world=external_force.tolist(),
                         mode=args.mode, surface_arm=args.surface_arm,
+                        model_architecture=estimator.model_architecture, model_inputs=estimator.feature_order,
                         surface_running=(surface_program is not None and
                             (surface_program.started is not None or surface_program.retract_started is not None)),
                         surface_force_norm_n=float(np.linalg.norm(external_force)) if surface_result is not None else 0.,
