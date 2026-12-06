@@ -20,13 +20,20 @@ def decode_mit(value):
 
 class StreamContract:
     """Command liveness is separate from the clock of feedback used by IK."""
-    def __init__(self, timeout_s, feedback_timeout_s, *, metadata=None, clock=time.monotonic):
+    def __init__(self, timeout_s, feedback_timeout_s, *, metadata=None, clock=time.monotonic,
+                 sim_leader_position=False, leader_arms=('left',)):
         if not all(math.isfinite(v) and v > 0 for v in (timeout_s, feedback_timeout_s)):
             raise ValueError('Stream timeouts must be finite and positive')
         self.timeout, self.feedback_timeout, self.clock = timeout_s, feedback_timeout_s, clock
         self.latest = None
         self.fault = None
         self.limits = None if metadata is None else metadata['actuation_limits']
+        self.sim_leader_position = sim_leader_position
+        from hexfellow_deploy.robot.joints import LEFT, RIGHT, leader_arm_joints
+        leader = leader_arm_joints(leader_arms)
+        # Arm joints (LEFT+RIGHT order) that keep continuity and effort admission
+        # in absolute leader mode: every arm that is not leader-driven.
+        self.checked_arm_joints = np.array([i for i, n in enumerate(LEFT+RIGHT) if n not in leader], dtype=int)
         self.previous_position = None
         self.previous_velocity = None
         self.previous_acceleration = None
@@ -53,7 +60,7 @@ class StreamContract:
         self.previous_acceleration = np.zeros(len(JOINTS))
 
     def _validate_profile(self, frame, measured, mit, position, base):
-        from hexfellow_deploy.robot.joints import JOINTS
+        from hexfellow_deploy.robot.joints import JOINTS, LEFT
         limits = self.limits
         if limits is None:
             return None, None
@@ -76,7 +83,15 @@ class StreamContract:
             raise ValueError('MIT and physical reference velocity disagree')
         if np.any(np.abs(velocity) > np.asarray(limits['velocity'])+1e-7):
             raise ValueError('Reference exceeds configured velocity bounds')
-        if not np.allclose((q[1:]-self.previous_position[1:])/dt, mit.velocity, atol=1e-6, rtol=0):
+        step_velocity = (q[1:]-self.previous_position[1:])/dt
+        arms = slice(None)
+        if self.sim_leader_position:
+            # Only leader-arm position targets can step. The MIT damping term uses
+            # zero desired velocity, independently of the sampled target steps.
+            if np.any(velocity) or np.any(base):
+                raise ValueError('Absolute leader targets require zero desired velocity and a fixed base')
+            arms = self.checked_arm_joints
+        if not np.allclose(step_velocity[arms], mit.velocity[arms], atol=1e-6, rtol=0):
             raise ValueError('Discontinuous MIT position reference')
         if self.locked_lift_position is not None and (
                 abs(q[0]-self.locked_lift_position) > 1e-9 or abs(velocity[0]) > 1e-9):
@@ -103,7 +118,11 @@ class StreamContract:
             raise ValueError('Measured joint speed exceeds physical bounds')
         effort = mit.kp*(mit.position-actual_q[1:])+mit.kd*(mit.velocity-actual_v[1:])+mit.torque_ff
         bounds = np.asarray(limits['effort'])
-        if np.any(np.abs(effort) > bounds+1e-7) or np.any(np.abs(mit.torque_ff) > bounds+1e-7):
+        # The simulated mirrored arm accepts position steps; MuJoCo clamps its
+        # combined PD + feedforward torque at each physics step. Other arms
+        # retain predicted-effort admission. Feedforward is bounded everywhere.
+        if (not np.isfinite(effort).all() or np.any(np.abs(effort[arms]) > bounds[arms]+1e-7)
+                or np.any(np.abs(mit.torque_ff) > bounds+1e-7)):
             raise ValueError('Predicted MIT effort exceeds configured bounds')
         if (np.linalg.norm(base[:2]) > limits['base_linear']+1e-8
                 or abs(base[2]) > limits['base_angular']+1e-8):

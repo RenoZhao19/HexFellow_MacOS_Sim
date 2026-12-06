@@ -72,7 +72,8 @@ class LiftPositionServo:
 
 class SimulationPlant:
     def __init__(self, scene_path, output, *, submit_delay_s=0., effort_limits=None, profile=None,
-                 lift_speed_limit_m_s=.025, realtime=True):
+                 lift_speed_limit_m_s=.025, realtime=True, left_gravity_compensation=True,
+                 leader_arms=('left',)):
         if not np.isfinite(submit_delay_s) or submit_delay_s < 0:
             raise ValueError('Submission delay must be finite and nonnegative')
         if not realtime and submit_delay_s != 0:
@@ -93,6 +94,10 @@ class SimulationPlant:
         self.model, self.data = self.scene.model, self.scene.data
         self.sensor = EncoderReader(self.model)
         self.arm_names = LEFT+RIGHT
+        # Historical name: False removes gravity feedforward from every leader arm.
+        self.left_gravity_compensation = left_gravity_compensation
+        from .robot.joints import leader_arm_joints
+        self.gravity_free_arm_joints = () if left_gravity_compensation else leader_arm_joints(leader_arms)
         if effort_limits is None or profile is None:
             raise ValueError('MIT simulation requires the shared deployment profile and effort limits')
         self.arm_ids = np.array([self.model.actuator('position_'+n).id for n in self.arm_names])
@@ -117,8 +122,10 @@ class SimulationPlant:
         arm_qpos = [int(self.model.joint(n).qposadr[0]) for n in self.arm_names]
         arm_dofs = [int(self.model.joint(n).dofadr[0]) for n in self.arm_names]
         mujoco.mj_forward(self.model, self.data)
+        initial_ff = self.data.qfrc_bias[arm_dofs]
+        initial_ff[[n in self.gravity_free_arm_joints for n in self.arm_names]] = 0.
         self.data.ctrl[self.arm_ids] = (-self.model.actuator_biasprm[self.arm_ids, 1]*self.data.qpos[arm_qpos]
-            -self.model.actuator_biasprm[self.arm_ids, 2]*self.data.qvel[arm_dofs]+self.data.qfrc_bias[arm_dofs])
+            -self.model.actuator_biasprm[self.arm_ids, 2]*self.data.qvel[arm_dofs]+initial_ff)
         self.data.ctrl[self.lift_servo.actuator] = self.data.qfrc_bias[self.lift_servo.dof]
         self.model.key_ctrl[self.model.key('initial').id] = self.data.ctrl
         mujoco.mj_saveLastXML(str(Path(output)/'plant.xml'), self.model)
@@ -204,8 +211,11 @@ class SimulationPlant:
     def _capture(self):
         measured = self.sensor.read(self.data.sensordata, self.clock())
         # Plant coordinates go only to the renderer, never the policy topic.
+        # effort_nm is the arm motor torque at this state (LEFT+RIGHT), the
+        # simulated counterpart of SDK "eff"; only the NEXT sample log reads it.
         self.snapshot = dict(measured=measured, received={n: measured["timestamp_s"] for n in ("left","right","theta","base")}, sim_s=float(self.data.time),
-                             qpos=self.data.qpos.tolist(), qvel=self.data.qvel.tolist())
+                             qpos=self.data.qpos.tolist(), qvel=self.data.qvel.tolist(),
+                             effort_nm=self.data.actuator_force[self.arm_ids].tolist())
 
     def _cycle(self):
         pending = self.pending
@@ -369,7 +379,9 @@ class SimulationPlant:
             mode='MIT', profile_torque_limits_nm=self.model.actuator_forcerange[self.arm_ids].tolist(),
             maximum_observed_torque_nm=self.max_torque.tolist(),
             maximum_observed_lift_speed_m_s=self.max_lift_speed,
-            gravity_compensation='arm_MIT_feedforward_and_lift_inner_servo',
+            gravity_compensation=('arm_MIT_feedforward_and_lift_inner_servo' if self.left_gravity_compensation
+                                  else 'lift_inner_servo_and_non_leader_arm_MIT_feedforward'),
+            gravity_free_arm_joints=list(self.gravity_free_arm_joints),
             lift_servo=self.lift_servo.metadata()), indent=2))
         #####################################################################
         # If the samples are not empty then we save it 
