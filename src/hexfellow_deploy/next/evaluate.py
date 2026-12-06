@@ -16,30 +16,33 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .model import TorqueEstimator
+from .checkpoint import LEGACY_FEATURE_ORDER, load_estimator, make_features
 
 
-FEATURE_ORDER = ["q", "qdot", "q_cmd_minus_q"]
+# Retained for callers of the legacy trainer; new callers pass their feature order.
+FEATURE_ORDER = LEGACY_FEATURE_ORDER
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def read_episode(path, names, dt):
+def read_episode(path, names, dt, feature_order=FEATURE_ORDER):
     """Read aligned rows; fail on gaps instead of making windows across them."""
     with np.load(path, allow_pickle=False) as data:
         if data["joint_names"].astype(str).tolist() != names:
             raise ValueError(f"Joint names/order differ: {path}")
         t = np.asarray(data["time_s"], dtype=np.float64)
-        q, v, cmd, torque = [np.asarray(data[k], dtype=np.float32)
-                            for k in ("q", "qdot", "q_cmd", "tau_motor")]
+        q, v, torque = [np.asarray(data[k], dtype=np.float32)
+                        for k in ("q", "qdot", "tau_motor")]
+        cmd = (np.asarray(data["q_cmd"], dtype=np.float32)
+               if feature_order == FEATURE_ORDER else None)
     if t.ndim != 1 or len(t) < 2:
         raise ValueError(f"Not enough timestamps: {path}")
-    if any(a.shape != (len(t), len(names)) for a in (q, v, cmd, torque)):
+    if any(a.shape != (len(t), len(names)) for a in (q, v, torque)):
         raise ValueError(f"Invalid joint-array shape: {path}")
-    if not all(np.isfinite(a).all() for a in (t, q, v, cmd, torque)):
+    if not all(np.isfinite(a).all() for a in (t, q, v, torque)):
         raise ValueError(f"Nonfinite values: {path}")
     if not np.allclose(np.diff(t), dt, atol=1e-6, rtol=0):
         raise ValueError(f"Sample interval differs from checkpoint or has gaps: {path}")
-    return dict(time_s=t, q=q, qdot=v, features=np.concatenate([q, v, cmd-q], axis=1),
+    return dict(time_s=t, q=q, qdot=v, features=make_features(q, v, cmd, feature_order),
                 torque=torque)
 
 
@@ -88,10 +91,10 @@ def source_path(value):
 
 
 def dataset_records(checkpoint):
-    """Validate version-2 dataset identities, including sources that have moved."""
+    """Validate suite dataset identities, including sources that have moved."""
     splits = checkpoint.get("dataset_splits")
     if not isinstance(splits, dict):
-        raise ValueError("Version-2 checkpoint lacks dataset_splits.")
+        raise ValueError("Suite checkpoint lacks dataset_splits.")
     records, paths, hashes = [], set(), set()
     for split in ("train", "validation"):
         rows = splits.get(split)
@@ -117,9 +120,9 @@ def dataset_records(checkpoint):
 def resolve_training(checkpoint, override, names, dt, history, validation_override=None):
     """Use a saved suite baseline, or reconstruct our legacy trainer's baseline."""
     schema = checkpoint.get("schema_version", 1)
-    if schema == 2:
+    if schema in (2, 3):
         if override is not None or validation_override is not None:
-            raise ValueError("Version-2 checkpoints already store their baseline and dataset "
+            raise ValueError("Suite checkpoints already store their baseline and dataset "
                              "identities; omit --train-data and --validation-data.")
         records = dataset_records(checkpoint)
         raw_baseline = checkpoint.get("baseline_torque_nm")
@@ -280,32 +283,21 @@ def main():
         parser.error("Batch size must be positive and movement threshold finite and nonnegative.")
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     print("Checkpoint:", args.checkpoint.resolve())
+    model, mean, scale, feature_order = load_estimator(checkpoint)
     names, history = checkpoint["joint_names"], int(checkpoint["history"])
     dt = float(checkpoint["sample_interval_s"])
-    if (checkpoint["feature_order"] != FEATURE_ORDER or checkpoint["target"] != "tau_motor"
-            or checkpoint["target_units"] != "Nm" or len(names) != 14
-            or checkpoint["n_joints"] != len(names) or history < 1 or not np.isfinite(dt) or dt <= 0):
-        raise ValueError("Checkpoint is not compatible with this 14-joint evaluator.")
-    mean = torch.as_tensor(checkpoint["input_mean"], dtype=torch.float32)
-    scale = torch.as_tensor(checkpoint["input_scale"], dtype=torch.float32)
-    if (mean.shape != (42,) or scale.shape != (42,) or not torch.isfinite(mean).all()
-            or not torch.isfinite(scale).all() or not (scale > 0).all()):
-        raise ValueError("Invalid saved input normalization.")
-    model = TorqueEstimator(n_joints=len(names))
-    model.load_state_dict(checkpoint["model_state_dict"], strict=True)
-    model.eval()
     paths, collection = collect_paths(args.data)
     baseline, excluded, baseline_info = resolve_training(
         checkpoint, args.train_data, names, dt, history, args.validation_data)
     excluded_hashes = {digest(path) for path in excluded}
-    if checkpoint.get("schema_version", 1) == 2:
+    if checkpoint.get("schema_version", 1) in (2, 3):
         # File hashes still identify used episodes after moving or deleting sources.
         excluded_hashes.update(row["sha256"] for row in dataset_records(checkpoint))
     episodes = []
     for path in paths:
         if path in excluded or digest(path) in excluded_hashes:
             raise ValueError(f"Test data reuses a training/validation recording: {path}")
-        ep = read_episode(path, names, dt)
+        ep = read_episode(path, names, dt, feature_order)
         predicted = predict_episode(model, ep, mean, scale, history, args.batch_size)
         actual = ep["torque"][history-1:]
         moving = np.max(np.abs(ep["qdot"][history-1:]), axis=1) > args.moving_threshold
@@ -322,6 +314,8 @@ def main():
                    joint_names=names, moving_threshold_rad_s=args.moving_threshold,
                    moving_fraction=float(moving.mean()), checkpoint=str(args.checkpoint.resolve()),
                    checkpoint_sha256=digest(args.checkpoint), checkpoint_epoch=checkpoint.get("epoch"),
+                   model_architecture=checkpoint.get("model_architecture", "shared_lstm"),
+                   feature_order=feature_order,
                    baseline=baseline_info, collection=collection,
                    q_min_rad=q.min(axis=0).tolist(), q_max_rad=q.max(axis=0).tolist(),
                    peak_abs_velocity_rad_s=np.abs(v).max(axis=0).tolist(),
