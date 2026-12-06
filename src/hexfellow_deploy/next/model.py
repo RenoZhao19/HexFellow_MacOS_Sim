@@ -1,14 +1,17 @@
+"""Causal torque estimators; legacy checkpoints retain their original layout."""
+
+import torch
 from torch import nn
 
 class TorqueEstimator(nn.Module):
   
-  def __init__(self, n_joints = 14):
+  def __init__(self, n_joints = 14, features_per_joint = 3):
     super().__init__()
 
-    # input size would be 42 (12 * 3) since we have q, qdot, and tracking error(qcmd - q)
+    # Legacy checkpoints use q, qdot, and tracking error (14 * 3 inputs).
     # I'm storing an LSTM inside the model (Long short-term memory)
     self.lstm = nn.LSTM(
-      input_size = 3 * n_joints,
+      input_size = features_per_joint * n_joints,
       hidden_size = 128,
       num_layers = 2,
       batch_first = True,
@@ -34,4 +37,26 @@ class TorqueEstimator(nn.Module):
 
     # output is (batch_size, n_joints)
     return self.head(latest)
+
+
+class IndependentArmTorqueEstimator(nn.Module):
+    """Two independent LSTMs using only each arm's measured position/velocity.
+
+    Input shape is (batch, history, 28), ordered [q_left, q_right,
+    qdot_left, qdot_right]. Output shape is (batch, 14), left then right.
+    There are no shared parameters or hidden states between arms. Joint
+    interactions within an arm are retained by its seven-joint predictor.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.left = TorqueEstimator(n_joints=7, features_per_joint=2)
+        self.right = TorqueEstimator(n_joints=7, features_per_joint=2)
+
+    def forward(self, history):
+        if history.ndim != 3 or history.shape[-1] != 28:
+            raise ValueError("Independent arm inference expects (batch, history, 28).")
+        left_history = torch.cat((history[..., :7], history[..., 14:21]), dim=-1)
+        right_history = torch.cat((history[..., 7:14], history[..., 21:28]), dim=-1)
+        return torch.cat((self.left(left_history), self.right(right_history)), dim=-1)
 
