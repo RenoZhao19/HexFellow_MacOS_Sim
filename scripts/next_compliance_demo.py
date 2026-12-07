@@ -34,6 +34,40 @@ def smooth(u):
     return u**3 * (10. - 15.*u + 6.*u*u)
 
 
+def straight_line_motion(elapsed, length=.14, stroke_seconds=6.):
+    """Forward/back scalar position and velocity with zero endpoint acceleration.
+
+    The hand starts at its existing pose and travels +world X by ``length``.
+    Each stroke is a minimum-jerk segment; no circular or lateral component.
+    """
+    if elapsed <= 0.:
+        return 0., 0.
+    phase = (elapsed % (2.*stroke_seconds))/stroke_seconds
+    forward = phase < 1.
+    u = phase if forward else phase-1.
+    position = length*(smooth(u) if forward else 1.-smooth(u))
+    speed = length*30.*u*u*(1.-u)**2/stroke_seconds
+    return position, speed if forward else -speed
+
+
+def elbow_sweep_direction(elapsed, arm):
+    """Prescribed diagonal cone sweep, not contact-truth feedback.
+
+    Center follows the nominal arm's useful elbow self-motion direction. The
+    cone stays in one hemisphere, so a full circle cannot cancel the new posture.
+    """
+    import numpy as np
+    # Back/down leaves more wrist-joint clearance than the opposite direction.
+    center = -np.array([.690, .237 if arm == "left" else -.237, .684])
+    center /= np.linalg.norm(center)
+    tangent = np.cross(center, np.array([0., 0., 1.]))
+    tangent /= np.linalg.norm(tangent)
+    other = np.cross(center, tangent)
+    direction = (center + .35*np.sin(2.*np.pi*elapsed/5.)*tangent
+                 + .25*np.cos(2.*np.pi*elapsed/7.)*other)
+    return direction/np.linalg.norm(direction)
+
+
 @contextmanager
 def anchored_scene():
     """Physically weld the mobile support to world for this arm-only experiment.
@@ -113,7 +147,8 @@ class DemoProgram:
 
     def force(self, now):
         arm, location = self.args.arm, ("elbow" if self.args.mode == "posture" else "tcp")
-        axis, magnitude = "x", 0.
+        axis = {"static": "x", "posture": "sweep", "trajectory": "oppose"}[self.args.mode]
+        magnitude = 0.
         if self.manual is not None:
             received, command = self.manual
             if time.monotonic() - received < .3:
@@ -124,18 +159,50 @@ class DemoProgram:
             self.phase = "Hold" if self.held else ("Ready" if now >= 3. else "Warmup / bias calibration")
             return arm, location, axis, magnitude
         elapsed = now-self.start
-        on, off = ((5., 10.) if self.args.mode == "trajectory" else (2., 7.))
+        on, off = (2., 9.) if self.args.mode == "posture" else (2., 7.)
         ramp = smooth((elapsed-on)/.5) * (1.-smooth((elapsed-off)/.5))
+        if self.args.mode == "trajectory":
+            # Hinder the middle of each of the first two strokes, then let the
+            # following cycle run freely. Do not push outward at a turnaround.
+            stroke = self.args.stroke_seconds
+            on, off = stroke/3., 2.*stroke/3.
+            ramp = sum(smooth((elapsed-a)/.35)*(1.-smooth((elapsed-b)/.35))
+                       for a, b in ((on, off), (stroke+on, stroke+off)))
         if not getattr(self, "force_cancelled", False):
             magnitude = self.args.force*ramp
         if magnitude:
-            self.phase = "Elbow push / reconfigure" if location == "elbow" else "Push / yield"
+            self.phase = ("Varying elbow push / reconfigure" if location == "elbow" else
+                          "Opposing travel / hindering" if self.args.mode == "trajectory" else "Push / yield")
         elif elapsed < on:
             self.phase = "Trajectory / baseline" if self.args.mode == "trajectory" else "Baseline"
         else:
             self.phase = "Recover to moving trajectory" if self.args.mode == "trajectory" else (
                 "Retain new posture" if self.args.mode == "posture" else "Return to hand goal")
         return arm, location, axis, magnitude
+
+    def line_motion(self, now):
+        if self.args.mode != "trajectory" or self.start is None or self.held:
+            return 0., 0.
+        return straight_line_motion(max(0., now-self.start), self.args.line_length,
+                                    self.args.stroke_seconds)
+
+    def force_vector(self, now, arm, axis, magnitude):
+        """Physical force applied by the simulated experiment, never feedback."""
+        import numpy as np
+        force = np.zeros(3)
+        if axis in ("x", "y", "z"):
+            force[("x", "y", "z").index(axis)] = magnitude
+        elif axis == "sweep":
+            force = magnitude*elbow_sweep_direction(now-(self.start or 0.), arm)
+        elif axis == "oppose":
+            # Fade continuously at zero speed; always oppose, even if a manual
+            # client's signed strength is negative. No actual velocity/truth is
+            # needed to define this prescribed opposing-force experiment.
+            _, speed = self.line_motion(now)
+            force[0] = -abs(magnitude)*np.tanh(speed/.012)
+        else:
+            raise ValueError("Unknown physical push direction")
+        return force
 
 
 def save(output, rows, metadata, failure):
@@ -152,6 +219,8 @@ def save(output, rows, metadata, failure):
             final_position_error_m=data["position_error_m"][-1].tolist(),
             final_orientation_error_deg=data["rotation_error_deg"][-1].tolist(),
             final_posture_change_rad=data["posture_change_rad"][-1].tolist(),
+            final_elbow_displacement_m=data["elbow_displacement_m2"][-1].tolist(),
+            peak_elbow_displacement_m=data["elbow_displacement_m2"].max(axis=0).tolist(),
             peak_posture_change_rad=data["posture_change_rad"].max(axis=0).tolist(),
             peak_compliant_offset_m=data["displacement_m"].max(axis=0).tolist(),
             ready_samples=int(valid.sum()), pushed_samples=int(active.sum()),
@@ -206,6 +275,8 @@ def main():
     parser.add_argument("--damping-ratio", type=float, default=1.)
     parser.add_argument("--gate-on", type=float, default=1., help="Estimated arm torque norm to enable feedback, Nm")
     parser.add_argument("--gate-off", type=float, default=.60, help="Lower torque norm to release feedback, Nm")
+    parser.add_argument("--line-length", type=float, default=.14, help="Trajectory forward stroke length in metres, 0.04 to 0.16")
+    parser.add_argument("--stroke-seconds", type=float, default=6., help="Time for each one-way line stroke, 4 to 12 seconds")
     parser.add_argument("--disable-compliance", action="store_true", help="Comparison: original hand targets with NEXT observation only")
     parser.add_argument("--output", default="runs/next_compliance_"+datetime.now().strftime("%Y%m%d_%H%M%S"))
     parser.add_argument("--auto", action="store_true")
@@ -217,11 +288,13 @@ def main():
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
     if (not all(math.isfinite(x) for x in (args.force, args.duration, args.fps, args.stiffness,
-                                         args.damping_ratio, args.gate_on, args.gate_off))
+                                         args.damping_ratio, args.gate_on, args.gate_off,
+                                         args.line_length, args.stroke_seconds))
             or not 0 <= args.force <= 15 or args.duration < 0 or not 1 <= args.fps <= 30
             or not 0 <= args.port <= 65535 or not 40 <= args.stiffness <= 300
-            or not .7 <= args.damping_ratio <= 2. or not 0 < args.gate_off < args.gate_on):
-        parser.error("Invalid settings: force[0,15], stiffness[40,300], damping ratio[.7,2], fps[1,30], gate-on > gate-off > 0")
+            or not .7 <= args.damping_ratio <= 2. or not 0 < args.gate_off < args.gate_on
+            or not .04 <= args.line_length <= .16 or not 4. <= args.stroke_seconds <= 12.):
+        parser.error("Invalid settings: force[0,15], stiffness[40,300], damping ratio[.7,2], fps[1,30], gate-on > gate-off > 0, line-length[.04,.16], stroke-seconds[4,12]")
     if args.fast and not args.headless:
         parser.error("--fast requires --headless")
     if args.headless and args.duration <= 0:
@@ -248,7 +321,8 @@ def main():
     estimator = RollingEstimator(args.checkpoint, list(JOINTS[1:]), threads=1)
     if estimator.schema_version != 3 or estimator.feature_order != ["q", "qdot"]:
         raise ValueError("Use the independent q/qdot checkpoint for closed-loop compliance")
-    settings = replace(ComplianceConfig(), stiffness_position=args.stiffness, damping_ratio=args.damping_ratio)
+    settings = replace(ComplianceConfig(), stiffness_position=args.stiffness, damping_ratio=args.damping_ratio,
+                       max_null_excursion=.85 if args.mode == "posture" else .60)
     profile_path = experiment_profile(output, hz=100, version="v1")
     document = yaml.safe_load(profile_path.read_text())
     document["posture_policy"] = None
@@ -285,17 +359,15 @@ def main():
     def nominal_goals(now):
         goals = {s: p.copy() for s, p in (held_goals if program.held else start).items()}
         if args.mode == "trajectory" and program.start is not None and not program.held:
-            elapsed = max(0., now-program.start)
-            blend = smooth(elapsed/2.)
-            angle = 2.*np.pi*elapsed/12.
-            goals[args.arm].translation += blend*np.array([.035*np.sin(angle), 0., .025*(1.-np.cos(angle))])
+            position, _ = program.line_motion(now)
+            goals[args.arm].translation[0] += position
         return goals
 
     class PushedPlant(SimulationPlant):
         def _cycle(self):
-            arm, location, axis, magnitude = program.force(float(self.data.time))
-            force = np.zeros(3)
-            force[("x", "y", "z").index(axis)] = magnitude
+            now = float(self.data.time)
+            arm, location, axis, magnitude = program.force(now)
+            force = program.force_vector(now, arm, axis, magnitude)
             if location == "tcp":
                 site = self.model.site(arm+"_tcp")
                 body_id = int(self.model.site_bodyid[site.id])
@@ -322,6 +394,7 @@ def main():
         sign="Plot reaction=motor-predicted_free; force-on-robot controller input=-reaction minus stationary bias",
         truth_usage="MuJoCo applied forces and base pose are logging/rendering only; never estimator or controller inputs",
         nullspace="Posture mode adapts from estimated null torque; static and trajectory modes retain startup posture preference",
+        disturbance="Static: +X; posture: prescribed tangent-biased diagonal cone sweep; trajectory: opposing planned +X/-X line velocity",
         bias_calibration="Frozen median of raw estimated torque-on-robot from initial stationary interval [1,3) seconds",
         target_timing="compliant_tcp was commanded at controller_timestamp_s; desired_tcp and measured_tcp are evaluated at time_s one cycle later",
         feedback_gate=f"Per arm: filtered estimated-torque norm activates at {args.gate_on} Nm and releases below {args.gate_off} Nm; no known-force labels")
@@ -334,6 +407,9 @@ def main():
         plant.physics_audit = audit
         base_q = [int(plant.model.joint(n).qposadr[0]) for n in plant.base_joints]
         base_initial = plant.data.qpos[base_q].copy()
+        elbow_ids = [plant.model.body("maver_x4_asm_7_urdf_SLDASM"+
+                     ("2" if s == "right" else "")+"_link_4").id for s in SIDES]
+        elbow_initial = plant.data.xpos[elbow_ids].copy()
         # Visualization transform only. Control uses measured-encoder FK in robot base coordinates.
         display_offset = {s: plant.data.site(s+"_tcp").xpos.copy()-start[s].translation for s in SIDES}
         if not args.headless:
@@ -437,6 +513,10 @@ def main():
             rotation_error = np.array([np.linalg.norm(pin.log3(goals[s].rotation.T@actual[s].rotation))*180/np.pi for s in SIDES])
             displacement = np.array([np.linalg.norm(observations[s]["offset"][:3]) for s in SIDES])
             posture_change = np.array([np.linalg.norm(q_after[arm_slices[s]]-q_initial[arm_slices[s]]) for s in SIDES])
+            elbow_world = plant.data.xpos[elbow_ids].copy()
+            elbow_displacement = np.linalg.norm(elbow_world-elbow_initial, axis=1)
+            _, planned_speed = program.line_motion(current)
+            planned_velocity = np.array([planned_speed, 0., 0.])
             estimated = np.full(14, np.nan) if residual is None else residual.copy()
             limited = any(o["limited"] for o in observations.values())
             row.update(tau_predicted_free=np.full(14, np.nan) if prediction is None else prediction,
@@ -452,6 +532,8 @@ def main():
                 measured_tcp=np.array([actual[s].homogeneous for s in SIDES]),
                 position_error_m=position_error, rotation_error_deg=rotation_error,
                 displacement_m=displacement, posture_change_rad=posture_change,
+                elbow_world=elbow_world, elbow_displacement_m2=elbow_displacement,
+                planned_velocity_world=planned_velocity,
                 nullspace_posture_reference=posture[1:].copy(), ready=calibrated,
                 target_limited=limited, saturated=audit.saturated_steps > before_saturation,
                 other_contacts=audit.steps > before_contact,
@@ -471,6 +553,8 @@ def main():
                         trace=list(trace), force_world=plant.push_force.tolist(), push_arm=plant.push_arm,
                         position_error_m2=position_error.tolist(), rotation_error_deg2=rotation_error.tolist(),
                         displacement_m2=displacement.tolist(), posture_change_rad2=posture_change.tolist(),
+                        elbow_displacement_m2=elbow_displacement.tolist(),
+                        planned_velocity_world=planned_velocity.tolist(),
                         target_limited=limited, saturated=bool(row["saturated"]),
                         torque_feedback_active=feedback_active,
                         status=("Stop/Hold latched · click Run demo to resume" if program.held else
@@ -491,10 +575,12 @@ def main():
                 if elapsed_wall >= next_render:
                     path = []
                     if args.mode == "trajectory":
-                        for angle in np.linspace(0., 2.*np.pi, 81):
-                            path.append(start[args.arm].translation+display_offset[args.arm]+np.array([.035*np.sin(angle), 0., .025*(1.-np.cos(angle))]))
+                        for distance in np.linspace(0., args.line_length, 21):
+                            path.append(start[args.arm].translation+display_offset[args.arm]+np.array([distance, 0., 0.]))
                     extra = dict(goals_world=np.array([goals[s].translation+display_offset[s] for s in SIDES]),
                         compliant_world=np.array([targets[s].translation+display_offset[s] for s in SIDES]), path_world=np.asarray(path))
+                    if args.mode == "posture":
+                        extra.update(elbow_initial_world=elbow_initial, elbow_world=elbow_world)
                     try:
                         snapshots.put_nowait((plant.data.qpos.copy(), plant.data.qvel.copy(), plant.push_force.copy(),
                             plant.push_arm, current, plant.push_point.copy(), extra))
