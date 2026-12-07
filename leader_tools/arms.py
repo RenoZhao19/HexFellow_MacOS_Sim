@@ -12,6 +12,7 @@ ROBOT_JOINTS = {
     'left': tuple(f'maver_x4_asm_7_urdf_SLDASM_joint_{i}' for i in range(1, 8)),
     'right': tuple(f'maver_x4_asm_7_urdf_SLDASM2_joint_{i}' for i in range(1, 8)),
 }
+BASE_LINKS = {'left': 'maver_x4_asm_7_urdf_SLDASM_base_link', 'right': 'maver_x4_asm_7_urdf_SLDASM2_base_link'}
 WRIST_LINKS = {'left': 'maver_x4_asm_7_urdf_SLDASM_link_7', 'right': 'maver_x4_asm_7_urdf_SLDASM2_link_7'}
 # Right joint angles that reproduce the exact sagittal mirror image of a left
 # configuration in the Hexfellow URDF: q_right = RIGHT_MIRROR_SIGNS * q_left.

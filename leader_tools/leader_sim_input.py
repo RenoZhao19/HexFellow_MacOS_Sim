@@ -18,9 +18,10 @@ from hexfellow_deploy.runtime.components.interface.base_interface import DABaseI
 from hexfellow_deploy.robot.kinematics import Kinematics
 from hexfellow_deploy.robot.assembly import load_assembly
 from hexfellow_deploy.interfaces.contract import Action
+from hexfellow_deploy.robot.joints import JOINTS
 from arms import ROBOT_JOINTS, SIDES, parse_arms
 from preview_leader import load_mapping, ContinuousEncoderMapping, positions
-from read_leader import Reader, JOINTS
+from read_leader import Reader
 
 
 class StartPoseGate:
@@ -43,6 +44,33 @@ class StartPoseGate:
             self.inside_since = sample_time
         ready = self.inside_since is not None and sample_time - self.inside_since >= self.dwell_s
         return offsets, ready
+
+
+class JointLimiter:
+    """Stop leader targets just inside the controller's position bounds.
+
+    The leader can bend further than the robot (J6 and J7 especially). Targets stop
+    at the bound and follow again once the leader returns; the controller and the
+    actuator still reject anything outside their own bounds.
+    """
+    # Room for tracking overshoot: HOLD latches the measured angle, which must
+    # itself remain an admissible reference.
+    margin_deg = 1.
+
+    def __init__(self, metadata):
+        limits = metadata['actuation_limits']
+        bounds = {name: (math.degrees(low)+self.margin_deg, math.degrees(high)-self.margin_deg)
+                  for name, low, high in zip(JOINTS, limits['position_lower'], limits['position_upper'], strict=True)}
+        self.bounds = {side: [bounds[name] for name in ROBOT_JOINTS[side]] for side in SIDES}
+
+    def limit(self, degrees):
+        """Return the limited {side: J1..J7 degrees} and a label for each stopped joint."""
+        limited, stopped = {}, []
+        for side, values in degrees.items():
+            limited[side] = [min(max(q, low), high) for q, (low, high) in zip(values, self.bounds[side], strict=True)]
+            stopped += [f'{side[0].upper()}J{i}' for i, (q, target) in enumerate(zip(values, limited[side]), 1)
+                        if q != target]
+        return limited, stopped
 
 
 class TargetMapper:
@@ -160,7 +188,9 @@ class LeaderSimInput(DABaseInterface):
             time.sleep(.02)
         if self.stopping:
             return
-        mapper = TargetMapper(json.loads((self.output/'backend_metadata.json').read_text()), feed['measured'], arms)
+        metadata = json.loads((self.output/'backend_metadata.json').read_text())
+        mapper = TargetMapper(metadata, feed['measured'], arms)
+        limiter = JointLimiter(metadata)
         reference_deg = [q for side in arms for q in configs[side]['reference_joint_deg']]
         start_gate = StartPoseGate(reference_deg) if self.mode == 'live' else None
         readers = {}
@@ -243,6 +273,7 @@ class LeaderSimInput(DABaseInterface):
                             degrees[side] = list(configs[side]['reference_joint_deg'])
                             degrees[side][3] += 15*math.sin(math.pi*phase)**2
                     flat = [q for side in arms for q in degrees[side]]
+                    targets_deg, stopped = limiter.limit(degrees)
                     feed = self.feedback.get(timeout=.005)
                     state = self.control.get() or {}
                     if state.get('fault') or state.get('final_hold'):
@@ -251,9 +282,9 @@ class LeaderSimInput(DABaseInterface):
                         send('hold')
                         raise RuntimeError('Simulation feedback expired; stopped leader input')
                     measured = feed['measured']
-                    action = mapper.action(degrees, measured)  # Display marker only; never submitted.
+                    action = mapper.action(targets_deg, measured)  # Display marker only; never submitted.
                     joint_targets = {name: math.radians(q) for side in arms
-                                     for name, q in zip(ROBOT_JOINTS[side], degrees[side])}
+                                     for name, q in zip(ROBOT_JOINTS[side], targets_deg[side])}
                     if state.get('request_error'):
                         send('hold')
                         raise RuntimeError('Target rejected: '+state['request_error'])
@@ -270,10 +301,10 @@ class LeaderSimInput(DABaseInterface):
                     errors = mapper.errors(action, measured)
                     measured_deg = {side: [math.degrees(measured['joint_positions'][n]) for n in ROBOT_JOINTS[side]]
                                     for side in arms}
-                    joint_errors = {side: [q-m for q, m in zip(degrees[side], measured_deg[side])] for side in arms}
+                    joint_errors = {side: [q-m for q, m in zip(targets_deg[side], measured_deg[side])] for side in arms}
                     log.write(json.dumps(dict(elapsed_s=elapsed, arms=list(arms), counts=counts, leader_deg=degrees,
                         unwrapped_counts={side: encoders[side].unwrapped for side in arms},
-                        joint_targets_rad=joint_targets, joint_error_deg=joint_errors,
+                        joint_targets_rad=joint_targets, at_joint_limit=stopped, joint_error_deg=joint_errors,
                         measured_deg=measured_deg, errors=errors, paused=paused,
                         waiting_for_start_pose=start_gate is not None,
                         start_pose_error_deg=offsets, sent=sent, request_id=sequence,
@@ -282,6 +313,8 @@ class LeaderSimInput(DABaseInterface):
                     phase = 'HOLD' if paused else 'FOLLOW'
                     message = '\n'.join(f"{side} joint error deg: {[round(v, 1) for v in joint_errors[side]]}"
                                         for side in arms)
+                    if stopped:
+                        message += f"\nAt robot joint limit: {', '.join(stopped)}"
                     if start_gate is not None:
                         phase = 'HOLD' if paused else 'ALIGN LEADER'
                         outside = [f'{label} {delta:+.0f}' for label, delta in zip(labels, offsets)

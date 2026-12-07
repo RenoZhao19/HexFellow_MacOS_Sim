@@ -6,7 +6,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
-from leader_sim_input import TargetMapper, LeaderSimInput, StartPoseGate
+from leader_sim_input import JointLimiter, TargetMapper, LeaderSimInput, StartPoseGate
 from hexfellow_deploy.robot.joints import JOINTS, LEFT, RIGHT, LIFT
 
 from paths import ROOT as DEPLOY
@@ -73,6 +73,52 @@ class StartPoseTests(unittest.TestCase):
             outside = angles.copy()
             outside[joint] *= 1.001
             self.assertFalse(gate.check(outside, .4, False)[1])
+
+
+class JointLimitTests(unittest.TestCase):
+    def setUp(self):
+        from hexfellow_deploy.actuation import deployment
+        self.metadata = deployment(DEPLOY, 'configs/hardware/general_ik.yaml')[3]
+        self.limiter = JointLimiter(self.metadata)
+        self.inside = dict(left=[90, 90, 90, 0, 0, 0, 0], right=[-90, 90, -90, 0, 0, 0, 0])
+
+    def test_targets_inside_the_bounds_are_unchanged(self):
+        self.assertEqual(self.limiter.limit(self.inside), (self.inside, []))
+
+    def test_joint_stops_at_its_bound_and_follows_again_on_return(self):
+        for side, label in (('left', 'LJ6'), ('right', 'RJ6')):
+            low, high = self.limiter.bounds[side][5]
+            for leader, expected in ((-51.2, low), (70., high)):
+                with self.subTest(side=side, leader=leader):
+                    degrees = copy.deepcopy(self.inside)
+                    degrees[side][5] = leader
+                    limited, stopped = self.limiter.limit(degrees)
+                    self.assertEqual(stopped, [label])
+                    self.assertEqual(limited[side][5], expected)
+                    self.assertEqual(degrees[side][5], leader)
+                    limited[side][5] = 0
+                    self.assertEqual(limited, self.inside)
+            degrees = copy.deepcopy(self.inside)
+            degrees[side][5] = low + .1
+            self.assertEqual(self.limiter.limit(degrees), (degrees, []))
+
+    def test_extreme_leader_angles_stay_admissible_to_the_controller_and_actuator(self):
+        from hexfellow_deploy.control.umi_ik import UMIPinkIK
+        from hexfellow_deploy.robot.assembly import load_assembly
+        from hexfellow_deploy.robot.kinematics import Kinematics
+        robot = self.metadata['robot']
+        ik = UMIPinkIK(Kinematics(Path(robot['urdf']), load_assembly(robot['assembly'])), self.metadata['controller'])
+        limits = self.metadata['actuation_limits']
+        for extreme in (-400., 400.):
+            limited, stopped = self.limiter.limit({side: [extreme]*7 for side in ('left', 'right')})
+            self.assertEqual(len(stopped), 14)
+            joints = {LIFT: .3, **dict(zip(LEFT, np.deg2rad(limited['left']))),
+                      **dict(zip(RIGHT, np.deg2rad(limited['right'])))}
+            ik.control_clock = lambda: 10.
+            ik.initialized = True
+            ik.track_joints(joints, expires_s=10.2)
+            q = np.array([joints[n] for n in JOINTS])
+            self.assertTrue(np.all(q[1:] > limits['position_lower'][1:]) and np.all(q[1:] < limits['position_upper'][1:]))
 
 
 class JointCommandTests(unittest.TestCase):

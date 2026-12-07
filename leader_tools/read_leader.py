@@ -21,6 +21,11 @@ from paths import RUNS
 IDS = DEFAULT_IDS['left']
 JOINTS = list(ROBOT_JOINTS['left'])
 JOINT_BY_ID = joint_by_id(DEFAULT_IDS)
+# SDK result codes, kept here so importing this module does not need the SDK.
+COMM_RX_TIMEOUT, COMM_RX_CORRUPT = -3001, -3002
+# A failed read waits ~36 ms, so three attempts stay within the 250 ms target lease.
+READ_ATTEMPTS = 3
+DRAIN_S = .03
 
 
 def signed(value, bits):
@@ -53,12 +58,16 @@ class Reader:
                 if not self.group.addParam(motor):
                     raise RuntimeError(f"Cannot add ID {motor}")
             if self.low_latency:
-                # The first reads after opening can time out. Establish a fresh
-                # sample before handing control to the live simulation loop.
+                # Replies to the first requests can arrive ~80 ms late, so a first
+                # success may be an older reply. Let the bus go quiet after every
+                # attempt and require consecutive fresh samples before live use.
                 deadline = time.monotonic() + 1.
-                while self.group.txRxPacket() != 0:
+                fresh = 0
+                while fresh < 2:
                     if time.monotonic() >= deadline:
                         raise RuntimeError(f"No encoder response during startup on {device}")
+                    fresh = fresh + 1 if self.group.txRxPacket() == 0 else 0
+                    self._drain()
         except BaseException:
             if self.port.ser is not None:
                 self.close()
@@ -89,9 +98,15 @@ class Reader:
 
     def sample(self):
         start = time.monotonic()
-        result = self.group.txRxPacket()
-        if result != 0:
-            raise RuntimeError(self.packet.getTxRxResult(result))
+        for attempts_left in reversed(range(READ_ATTEMPTS)):
+            result = self.group.txRxPacket()
+            if result == 0:
+                break
+            # Only a lost or damaged reply is worth repeating; anything else is a fault.
+            if attempts_left == 0 or result not in (COMM_RX_TIMEOUT, COMM_RX_CORRUPT):
+                raise RuntimeError(self.packet.getTxRxResult(result))
+            print(f"Leader read retry: {self.packet.getTxRxResult(result)}", file=sys.stderr, flush=True)
+            self._drain()
         rows = []
         for motor in self.ids:
             if not self.group.isAvailable(motor, self.start, self.length):
@@ -105,6 +120,11 @@ class Reader:
                 temperature_c=get(146, 1)))
         return dict(monotonic_s=time.monotonic(), read_duration_s=time.monotonic()-start,
                     motors=rows)
+
+    def _drain(self):
+        """Discard late replies so they cannot collide with or answer the next request."""
+        time.sleep(DRAIN_S)
+        self.port.clearPort()
 
     def _set_receive_latency(self, value):
         import fcntl

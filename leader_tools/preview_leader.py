@@ -17,7 +17,7 @@ import sys
 import tempfile
 import time
 
-from arms import DEFAULT_IDS, ROBOT_JOINTS, SIDES, WRIST_LINKS
+from arms import BASE_LINKS, DEFAULT_IDS, ROBOT_JOINTS, SIDES, WRIST_LINKS
 from read_leader import Reader, JOINTS, reference
 
 from paths import HERE, ROOT, RUNS, DEFAULT_MAPPING, DEFAULT_MAPPINGS, ensure_local_mapping, require_captured_reference
@@ -111,7 +111,7 @@ def make_model(scene, config):
     addresses = [model.joint(name).qposadr[0] for name in ROBOT_JOINTS[side]]
     data.qpos[addresses] = [math.radians(q) for q in config['reference_joint_deg']]
     mujoco.mj_forward(model, data)
-    root = model.body('maver_x4_asm_7_urdf_SLDASM_base_link').id
+    root = model.body(BASE_LINKS[side]).id
     visible = {root}
     for i in range(root + 1, model.nbody):
         if model.body_parentid[i] in visible:

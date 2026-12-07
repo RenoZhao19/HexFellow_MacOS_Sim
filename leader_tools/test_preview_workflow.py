@@ -82,6 +82,18 @@ class PreviewWorkflowTests(unittest.TestCase):
     def test_closing_viewer_cancels_pending_reset(self):
         self.run_preview(frames=50)
 
+    def test_preview_shows_only_the_selected_arm(self):
+        for side in preview.SIDES:
+            with self.subTest(side=side):
+                config, _ = preview.load_mapping(preview.HERE/f'examples/{side}_mapping_draft.json', side)
+                model, _, addresses, _ = preview.make_model(None, config)
+                shown = {model.body(model.geom_bodyid[i]).name
+                         for i in range(model.ngeom) if model.geom_group[i] == 0}
+                for other in preview.SIDES:
+                    self.assertEqual(preview.WRIST_LINKS[other] in shown, other == side)
+                joint_bodies = {model.body(model.joint(n).bodyid[0]).name for n in preview.ROBOT_JOINTS[side]}
+                self.assertLessEqual(joint_bodies, shown)
+
     def test_read_mode_forwards_capture_options_without_model_or_serial_initialization(self):
         with patch('read_leader.main', return_value=0) as read, patch.object(preview, 'make_model') as model:
             self.assertEqual(preview.main(['--read', '--seconds', '5', '--capture', 'pose.json']), 0)

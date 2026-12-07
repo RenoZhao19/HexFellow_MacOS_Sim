@@ -5,6 +5,7 @@ simulator and robot assets. Run the commands below from the repository root. The
 not depend on a particular username, absolute checkout path or previous run output.
 
 The leader arm's model is done by [Reno Zhao](https://github.com/RenoZhao19/Hexfellow-Teleop-Leader-Arm-Design.git).
+
 ## Installation
 
 Follow the main README to install the simulation environment and native extension,
@@ -122,6 +123,11 @@ Live simulation starts in ALIGN LEADER. Move the physical leader until all seven
 mapped angles are within 5 degrees of the saved starting pose for 0.3 seconds.
 The viewer and terminal show signed offsets from that pose. Following starts
 automatically. Space pauses and Enter resumes; Enter cannot skip startup alignment.
+
+The leader can bend further than the robot, mainly at J6 and J7. A target beyond the
+controller's position bounds stops 1 degree inside them (J6 ±47°, J7 ±43°) and the
+viewer lists the joint as `At robot joint limit`. Following resumes when the leader
+returns. Controller and actuator bound checks are unchanged.
 
 The optional `qp` mode generates constrained joint references. The default `position`
 mode, the latest mapped left-arm angles become the MIT position targets on
