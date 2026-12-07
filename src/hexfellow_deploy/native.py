@@ -324,8 +324,20 @@ class StreamEndpoint(MobileEndpoint):
                 wake()
 
 
+def arm_effort_nm(state):
+    """Measured arm torque in model order (LEFT+RIGHT), or None if the SDK omitted it.
+
+    effort_model_nm comes from the same SDK motor-status message as pos/vel and is
+    already mapped to model joint order and sign (WholeBodyMapping.arm_effort).
+    """
+    rows = [state.health[side].get('effort_model_nm') for side in ('left', 'right')]
+    if any(row is None for row in rows):
+        return None
+    return [float(x) for row in rows for x in row]
+
+
 class NativeDriver:
-    def __init__(self,mapping,profile,config,*,timeout_s,startup_lift_m=None):
+    def __init__(self,mapping,profile,config,*,timeout_s,startup_lift_m=None,record_directory=None):
         from functools import partial
         self.profile,self.timeout = profile,timeout_s
         robot = dict(config['robot'],gripper_travel_time_s=1.)
@@ -336,14 +348,35 @@ class NativeDriver:
         self.endpoint.startup_lift_m = validate_target(startup_lift_m)
         self.acquired = False
         self.pending = None
+        self.next_events = None
+        self._next_receipts = set()
+        if record_directory is not None:
+            from .next.events import EpisodeLog
+            self.next_events = EpisodeLog(record_directory, JOINTS[1:], backend='hardware',
+                metadata=dict(torque_source='SDK effort_model_nm; raw SDK effort retained',
+                    q_target_source='unavailable upstream; reference fallback marked in command',
+                    controller_mode='runtime_configured', qp_enabled=None,
+                    mapping=mapping.data, profile_sha256=profile.sha256,
+                    feedback_time_basis='host receive timestamp; not sensor acquisition',
+                    command_time_basis='SDK send returned; motor application unconfirmed'))
 
     @property
     def snapshot(self):
         state = self.endpoint.state()
         hands = self.endpoint.hand_feedback()
         self.state = state
-        return dict(measured=sensor_packet(state,hands,self.endpoint.grippers),
-                    received=dict(state.received), timing=state.timing)
+        measured = sensor_packet(state,hands,self.endpoint.grippers)
+        if getattr(self, 'next_events', None) is not None:
+            for side, names in [('left', JOINTS[1:8]), ('right', JOINTS[8:15])]:
+                health = state.health[side]
+                self.next_events.feedback(arm=side, sample_time=state.received[side],
+                    receive_time=state.received[side],
+                    device_time=health.get('raw_timestamp'),
+                    sdk_time=health.get('status_sdk_timestamp'), frame_sequence=health.get('sequence'),
+                    q=[measured['joint_positions'][n] for n in names],
+                    qdot=[measured['joint_velocities'][n] for n in names],
+                    tau_motor=health.get('effort_model_nm'), raw_effort=health.get('effort_sdk_nm'))
+        return dict(measured=measured, received=dict(state.received), timing=state.timing, effort_nm=arm_effort_nm(state))
 
     def check(self):
         for name, gate in self.endpoint.direct_gates.items():
@@ -371,6 +404,8 @@ class NativeDriver:
                       positions=[command['joint_positions'][n] for n in JOINTS],
                       velocity=[reference_velocity[n] for n in JOINTS],mit=mit)
         self.endpoint.extras = dict(sequence=sequence,base=command['base_velocity_body'],grippers=command['gripper_open'])
+        if getattr(self, 'next_events', None) is not None:
+            self.next_events.command(sequence, mit, time.monotonic())
         self.endpoint.publish_frame(native_packet(bundle,state),state)
         self.pending = sequence
 
@@ -386,12 +421,21 @@ class NativeDriver:
             for name in sorted(names):
                 locks.enter_context(gates[name].lock)
             rows = [gates[name].first_dispatch for name in names]
+            if getattr(self, 'next_events', None) is not None:
+                for name, row in zip(names, rows):
+                    key = (name, sequence)
+                    if name != 'base' and row is not None and row['sequence'] == sequence and key not in self._next_receipts:
+                        self.next_events.applied(sequence, row['sdk_send_returned'], arm=name, confirmed=False)
+                        self._next_receipts.add(key)
             if any(row is None or row['sequence'] != sequence for row in rows):
                 return None
             return Receipt(sequence, max(row['sdk_send_returned'] for row in rows), 'sdk_accepted')
 
     def close(self):
         failures = self.endpoint.close()
+        if getattr(self, 'next_events', None) is not None:
+            self.next_events.event('stop', time_s=time.monotonic())
+            self.next_events.close()
         if failures:
             raise RuntimeError('Native close: '+str(failures))
 

@@ -72,7 +72,8 @@ class LiftPositionServo:
 
 class SimulationPlant:
     def __init__(self, scene_path, output, *, submit_delay_s=0., effort_limits=None, profile=None,
-                 lift_speed_limit_m_s=.025, realtime=True):
+                 lift_speed_limit_m_s=.025, realtime=True, left_gravity_compensation=True,
+                 leader_arms=('left',)):
         if not np.isfinite(submit_delay_s) or submit_delay_s < 0:
             raise ValueError('Submission delay must be finite and nonnegative')
         if not realtime and submit_delay_s != 0:
@@ -93,6 +94,10 @@ class SimulationPlant:
         self.model, self.data = self.scene.model, self.scene.data
         self.sensor = EncoderReader(self.model)
         self.arm_names = LEFT+RIGHT
+        # Historical name: False removes gravity feedforward from every leader arm.
+        self.left_gravity_compensation = left_gravity_compensation
+        from .robot.joints import leader_arm_joints
+        self.gravity_free_arm_joints = () if left_gravity_compensation else leader_arm_joints(leader_arms)
         if effort_limits is None or profile is None:
             raise ValueError('MIT simulation requires the shared deployment profile and effort limits')
         self.arm_ids = np.array([self.model.actuator('position_'+n).id for n in self.arm_names])
@@ -117,8 +122,10 @@ class SimulationPlant:
         arm_qpos = [int(self.model.joint(n).qposadr[0]) for n in self.arm_names]
         arm_dofs = [int(self.model.joint(n).dofadr[0]) for n in self.arm_names]
         mujoco.mj_forward(self.model, self.data)
+        initial_ff = self.data.qfrc_bias[arm_dofs]
+        initial_ff[[n in self.gravity_free_arm_joints for n in self.arm_names]] = 0.
         self.data.ctrl[self.arm_ids] = (-self.model.actuator_biasprm[self.arm_ids, 1]*self.data.qpos[arm_qpos]
-            -self.model.actuator_biasprm[self.arm_ids, 2]*self.data.qvel[arm_dofs]+self.data.qfrc_bias[arm_dofs])
+            -self.model.actuator_biasprm[self.arm_ids, 2]*self.data.qvel[arm_dofs]+initial_ff)
         self.data.ctrl[self.lift_servo.actuator] = self.data.qfrc_bias[self.lift_servo.dof]
         self.model.key_ctrl[self.model.key('initial').id] = self.data.ctrl
         mujoco.mj_saveLastXML(str(Path(output)/'plant.xml'), self.model)
@@ -150,6 +157,24 @@ class SimulationPlant:
         ###################### Importing Recorder and getting ready to record joints data #######################
         from .next.recorder import Recorder
         self.next_recorder = Recorder(self.arm_names)
+        from .next.events import EpisodeLog, has_robot_contact
+        self.next_has_robot_contact = has_robot_contact
+        self.next_robot_geoms = np.array([body != 0 and not self.model.body(body).name.startswith('entity_')
+                                         for body in self.model.geom_bodyid])
+        self.next_events = EpisodeLog(Path(output)/'next_raw', self.arm_names, backend='simulation',
+            metadata=dict(torque_source='MuJoCo qfrc_actuator after saturation; measured at physics state',
+                          controller_mode='unspecified', qp_enabled=None,
+                          command_generated_clock='host_monotonic' if self.realtime else 'simulation',
+                          command_submit_clock='simulation', feedback_clock='simulation',
+                          contact_definition='penetrating geometry contacts involving robot bodies'))
+        self.next_position_bounds = self.model.jnt_range[[self.model.joint(n).id for n in self.arm_names]].copy()
+        self.next_velocity_limits = (np.asarray(profile.arm_velocity_rad_s)
+                                     if hasattr(profile, 'arm_velocity_rad_s') else None)
+        self.next_mit = None
+        self.next_command_id = None
+        self.next_target = None
+        self.next_applied_s = None
+        self.next_command_target = None
         self.next_output = Path(output) / "next_data.npz" # this / joins path since left side is a Path object
 
         # MuJoCo stores positions and velocities in different arrays.
@@ -204,8 +229,11 @@ class SimulationPlant:
     def _capture(self):
         measured = self.sensor.read(self.data.sensordata, self.clock())
         # Plant coordinates go only to the renderer, never the policy topic.
+        # effort_nm is the arm motor torque at this state (LEFT+RIGHT), the
+        # simulated counterpart of SDK "eff"; only the NEXT sample log reads it.
         self.snapshot = dict(measured=measured, received={n: measured["timestamp_s"] for n in ("left","right","theta","base")}, sim_s=float(self.data.time),
-                             qpos=self.data.qpos.tolist(), qvel=self.data.qvel.tolist())
+                             qpos=self.data.qpos.tolist(), qvel=self.data.qvel.tolist(),
+                             effort_nm=self.data.actuator_force[self.arm_ids].tolist())
 
     def _cycle(self):
         pending = self.pending
@@ -218,6 +246,11 @@ class SimulationPlant:
             #########################################################################
             # This remembers the target joint angles currently being sent to the motors.
             self.next_q_cmd = selected.position.copy()
+            self.next_mit = selected
+            self.next_command_id = sequence
+            self.next_target = self.next_command_target.copy()
+            self.next_applied_s = float(self.data.time)
+            self.next_events.applied(sequence, self.next_applied_s)
             #########################################################################
             from hexfellow_deploy.robot.joints import LIFT
             self.lift_servo.target = command['joint_positions'][LIFT]
@@ -244,6 +277,21 @@ class SimulationPlant:
         check_numerics(self.data)
         #########################################################################
         if self.next_q_cmd is not None:
+            stamp = float(self.data.time)
+            flags = dict(contact=self.next_has_robot_contact(self.data.contact, self.next_robot_geoms),
+                saturated=bool(np.any(abs(self.data.actuator_force[self.arm_ids]) >=
+                                      self.model.actuator_forcerange[self.arm_ids, 1]-1e-7)))
+            arm_q = self.data.qpos[self.next_qpos_indices]
+            flags['position_limit'] = bool(np.any(arm_q < self.next_position_bounds[:, 0]-1e-8) or
+                                           np.any(arm_q > self.next_position_bounds[:, 1]+1e-8))
+            flags['velocity_limit'] = bool(self.next_velocity_limits is not None and
+                np.any(abs(self.data.qvel[self.next_dof_indices]) > self.next_velocity_limits+1e-8))
+            for side, part in [('left', slice(0, 7)), ('right', slice(7, 14))]:
+                self.next_events.feedback(arm=side, sample_time=stamp, receive_time=stamp,
+                    q=self.data.qpos[self.next_qpos_indices][part],
+                    qdot=self.data.qvel[self.next_dof_indices][part],
+                    tau_motor=self.data.qfrc_actuator[self.next_dof_indices][part],
+                    command_id=self.next_command_id, flags=flags)
             self.next_steps += 1
 
             # Because we want to record every multiple of stride step
@@ -258,6 +306,15 @@ class SimulationPlant:
                     qdot=self.data.qvel[self.next_dof_indices],
                     q_cmd=self.next_q_cmd,
                     tau_motor=self.data.qfrc_actuator[self.next_dof_indices],
+                    q_ref=self.next_mit.position, qdot_ref=self.next_mit.velocity,
+                    tau_ff=self.next_mit.torque_ff, kp=self.next_mit.kp, kd=self.next_mit.kd,
+                    q_target=self.next_target,
+                    command_id_left=self.next_command_id, command_id_right=self.next_command_id,
+                    feedback_time_left=stamp, feedback_time_right=stamp,
+                    feedback_age_left=0., feedback_age_right=0.,
+                    application_confirmed_left=True, application_confirmed_right=True,
+                    t_applied=self.next_applied_s,
+                    valid_mask=not any(flags.values()),
                 )
         #########################################################################
         self.physics_audit.step(self.data)
@@ -327,11 +384,18 @@ class SimulationPlant:
         self.check()
         return self.snapshot["measured"]
 
-    def submit(self, sequence, command, mit, *, created_s=None, received=None, measured=None, reference_velocity=None):
+    def submit(self, sequence, command, mit, *, created_s=None, received=None, measured=None, reference_velocity=None, q_target=None):
         if self.pending is not None:
             raise RuntimeError("An actuator reference is already pending")
         if mit is None:
-            raise ValueError("PinkIK must provide its MIT reference for MIT simulation")
+            raise ValueError("A complete MIT reference is required for MIT simulation")
+        selected = mit.select(self.arm_names)
+        self.next_command_target = np.array(selected.position if q_target is None else q_target, copy=True)
+        if self.next_command_target.shape != (14,) or not np.isfinite(self.next_command_target).all():
+            raise ValueError('q_target must contain 14 finite joint positions')
+        # Reference timestamp can be host monotonic in the live runtime; simulator
+        # application/feedback clocks remain explicit simulation seconds.
+        self.next_events.command(sequence, selected, float(self.data.time), self.next_command_target)
         self.pending = (sequence, command, self.clock() + self.submit_delay, mit)
 
     def advance(self, duration_s):
@@ -362,6 +426,8 @@ class SimulationPlant:
             self.thread.join(2)
             if self.thread.is_alive():
                 raise RuntimeError("Simulation plant did not close")
+        self.next_events.event('stop', time_s=float(self.data.time)+float(self.model.opt.timestep))
+        self.next_events.close()
         self.recorder.close()
         self.physics_audit.save(self.recorder.directory)
         import json
@@ -369,7 +435,9 @@ class SimulationPlant:
             mode='MIT', profile_torque_limits_nm=self.model.actuator_forcerange[self.arm_ids].tolist(),
             maximum_observed_torque_nm=self.max_torque.tolist(),
             maximum_observed_lift_speed_m_s=self.max_lift_speed,
-            gravity_compensation='arm_MIT_feedforward_and_lift_inner_servo',
+            gravity_compensation=('arm_MIT_feedforward_and_lift_inner_servo' if self.left_gravity_compensation
+                                  else 'lift_inner_servo_and_non_leader_arm_MIT_feedforward'),
+            gravity_free_arm_joints=list(self.gravity_free_arm_joints),
             lift_servo=self.lift_servo.metadata()), indent=2))
         #####################################################################
         # If the samples are not empty then we save it 

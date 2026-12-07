@@ -5,11 +5,10 @@ Save this one file in scripts/. Run from the repository root with your venv:
 
 Ten 60-second episodes; every episode includes separate-arm broad excursions,
 sparse requested-joint pulses, independent per-joint multisine motion, and holds
-at nominal, heldout and randomized local poses. Planned joints generate TCP
-references through FK, then the existing IK/controller and MuJoCo produce the
-MEASURED recordings. Desired individual-joint motion is not guaranteed by IK.
+at nominal, heldout and randomized local poses. Joint references bypass IK/QP; the MIT controller and MuJoCo produce the
+MEASURED recordings. Actual motion depends on the servo tracking those references.
 
-Uses existing simulation dependencies. No patch, extra helper files, or training.
+Uses the installed simulation package and its shared collection audit. No training.
 Headless execution. The original 2-minute comparison set is never read here.
 --plan-only prepares trajectories; --resume continues the same immutable plan.
 coverage.json / coverage.csv report actual motion and remaining coverage gaps.
@@ -30,6 +29,8 @@ import sys
 import xml.etree.ElementTree as ET
 import numpy as np
 
+from hexfellow_deploy.next.collection_audit import inspect_episode
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -38,64 +39,6 @@ def write_json(path, value):
     temporary.write_text(json.dumps(value, indent=2, allow_nan=False) + "\n")
     temporary.replace(path)
 
-def inspect_episode(directory, returncode):
-    """Reject invalid free-motion evidence without looking at estimator errors."""
-    reasons = []
-    result = {"duration_s": 0.0, "samples": 0}
-    summary_path = directory / "summary.json"
-    if returncode:
-        reasons.append(f"benchmark exited with code {returncode}")
-    if not summary_path.exists():
-        return result, reasons + ["missing benchmark summary"]
-
-    summary = json.loads(summary_path.read_text())
-    if not summary.get("completed") or summary.get("failure"):
-        reasons.append(f"benchmark failure: {summary.get('failure')}")
-    contacts = summary.get("contacts")
-    if contacts is None:
-        reasons.append("missing physics contact/effort audit")
-    else:
-        if contacts.get("contact_steps") != 0:
-            reasons.append("modeled contact occurred or its audit is missing")
-        if contacts.get("saturated_steps") != 0:
-            reasons.append("actuator torque saturation occurred or its audit is missing")
-
-    checks = summary.get("constraint_checks")
-    if checks is None:
-        reasons.append("missing joint constraint checks")
-    else:
-        for key in ("reference_position_margin_rad", "measured_position_margin_rad"):
-            if key not in checks or not np.isfinite(checks[key]) or checks[key] < -1e-6:
-                reasons.append(f"joint position limit violation: {key}")
-        for key in ("reference_velocity_ratio", "measured_velocity_ratio"):
-            if key not in checks or not np.isfinite(checks[key]) or checks[key] > 1.0001:
-                reasons.append(f"joint velocity limit violation: {key}")
-
-    metadata_path = directory / "metadata.json"
-    if metadata_path.exists():
-        metadata = json.loads(metadata_path.read_text())
-        result.update({key: metadata[key] for key in ("motion_start_s", "motion_end_s")})
-    else:
-        reasons.append("missing motion timing metadata")
-
-    path = directory / "plant" / "next_data.npz"
-    if not path.exists():
-        return result, reasons + ["missing NEXT recording; check recorder integration"]
-    with np.load(path, allow_pickle=False) as data:
-        times = data["time_s"]
-        names = data["joint_names"]
-        arrays = [data[key] for key in ("q", "qdot", "q_cmd", "tau_motor")]
-        if times.ndim != 1 or len(times) < 50 or not np.isfinite(times).all():
-            reasons.append("invalid or too-short timestamps")
-        elif not np.allclose(np.diff(times), 0.01, atol=1e-6, rtol=0):
-            reasons.append("recording is not continuously sampled at 100 Hz")
-        else:
-            result.update(duration_s=float(times[-1] - times[0]), samples=len(times))
-        if names.shape != (14,) or any(array.shape != (len(times), 14) for array in arrays):
-            reasons.append("expected 14 synchronized arm joints")
-        if not all(np.isfinite(array).all() for array in arrays):
-            reasons.append("recording contains nonfinite values")
-    return result, reasons
 
 def geometry():
     from hexfellow_deploy.benchmark.run import initial_state
@@ -404,6 +347,9 @@ class ExcitationTrajectory:
         second = -np.sum(source["weights"]*source["omega"]**2*sine, axis=1)
         amp = source["amplitude"]
         return anchor+amp*w*signal, amp*(dw*signal+w*first), amp*(ddw*signal+2*dw*first+w*second)
+
+    def joint_sample(self, time_s):
+        return self.joint_state(time_s)
 
     def sample(self, time_s):
         pin = self.pin
@@ -757,7 +703,8 @@ def run_episode(directory, row, joint_names):
         metadata = json.loads((episode / "metadata.json").read_text())
         if (metadata.get("trajectory_spec") != json.loads(spec_path.read_text())
                 or not np.isclose(metadata.get("dt_s", 0.), .01)
-                or metadata.get("arguments", {}).get("plant") != "mit"):
+                or metadata.get("arguments", {}).get("plant") != "mit"
+                or metadata.get("arguments", {}).get("solver") != "direct"):
             reasons.append("Recorded metadata does not match the frozen 100 Hz MuJoCo specification")
     if abs(details.get("duration_s", 0.) - 60.) > 1e-6:
         reasons.append("Recording does not contain exactly 60 seconds")
@@ -847,7 +794,7 @@ def run_simulation(spec_path, output):
 
     try:
         diverse.DiverseTrajectory = trajectory_factory
-        sys.argv = ["next-session-simulation", "--plant", "mit", "--hz", "100",
+        sys.argv = ["next-session-simulation", "--plant", "mit", "--solver", "direct", "--hz", "100",
                     "--derivatives", "--trajectory-spec", str(spec_path), "--output", str(output)]
         benchmark.main()
     finally:

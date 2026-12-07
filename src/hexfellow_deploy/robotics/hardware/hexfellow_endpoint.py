@@ -60,11 +60,13 @@ class TelemetryTap:
             value = self.capture()
             value["received"] = received
             value["timestamp"] = timestamp.to_dict()
+            # Preserve the unadjusted device monotonic stamp separately from the
+            # SDK timestamp (which may include a first-packet host clock offset).
+            value["raw_timestamp"] = copy.deepcopy(getattr(self.ingress, "raw_timestamp", None))
             if self.name == "theta":
                 from .theta_velocity import device_nanoseconds
-                raw = getattr(self.ingress, "raw_timestamp", None)
+                raw = value["raw_timestamp"]
                 value["device_time_ns"] = device_nanoseconds(raw)
-                value["raw_timestamp"] = raw
             value["capture_completed"] = self.clock()
             value["sdk_message_entered"] = getattr(self.ingress, "entered", received)
             value["udp_received_at"] = getattr(self.ingress, "udp_received_at", None)
@@ -180,7 +182,7 @@ class TelemetryTap:
                     cached = None if read is None else read()
                     common[field] = (None if cached is None else
                                      [float(x) if np.isfinite(x) else None for x in cached])
-                common["effort_device_timestamp"] = status.get("ts")
+                common["status_sdk_timestamp"] = status.get("ts")
                 effort = status.get("eff")
                 common["effort_sdk_nm"] = (None if effort is None else
                                            vector(effort, 7, f"{self.name} effort feedback").tolist())

@@ -490,7 +490,7 @@ def main():
             if plant.acknowledgement(sequence) is None or len(plant.next_recorder.samples) != before_rows+1:
                 raise RuntimeError("Missing synchronized 100 Hz actuator/encoder record")
             row = dict(plant.next_recorder.samples[-1])
-            inference = estimator.append(**row)
+            inference = estimator.append_record(row)
             residual, prediction = inference["residual"], inference["prediction"]
             current = float(row["time_s"])
             if residual is not None:

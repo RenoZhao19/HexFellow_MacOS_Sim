@@ -452,6 +452,14 @@ class RollingEstimator:
     def history_fill(self):
         return len(self.rows)
 
+    def append_record(self, row):
+        """Consume measured fields only; recorder diagnostics are not model inputs."""
+        # valid_mask is free-motion TRAINING admission: contact deliberately
+        # makes it false. Push/surface inference must still consume those rows.
+        # append() checks measurement finiteness and continuity independently.
+        return self.append(**{key: row[key] for key in
+            ('time_s', 'q', 'qdot', 'q_cmd', 'tau_motor')})
+
     def append(self, time_s, q, qdot, q_cmd, tau_motor):
         """Predict torque at this row; truth force/torque is never an input."""
         np, torch = self.np, self.torch
@@ -1126,7 +1134,7 @@ def main():
             if len(plant.next_recorder.samples) != count+1:
                 raise RuntimeError("Expected exactly one synchronized 100 Hz recorder row")
             row = dict(plant.next_recorder.samples[-1])
-            inference = estimator.append(**row)
+            inference = estimator.append_record(row)
             inference_ms = inference["inference_ms"]
             prediction = inference["prediction"]
             residual = inference["residual"]

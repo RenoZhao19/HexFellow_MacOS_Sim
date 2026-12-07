@@ -176,7 +176,7 @@ class JointPathTrajectory(Trajectory):
         self.motion_end_s = self.settle_s+2*self.travel_s+.25
         self.duration_s = self.motion_end_s+self.final_hold_s
 
-    def sample(self, time_s):
+    def joint_sample(self, time_s):
         elapsed = time_s-self.settle_s
         reverse = elapsed > self.travel_s+.25
         u = ((elapsed-self.travel_s-.25) if reverse else elapsed)/self.travel_s
@@ -185,6 +185,10 @@ class JointPathTrajectory(Trajectory):
             h, dh, ddh = 1-h, -dh, -ddh
         q = self.q0+self.delta*h
         velocity, acceleration = self.delta*dh/self.travel_s, self.delta*ddh/self.travel_s**2
+        return q, velocity, acceleration
+
+    def sample(self, time_s):
+        q, velocity, acceleration = self.joint_sample(time_s)
         pin.computeJointJacobiansTimeVariation(self.model, self.data, q, velocity)
         pin.updateFramePlacements(self.model, self.data)
         targets, twists, derivatives = {}, {}, {}
