@@ -40,23 +40,30 @@ class TorqueEstimator(nn.Module):
 
 
 class IndependentArmTorqueEstimator(nn.Module):
-    """Two independent LSTMs using only each arm's measured position/velocity.
+    """Two independent LSTMs using each arm's own feature blocks.
 
-    Input shape is (batch, history, 28), ordered [q_left, q_right,
-    qdot_left, qdot_right]. Output shape is (batch, 14), left then right.
+    Input shape is (batch, history, 14 * features_per_joint), ordered
+    [q_left, q_right, qdot_left, qdot_right, optional error_left, error_right].
+    The checkpoint contract specifies the error sign. Output is (batch, 14).
     There are no shared parameters or hidden states between arms. Joint
     interactions within an arm are retained by its seven-joint predictor.
     """
 
-    def __init__(self):
+    def __init__(self, features_per_joint=2):
         super().__init__()
-        self.left = TorqueEstimator(n_joints=7, features_per_joint=2)
-        self.right = TorqueEstimator(n_joints=7, features_per_joint=2)
+        if type(features_per_joint) is not int or features_per_joint not in (2, 3):
+            raise ValueError("Independent arm models require two or three feature blocks.")
+        self.features_per_joint = features_per_joint
+        self.left = TorqueEstimator(n_joints=7, features_per_joint=features_per_joint)
+        self.right = TorqueEstimator(n_joints=7, features_per_joint=features_per_joint)
 
     def forward(self, history):
-        if history.ndim != 3 or history.shape[-1] != 28:
-            raise ValueError("Independent arm inference expects (batch, history, 28).")
-        left_history = torch.cat((history[..., :7], history[..., 14:21]), dim=-1)
-        right_history = torch.cat((history[..., 7:14], history[..., 21:28]), dim=-1)
+        width = 14 * self.features_per_joint
+        if history.ndim != 3 or history.shape[-1] != width:
+            raise ValueError(f"Independent arm inference expects (batch, history, {width}).")
+        left_history = torch.cat([history[..., start:start+7]
+                                  for start in range(0, width, 14)], dim=-1)
+        right_history = torch.cat([history[..., start+7:start+14]
+                                   for start in range(0, width, 14)], dim=-1)
         return torch.cat((self.left(left_history), self.right(right_history)), dim=-1)
 

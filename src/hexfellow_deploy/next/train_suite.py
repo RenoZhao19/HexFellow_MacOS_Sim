@@ -3,6 +3,7 @@
 Uses train-only input normalization. Validation chooses the checkpoint; test
 recordings are never loaded here. Both arm models are stored in one best.pt.
 Use --architecture shared to reproduce the legacy tracking-error baseline.
+Use --architecture independent-error to add q-q_cmd to each separate arm model.
 """
 from __future__ import annotations
 
@@ -16,7 +17,8 @@ import numpy as np
 import torch
 from torch.utils.data import ConcatDataset, DataLoader, Dataset
 
-from .checkpoint import (HEXFELLOW_JOINT_NAMES, INDEPENDENT_ARCHITECTURE,
+from .checkpoint import (ERROR_FEATURE_ORDER, HEXFELLOW_JOINT_NAMES, INDEPENDENT_ARCHITECTURE,
+                         INDEPENDENT_ERROR_ARCHITECTURE,
                          LEGACY_FEATURE_ORDER, STATE_FEATURE_ORDER)
 from .evaluate import collect_paths, dataset_records, digest, read_episode
 from .model import IndependentArmTorqueEstimator, TorqueEstimator
@@ -90,6 +92,14 @@ def load_split(source, role, names=None, history=50, dt=0.01,
 
 def validate_split_separation(train_source, val_source, train_records, val_records):
     train_info, val_info = manifest_info(train_source), manifest_info(val_source)
+    # Re-exporting the same raw session with different gap/age thresholds can
+    # produce different NPZ hashes while still leaking motion across splits.
+    raw_train = {r['events_sha256'] for r in train_info.get('source_recordings', [])
+                 if r.get('events_sha256')}
+    raw_val = {r['events_sha256'] for r in val_info.get('source_recordings', [])
+               if r.get('events_sha256')}
+    if raw_train & raw_val:
+        raise ValueError('Training and validation share a raw recording, possibly exported differently.')
     if (train_info.get("seed") is not None
             and train_info.get("seed") == val_info.get("seed")):
         raise ValueError("Use different collection seeds for training and validation; "
@@ -109,8 +119,8 @@ def resolve_sources(args, parser):
     if args.train is not None or args.val is not None:
         parser.error("Use --reuse-split-checkpoint alone, or explicit --train/--val paths.")
     saved = torch.load(args.reuse_split_checkpoint, map_location="cpu", weights_only=True)
-    if saved.get("schema_version") not in (2, 3):
-        parser.error("Reusing a split requires a schema-2 or schema-3 suite checkpoint.")
+    if saved.get("schema_version") not in (2, 3, 4):
+        parser.error("Reusing a split requires a schema-2, schema-3 or schema-4 suite checkpoint.")
     records = dataset_records(saved)
     for key, destination in (("training_source", "train"), ("validation_source", "val")):
         value = saved.get(key)
@@ -178,8 +188,8 @@ def main():
     p.add_argument("--val", type=Path, help="Independent validation suite folder or manifest")
     p.add_argument("--reuse-split-checkpoint", type=Path,
                    help="Reuse an existing suite checkpoint's exact data split; train fresh weights")
-    p.add_argument("--architecture", choices=("independent", "shared"), default="independent",
-                   help="Independent q/qdot arm models (default), or the legacy shared baseline")
+    p.add_argument("--architecture", choices=("independent", "independent-error", "shared"), default="independent",
+                   help="Separate q/qdot models (default), separate q/qdot/(q-q_cmd) models, or the legacy shared baseline")
     p.add_argument("--output", type=Path, required=True, help="New folder for best.pt and learning curves")
     p.add_argument("--epochs", type=int, default=50)
     p.add_argument("--batch-size", type=int, default=128)
@@ -198,9 +208,13 @@ def main():
     torch.manual_seed(args.seed)
     history, dt, threshold = 50, 0.01, 0.02
     saved_records = resolve_sources(args, p)
-    independent = args.architecture == "independent"
-    feature_order = STATE_FEATURE_ORDER if independent else LEGACY_FEATURE_ORDER
-    architecture = INDEPENDENT_ARCHITECTURE if independent else "shared_lstm"
+    independent = args.architecture != "shared"
+    with_error = args.architecture == "independent-error"
+    feature_order = (ERROR_FEATURE_ORDER if with_error else
+                     STATE_FEATURE_ORDER if independent else LEGACY_FEATURE_ORDER)
+    architecture = (INDEPENDENT_ERROR_ARCHITECTURE if with_error else
+                    INDEPENDENT_ARCHITECTURE if independent else "shared_lstm")
+    schema = 4 if with_error else 3 if independent else 2
     train_episodes, train_records, names, train_audit = load_split(
         args.train, "train", history=history, dt=dt, feature_order=feature_order)
     if independent and names != HEXFELLOW_JOINT_NAMES:
@@ -215,7 +229,8 @@ def main():
     train_loader = DataLoader(training, batch_size=args.batch_size, shuffle=True, num_workers=0)
     val_loader = DataLoader(validation, batch_size=args.batch_size, shuffle=False, num_workers=0)
     # Fresh weights: no previous checkpoint weights or test results enter training.
-    model = IndependentArmTorqueEstimator() if independent else TorqueEstimator(n_joints=14)
+    model = (IndependentArmTorqueEstimator(features_per_joint=len(feature_order))
+             if independent else TorqueEstimator(n_joints=14))
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=1e-6)
     args.output.mkdir(parents=True, exist_ok=False)
     checkpoint_path = args.output / "best.pt"
@@ -223,7 +238,8 @@ def main():
     print(f"Validation: {len(val_episodes)} episodes, {len(validation)} windows")
     print(f"Architecture: {architecture}; inputs: {', '.join(feature_order)}")
     if independent:
-        print("Two independent LSTMs: each sees only its own arm's seven positions and velocities.")
+        print(f"Two independent LSTMs: each sees {7*len(feature_order)} inputs "
+              f"from its own arm only ({', '.join(feature_order)}).")
     print("Training on CPU; each epoch uses every training window.", flush=True)
 
     initial = validate(model, val_loader, baseline)
@@ -248,7 +264,7 @@ def main():
             if improved:
                 best, best_epoch, stale = val["rmse_nm"], epoch, 0
                 torch.save(dict(
-                    schema_version=3 if independent else 2, model_architecture=architecture,
+                    schema_version=schema, model_architecture=architecture,
                     model_state_dict=model.state_dict(), n_joints=14,
                     joint_names=names, input_mean=torch.from_numpy(mean), input_scale=torch.from_numpy(scale),
                     history=history, sample_interval_s=dt, feature_order=feature_order,
