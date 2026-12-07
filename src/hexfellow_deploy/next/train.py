@@ -20,7 +20,11 @@ LEARNING_RATE = 1e-3
 
 
 def load_episode(path):
-    with np.load(path) as data:
+    with np.load(path, allow_pickle=False) as data:
+        if 'valid_mask' in data and (data['valid_mask'].shape != data['time_s'].shape or not data['valid_mask'].all()):
+            raise ValueError('Invalid recording rows; export split valid episodes before training')
+        if 'q_ref' in data and not np.array_equal(data['q_ref'], data['q_cmd']):
+            raise ValueError('q_cmd must equal the recorded MIT q_ref')
         q = data["q"].astype(np.float32)
         qdot = data["qdot"].astype(np.float32)
         q_cmd = data["q_cmd"].astype(np.float32)

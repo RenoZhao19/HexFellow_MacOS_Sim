@@ -179,6 +179,9 @@ class SessionTrajectory:
         return (self.waypoints[index] + delta * h,
                 delta * dh / duration, delta * ddh / duration**2)
 
+    def joint_sample(self, time_s):
+        return self.joint_state(time_s)
+
     def sample(self, time_s):
         pin = self.pin
         q, velocity, acceleration = self.joint_state(time_s)
@@ -580,7 +583,8 @@ def run_episode(directory, row, joint_names):
         metadata = json.loads((episode / "metadata.json").read_text())
         if (metadata.get("trajectory_spec") != json.loads(spec_path.read_text())
                 or not np.isclose(metadata.get("dt_s", 0.), .01)
-                or metadata.get("arguments", {}).get("plant") != "mit"):
+                or metadata.get("arguments", {}).get("plant") != "mit"
+                or metadata.get("arguments", {}).get("solver") != "direct"):
             reasons.append("Recorded metadata does not match the frozen 100 Hz MuJoCo specification")
     if abs(details.get("duration_s", 0.) - 60.) > 1e-6:
         reasons.append("Recording does not contain exactly 60 seconds")
@@ -674,7 +678,7 @@ def run_simulation(spec_path, output):
 
     try:
         diverse.DiverseTrajectory = trajectory_factory
-        sys.argv = ["next-session-simulation", "--plant", "mit", "--hz", "100",
+        sys.argv = ["next-session-simulation", "--plant", "mit", "--solver", "direct", "--hz", "100",
                     "--derivatives", "--trajectory-spec", str(spec_path), "--output", str(output)]
         benchmark.main()
     finally:

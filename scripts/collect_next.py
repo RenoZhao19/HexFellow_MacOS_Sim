@@ -23,7 +23,7 @@ subprocess.run(
     [
         sys.executable,
         "-m", "hexfellow_deploy.benchmark.run",
-        "--plant", "mit",
+        "--plant", "mit", "--solver", "direct",
         "--trajectory", "joint_curve",
         "--dual",
         "--distance", "0.25",

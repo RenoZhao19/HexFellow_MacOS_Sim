@@ -243,7 +243,13 @@ class BackendComponent(DABaseInterface):
             else:
                 from .native import NativeDriver
                 driver = NativeDriver(mapping,profile,config,timeout_s=self.command_timeout,
-                                      startup_lift_m=self.startup_lift_m)
+                                      startup_lift_m=self.startup_lift_m,
+                                      **({'record_directory': output/'next_raw'} if self.record_next else {}))
+            evidence = getattr(driver, 'next_events', None)
+            if evidence is not None:
+                evidence.update_metadata(controller_mode='direct_mit' if self.sim_leader_position else 'ik',
+                    qp_enabled=not self.sim_leader_position, source='teleop_runtime',
+                    profile_sha256=profile.sha256, reference_velocity='zero' if self.sim_leader_position else 'controller')
             state.update(metadata=metadata, phase='prepared')
             self.status.put(state, timeout=.01)
             # Controller construction happens before native acquisition/streaming.
@@ -329,7 +335,9 @@ class BackendComponent(DABaseInterface):
                         raise RuntimeError('Controller advanced before actuator acceptance')
                     mit = stream.accept(frame,measured)
                     driver.submit(frame['sequence'],frame['command'],mit,
-                                  created_s=frame['created_s'],received=frame['received'],measured=frame['measured'],reference_velocity=frame['reference_velocity'])
+                                  created_s=frame['created_s'],received=frame['received'],measured=frame['measured'],reference_velocity=frame['reference_velocity'],
+                                  **({'q_target': [frame['command']['joint_positions'][n] for n in mit.joint_names]}
+                                     if self.sim_leader_position else {}))
                     if next_log is not None:
                         active_mit, active_sequence = active_command(mit), frame['sequence']
                     pending = frame['sequence']
@@ -343,6 +351,12 @@ class BackendComponent(DABaseInterface):
                     next_status = started+.1
                 time.sleep(max(0.,started+self.period-time.monotonic()))
         except BaseException as error:
+            evidence = getattr(driver, 'next_events', None)
+            if evidence is not None:
+                try:
+                    evidence.event('fault', time_s=float(driver.data.time) if self.backend == 'simulation' else time.monotonic(), reason=str(error))
+                except Exception as logging_error:
+                    state['recording_error'] = str(logging_error)
             state.update(phase='fault',fault=f'{type(error).__name__}: {error}')
             if 'frame' in locals() and frame is not None:
                 state['rejected_frame'] = frame

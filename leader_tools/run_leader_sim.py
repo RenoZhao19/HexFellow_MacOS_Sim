@@ -52,7 +52,7 @@ def main():
     group.add_argument('--replay', type=Path)
     parser.add_argument('--headless', action='store_true')
     parser.add_argument('--seconds', type=float)
-    parser.add_argument('--leader-mode', choices=('qp', 'position'), default='qp',
+    parser.add_argument('--leader-mode', choices=('qp', 'position'), default='position',
                         help='Constrained QP or absolute MIT position targets (default: %(default)s)')
     parser.add_argument('--arms', choices=('left', 'right', 'both'), default='left',
                         help='Leader arm(s) to follow (default: %(default)s)')

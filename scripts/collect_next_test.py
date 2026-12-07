@@ -156,7 +156,7 @@ def main():
         write_json(spec_path, spec)
         directory = output / name
         command = [sys.executable, "-m", "hexfellow_deploy.benchmark.run",
-                   "--plant", "mit", "--trajectory-spec", str(spec_path),
+                   "--plant", "mit", "--solver", "direct", "--trajectory-spec", str(spec_path),
                    "--speed", str(speed), "--hz", "100", "--derivatives",
                    "--output", str(directory)]
         row = {

@@ -123,7 +123,7 @@ mapped angles are within 5 degrees of the saved starting pose for 0.3 seconds.
 The viewer and terminal show signed offsets from that pose. Following starts
 automatically. Space pauses and Enter resumes; Enter cannot skip startup alignment.
 
-The default `qp` mode generates constrained joint references. In `position`
+The optional `qp` mode generates constrained joint references. The default `position`
 mode, the latest mapped left-arm angles become the MIT position targets on
 the next control tick and stay there until the next sample. Desired velocities
 are zero and gravity compensation uses measured joint positions by default.

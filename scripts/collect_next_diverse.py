@@ -135,7 +135,7 @@ def collect_split(output, role, target_s, seed, geometry, max_episodes):
         directory = output / name
         spec_path = output / "specs" / f"{name}.json"
         write_json(spec_path, spec)
-        command = [sys.executable, "-m", "hexfellow_deploy.benchmark.run", "--plant", "mit",
+        command = [sys.executable, "-m", "hexfellow_deploy.benchmark.run", "--plant", "mit", "--solver", "direct",
                    "--trajectory-spec", str(spec_path), "--speed", str(speed), "--hz", "100",
                    "--derivatives", "--output", str(directory)]
         row = dict(name=name, accepted=False, data_path=f"{name}/plant/next_data.npz",

@@ -75,14 +75,20 @@ class DiverseTrajectory(Trajectory):
             acc[part] = signs*(second*dh**2+first*ddh)
         return q, v, acc
 
+    def joint_sample(self, time_s):
+        if not self.joint_path:
+            raise ValueError("Direct MIT collection requires a joint-space trajectory")
+        elapsed = time_s-self.settle_s
+        reverse = elapsed > self.travel_s+.25
+        u = ((elapsed-self.travel_s-.25) if reverse else elapsed)/self.travel_s
+        q, v, acc = self.joint_state(1-u if reverse else u)
+        v *= (-1 if reverse else 1)/self.travel_s
+        acc /= self.travel_s**2
+        return q, v, acc
+
     def sample(self, time_s):
         if self.joint_path:
-            elapsed = time_s-self.settle_s
-            reverse = elapsed > self.travel_s+.25
-            u = ((elapsed-self.travel_s-.25) if reverse else elapsed)/self.travel_s
-            q, v, acc = self.joint_state(1-u if reverse else u)
-            v *= (-1 if reverse else 1)/self.travel_s
-            acc /= self.travel_s**2
+            q, v, acc = self.joint_sample(time_s)
             pin.computeJointJacobiansTimeVariation(self.model, self.data, q, v)
             pin.updateFramePlacements(self.model, self.data)
             poses, twists, derivatives = {}, {}, {}

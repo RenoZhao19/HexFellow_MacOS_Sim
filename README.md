@@ -1,5 +1,13 @@
 # HexFellow_MacOS_Sim
 
+## Preview NEXT collection trajectories
+
+Use [the offline trajectory preview](docs/NEXT_TRAJECTORY_PREVIEW.md) to watch
+the current direct joint plans in two camera views (`--planned`), or saved
+references beside recorded simulation motion. Both provide pause, seeking,
+playback speed and episode selection. The exporter opens no devices and does
+not run the robot controller: `scripts/preview_next_trajectories.py`.
+
 ## Optional leader teleoperation
 
 This checkout includes the leader tools from

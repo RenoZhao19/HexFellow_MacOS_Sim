@@ -157,6 +157,24 @@ class SimulationPlant:
         ###################### Importing Recorder and getting ready to record joints data #######################
         from .next.recorder import Recorder
         self.next_recorder = Recorder(self.arm_names)
+        from .next.events import EpisodeLog, has_robot_contact
+        self.next_has_robot_contact = has_robot_contact
+        self.next_robot_geoms = np.array([body != 0 and not self.model.body(body).name.startswith('entity_')
+                                         for body in self.model.geom_bodyid])
+        self.next_events = EpisodeLog(Path(output)/'next_raw', self.arm_names, backend='simulation',
+            metadata=dict(torque_source='MuJoCo qfrc_actuator after saturation; measured at physics state',
+                          controller_mode='unspecified', qp_enabled=None,
+                          command_generated_clock='host_monotonic' if self.realtime else 'simulation',
+                          command_submit_clock='simulation', feedback_clock='simulation',
+                          contact_definition='penetrating geometry contacts involving robot bodies'))
+        self.next_position_bounds = self.model.jnt_range[[self.model.joint(n).id for n in self.arm_names]].copy()
+        self.next_velocity_limits = (np.asarray(profile.arm_velocity_rad_s)
+                                     if hasattr(profile, 'arm_velocity_rad_s') else None)
+        self.next_mit = None
+        self.next_command_id = None
+        self.next_target = None
+        self.next_applied_s = None
+        self.next_command_target = None
         self.next_output = Path(output) / "next_data.npz" # this / joins path since left side is a Path object
 
         # MuJoCo stores positions and velocities in different arrays.
@@ -228,6 +246,11 @@ class SimulationPlant:
             #########################################################################
             # This remembers the target joint angles currently being sent to the motors.
             self.next_q_cmd = selected.position.copy()
+            self.next_mit = selected
+            self.next_command_id = sequence
+            self.next_target = self.next_command_target.copy()
+            self.next_applied_s = float(self.data.time)
+            self.next_events.applied(sequence, self.next_applied_s)
             #########################################################################
             from hexfellow_deploy.robot.joints import LIFT
             self.lift_servo.target = command['joint_positions'][LIFT]
@@ -254,6 +277,21 @@ class SimulationPlant:
         check_numerics(self.data)
         #########################################################################
         if self.next_q_cmd is not None:
+            stamp = float(self.data.time)
+            flags = dict(contact=self.next_has_robot_contact(self.data.contact, self.next_robot_geoms),
+                saturated=bool(np.any(abs(self.data.actuator_force[self.arm_ids]) >=
+                                      self.model.actuator_forcerange[self.arm_ids, 1]-1e-7)))
+            arm_q = self.data.qpos[self.next_qpos_indices]
+            flags['position_limit'] = bool(np.any(arm_q < self.next_position_bounds[:, 0]-1e-8) or
+                                           np.any(arm_q > self.next_position_bounds[:, 1]+1e-8))
+            flags['velocity_limit'] = bool(self.next_velocity_limits is not None and
+                np.any(abs(self.data.qvel[self.next_dof_indices]) > self.next_velocity_limits+1e-8))
+            for side, part in [('left', slice(0, 7)), ('right', slice(7, 14))]:
+                self.next_events.feedback(arm=side, sample_time=stamp, receive_time=stamp,
+                    q=self.data.qpos[self.next_qpos_indices][part],
+                    qdot=self.data.qvel[self.next_dof_indices][part],
+                    tau_motor=self.data.qfrc_actuator[self.next_dof_indices][part],
+                    command_id=self.next_command_id, flags=flags)
             self.next_steps += 1
 
             # Because we want to record every multiple of stride step
@@ -268,6 +306,15 @@ class SimulationPlant:
                     qdot=self.data.qvel[self.next_dof_indices],
                     q_cmd=self.next_q_cmd,
                     tau_motor=self.data.qfrc_actuator[self.next_dof_indices],
+                    q_ref=self.next_mit.position, qdot_ref=self.next_mit.velocity,
+                    tau_ff=self.next_mit.torque_ff, kp=self.next_mit.kp, kd=self.next_mit.kd,
+                    q_target=self.next_target,
+                    command_id_left=self.next_command_id, command_id_right=self.next_command_id,
+                    feedback_time_left=stamp, feedback_time_right=stamp,
+                    feedback_age_left=0., feedback_age_right=0.,
+                    application_confirmed_left=True, application_confirmed_right=True,
+                    t_applied=self.next_applied_s,
+                    valid_mask=not any(flags.values()),
                 )
         #########################################################################
         self.physics_audit.step(self.data)
@@ -337,11 +384,18 @@ class SimulationPlant:
         self.check()
         return self.snapshot["measured"]
 
-    def submit(self, sequence, command, mit, *, created_s=None, received=None, measured=None, reference_velocity=None):
+    def submit(self, sequence, command, mit, *, created_s=None, received=None, measured=None, reference_velocity=None, q_target=None):
         if self.pending is not None:
             raise RuntimeError("An actuator reference is already pending")
         if mit is None:
-            raise ValueError("PinkIK must provide its MIT reference for MIT simulation")
+            raise ValueError("A complete MIT reference is required for MIT simulation")
+        selected = mit.select(self.arm_names)
+        self.next_command_target = np.array(selected.position if q_target is None else q_target, copy=True)
+        if self.next_command_target.shape != (14,) or not np.isfinite(self.next_command_target).all():
+            raise ValueError('q_target must contain 14 finite joint positions')
+        # Reference timestamp can be host monotonic in the live runtime; simulator
+        # application/feedback clocks remain explicit simulation seconds.
+        self.next_events.command(sequence, selected, float(self.data.time), self.next_command_target)
         self.pending = (sequence, command, self.clock() + self.submit_delay, mit)
 
     def advance(self, duration_s):
@@ -372,6 +426,8 @@ class SimulationPlant:
             self.thread.join(2)
             if self.thread.is_alive():
                 raise RuntimeError("Simulation plant did not close")
+        self.next_events.event('stop', time_s=float(self.data.time)+float(self.model.opt.timestep))
+        self.next_events.close()
         self.recorder.close()
         self.physics_audit.save(self.recorder.directory)
         import json
