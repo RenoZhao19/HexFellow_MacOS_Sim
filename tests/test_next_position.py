@@ -135,32 +135,61 @@ def test_pilot_rejects_another_joint():
         check_plan([fake_arm()], mapping(), q, True)
 
 
-@pytest.mark.parametrize('receipt_delay,record_from_index', [(0., 0), (.013, 0), (.021, 0), (0., 2)])
+@pytest.mark.parametrize('receipt_delay,record_from_index,reset_device_clock',
+                         [(0., 0, False), (.013, 0, False), (.021, 0, False),
+                          (0., 2, False), (0., 0, True)])
 def test_replay_dispatches_position_and_brakes_in_mocked_full_session(monkeypatch, tmp_path, receipt_delay,
-                                                                     record_from_index):
+                                                                     record_from_index, reset_device_clock):
     from hexfellow_deploy.next.events import read_events
     from hexfellow_deploy.robotics.hardware import next_position
     m = mapping()
     now = [1.]
     commands = []
+    dispatched = {}
     scheduled = []
+    delivered = []
+    next_feedback = [1.004]
     def clock():
         return now[0]
     def sleep(seconds):
-        now[0] += seconds
-        while scheduled and scheduled[0][0] <= clock():
-            _, send_receipt = scheduled.pop(0)
-            send_receipt()
+        deadline = clock()+seconds
+        # Real feedback is an independent 250-Hz producer. Reads below return
+        # a cached frame and do not synthesize a newer sample timestamp.
+        while min(next_feedback[0], scheduled[0][0] if scheduled else np.inf) <= deadline+1e-12:
+            now[0] = min(next_feedback[0], scheduled[0][0] if scheduled else np.inf)
+            while scheduled and scheduled[0][0] <= clock()+1e-12:
+                _, send_receipt = scheduled.pop(0)
+                send_receipt()
+            if next_feedback[0] <= clock()+1e-12:
+                for arm in arms:
+                    tap = arm['tap']
+                    tap.sequence += 1
+                    tap.received = clock()
+                    callback = getattr(tap, 'on_feedback', None)
+                    if callback is not None:
+                        row = tap.read()
+                        if reset_device_clock and arm['side'] == 'left' and tap.sequence == 3:
+                            row['raw_timestamp']['nanoseconds'] = 0
+                        delivered.append((arm['side'], row['sequence'], row['received']))
+                        callback(row)
+                next_feedback[0] += .004
+        now[0] = deadline
 
     arms = []
     for side in ('left', 'right'):
         gate = PositionGate(side, clock)
         gate.decode = lambda raw, side=side: m.arm_state(side, raw/1e6, np.zeros(7))[0]
         state = dict(owned=False)
-        def read(side=side, state=state):
-            return dict(received=clock(), timestamp={'s': 0, 'ns': 0}, pos=sdk_positions(m, side, np.zeros(7)), vel=np.zeros(7),
+        tap = SimpleNamespace(received=clock(), sequence=0, on_feedback=None)
+        def read(side=side, state=state, tap=tap):
+            stamp = {'s': 1, 'ns': tap.sequence*4_000_000}
+            return dict(received=tap.received, sequence=tap.sequence, timestamp=stamp,
+                        status_sdk_timestamp=stamp,
+                        raw_timestamp={'seconds': 0, 'nanoseconds': tap.sequence*4_000_000},
+                        pos=sdk_positions(m, side, np.zeros(7)), vel=np.zeros(7),
                         motor_states=['normal']*7, effort_sdk_nm=[.1]*7, joint_names=[f'joint_{j}' for j in range(1,8)],
                         session_holder=int(state['owned']), mine=1, calibrated=True, initialized=state['owned'])
+        tap.read = read
         def send(mode, values, side=side, gate=gate):
             commands.append((side, mode))
             if mode == 'POSITION':
@@ -171,6 +200,7 @@ def test_replay_dispatches_position_and_brakes_in_mocked_full_session(monkeypatc
                 allowed = gate.filter(p)
                 assert position_targets(allowed) is not None
                 sequence, sent_at = gate.sent_sequence, clock()
+                dispatched[side] = (allowed, sequence)
                 delay = receipt_delay if side == 'left' and sequence == 0 else 0.
                 if delay:
                     scheduled.append((sent_at+delay, lambda: gate.record_dispatch(
@@ -181,7 +211,7 @@ def test_replay_dispatches_position_and_brakes_in_mocked_full_session(monkeypatc
                                  stop=lambda state=state: state.update(owned=False),
                                  get_session_holder=lambda state=state: int(state['owned']),
                                  get_parking_stop_detail=lambda: False, motor_command=send)
-        arms.append(dict(side=side, device=device, gate=gate, tap=SimpleNamespace(read=read),
+        arms.append(dict(side=side, device=device, gate=gate, tap=tap,
                          low=np.full(7,-2.), high=np.full(7,2.)))
     monkeypatch.setattr(next_position, '_wait_for_control_session', lambda *args, **kwargs: None)
     target = np.zeros((5, 14))
@@ -192,6 +222,24 @@ def test_replay_dispatches_position_and_brakes_in_mocked_full_session(monkeypatc
                      SimpleNamespace(POSITION='POSITION', BRAKE='BRAKE'), clock=clock, sleep=sleep,
                      record_from_index=record_from_index)
     log.close()
+    closed_events = list(read_events(raw))
+    # A resend can finish after the replay has stopped and closed its writer.
+    # Changed decoded reference ensures this would otherwise append a receipt.
+    for arm in arms:
+        gate = arm['gate']
+        assert gate.log is None
+        late_packet, sequence = dispatched[arm['side']]
+        late_packet.arm_command.arm_exclusive_command.arm_api_control_command.motor_targets.targets[0].position += 1
+        gate.record_dispatch(late_packet, clock(), clock()+.001, sequence=sequence)
+        np.testing.assert_allclose(gate.following_target, gate.decode(position_targets(late_packet)))
+    assert list(read_events(raw)) == closed_events
+    if reset_device_clock:
+        assert not result['completed']
+        assert 'raw device clock did not advance' in result['failure']
+        assert commands[-2:] == [('left','BRAKE'),('right','BRAKE')]
+        assert 'raw device clock did not advance' in log.metadata['feedback_capture_error']
+        assert list(read_events(raw))[-1]['kind'] == 'fault'
+        return
     if receipt_delay > .020:
         assert not result['completed']
         assert 'left: POSITION frame 0 had no SDK send receipt' in result['failure']
@@ -203,7 +251,13 @@ def test_replay_dispatches_position_and_brakes_in_mocked_full_session(monkeypatc
     events = list(read_events(raw))
     assert [r['command_id'] for r in events if r['kind'] == 'command'] == list(range(record_from_index, 5))
     assert sum(r['kind'] == 'sdk_accepted' for r in events) == 2*(5-record_from_index)
-    assert sum(r['kind'] == 'feedback' for r in events) == 2*(5-record_from_index)
+    feedback = [r for r in events if r['kind'] == 'feedback']
+    stop_time = next(r['time_s'] for r in events if r['kind'] == 'stop')
+    expected = [(side, seq, stamp) for side, seq, stamp in delivered
+                if stamp >= 1.+.01*record_from_index and stamp <= stop_time+1e-12]
+    assert [(r['arm'], r['frame_sequence'], r['time_s']) for r in feedback] == expected
+    assert len(feedback) > 2*(5-record_from_index)
+    assert all(r['t_device']['nanoseconds'] == r['frame_sequence']*4_000_000 for r in feedback)
     submit = [r['t_submit'] for r in events if r['kind'] == 'command']
     assert min(np.diff(submit)) >= .008-1e-8
     assert export_episode(raw, tmp_path/'out', min_samples=1)['episodes']

@@ -49,7 +49,10 @@ class EpisodeLog:
         package = Path(__file__).resolve().parents[1]
         self.metadata['source_sha256'] = {str(p.relative_to(package)): hashlib.sha256(p.read_bytes()).hexdigest()
             for p in (Path(__file__), package/'simulation.py', package/'native.py',
-                      package/'next/direct.py', package/'robotics/control/mit_command.py') if p.exists()}
+                      package/'next/direct.py', package/'next/feedback.py', package/'next/export.py',
+                      package/'robotics/control/mit_command.py',
+                      package/'robotics/hardware/next_position.py',
+                      package/'robotics/hardware/hexfellow_endpoint.py') if p.exists()}
         self.queue = queue.Queue(maxsize=capacity)
         self.dropped, self.written, self.error, self.closed = 0, 0, None, False
         self._last_feedback = {}
@@ -165,7 +168,8 @@ def _stamp_ns(stamp, seconds_key, nanos_key):
     return result
 
 
-def export_episode(directory, output, *, hz=100., max_age_s=.025, max_skew_s=.01, min_samples=50):
+def export_episode(directory, output, *, hz=100., max_age_s=.025, max_skew_s=.01,
+                   max_source_gap_s=.025, min_samples=50):
     """Causal per-arm pairing; split at gaps/faults, never fabricate application ACKs.
 
     Commands are selected at each feedback's time, not the later export grid.
@@ -173,10 +177,13 @@ def export_episode(directory, output, *, hz=100., max_age_s=.025, max_skew_s=.01
     SDK-send receipt and explicitly retains its timing uncertainty.
     """
     directory, output = Path(directory), Path(output)
-    if not np.isfinite([hz, max_age_s, max_skew_s]).all() or hz <= 0 or min(max_age_s, max_skew_s) < 0 or min_samples < 1:
+    if (not np.isfinite([hz, max_age_s, max_skew_s, max_source_gap_s]).all()
+            or hz <= 0 or min(max_age_s, max_skew_s) < 0
+            or max_source_gap_s <= 0 or min_samples < 1):
         raise ValueError('Invalid export timing or length')
     metadata = json.loads((directory/'metadata.json').read_text())
-    if not metadata.get('closed') or metadata.get('dropped_rows') or metadata.get('writer_error'):
+    if (not metadata.get('closed') or metadata.get('dropped_rows')
+            or metadata.get('writer_error') or metadata.get('feedback_capture_error')):
         raise ValueError('Incomplete/dropped recording cannot be exported for training')
     commands, feedback, receipts, boundaries = {}, {'left': [], 'right': []}, {'left': [], 'right': []}, []
     for row in read_events(directory):
@@ -272,17 +279,30 @@ def export_episode(directory, output, *, hz=100., max_age_s=.025, max_skew_s=.01
                     arrays['valid_mask'][i] = False
                 else:
                     arrays['q_ref'][i, part] = receipt[3]
-            if any(row.get('flags', {}).get(k) for k in ('fault', 'contact', 'saturated', 'invalid', 'position_limit', 'velocity_limit')):
+            if any(row.get('flags', {}).get(k) for k in (
+                    'fault', 'contact', 'saturated', 'invalid', 'position_limit',
+                    'velocity_limit', 'motor_fault', 'missing_torque',
+                    'parking_stop', 'ownership_lost')):
                 arrays['valid_mask'][i] = False
         arrays['command_id_'+side], arrays['application_confirmed_'+side] = ids, exact
         arrays['command_association_'+side] = association
         arrays['valid_mask'] &= (indices >= 0) & (grid-selected_times <= max_age_s+1e-10)
         intervals = np.diff(times[side])
+        # A permissive age bound must not bridge a missing-feedback interval.
+        # This offline admission check uses the next arrival only to reject
+        # held rows inside a gap; it never interpolates or shifts measurements.
+        source_gaps = intervals > max_source_gap_s+1e-10
+        next_index = np.minimum(indices+1, len(times[side])-1)
+        gap_rows = ((indices < len(times[side])-1)
+                    & (times[side][next_index]-selected_times > max_source_gap_s+1e-10)
+                    & (grid > selected_times+1e-10))
+        arrays['valid_mask'] &= ~gap_rows
         timing[side] = dict(source_feedback_rows=len(times[side]),
             source_interval_s=None if not len(intervals) else dict(
                 p50=float(np.percentile(intervals, 50)), p95=float(np.percentile(intervals, 95)),
                 p99=float(np.percentile(intervals, 99)), maximum=float(intervals.max())),
             held_grid_rows=int(np.count_nonzero(np.diff(indices) == 0)),
+            source_gaps=int(source_gaps.sum()), gap_grid_rows=int(gap_rows.sum()),
             maximum_grid_age_s=float((grid-selected_times).max()) if len(grid) else None,
             raw_device_clock_grid_rows=int(np.count_nonzero(arrays['device_monotonic_ns_'+side] >= 0)),
             sdk_clock_grid_rows=int(np.count_nonzero(arrays['sdk_timestamp_ns_'+side] >= 0)),
@@ -307,6 +327,7 @@ def export_episode(directory, output, *, hz=100., max_age_s=.025, max_skew_s=.01
                                 **{k: v[begin:finish] for k, v in arrays.items()})
         episodes.append(dict(path=path.name, samples=int(finish-begin)))
     quality = dict(schema_version=3, hz=hz, max_age_s=max_age_s, max_skew_s=max_skew_s,
+        max_source_gap_s=max_source_gap_s,
         rows=len(grid), invalid_rows=int((~arrays['valid_mask']).sum()), episodes=episodes,
         alignment='per-arm causal zero-order hold; hardware SDK receipt is not motor application',
         timing=timing, timing_scope='all export-grid candidates before validity filtering; hardware intervals are host arrivals, not acquisition jitter',

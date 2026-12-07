@@ -44,6 +44,7 @@ class TelemetryTap:
         from .transport_diagnostics import FeedbackGapState
         self.gap_state = FeedbackGapState() if os.environ.get('POLICY_SIM_LIFECYCLE_DIAGNOSTICS') == '1' else None
         self.on_update = None
+        self.on_feedback = None  # Complete accepted snapshot; NEXT recording only.
         self.frames = deque(maxlen=1024)
         self.original = device._update
         device._update = self.update
@@ -60,6 +61,12 @@ class TelemetryTap:
             value = self.capture()
             value["received"] = received
             value["timestamp"] = timestamp.to_dict()
+            if self.name in ("left", "right") and value.get("status_sdk_timestamp") is not None:
+                # SDK 1.4.10 can accept an arm-status packet while declining a
+                # malformed motor list. Do not stamp its older cached motors as
+                # a newly acquired q/qdot/effort bundle.
+                if value["status_sdk_timestamp"] != value["timestamp"]:
+                    raise ValueError(f"{self.name} motor status does not match the accepted packet timestamp")
             # Preserve the unadjusted device monotonic stamp separately from the
             # SDK timestamp (which may include a first-packet host clock offset).
             value["raw_timestamp"] = copy.deepcopy(getattr(self.ingress, "raw_timestamp", None))
@@ -83,7 +90,8 @@ class TelemetryTap:
                     if now_key == old_key:
                         self.duplicates += 1
                         fields = ("odom", "body_velocity") if self.name == "base" else (
-                            ("pos",) if self.name == "theta" else ("pos", "vel"))
+                            ("pos",) if self.name == "theta" else
+                            (("pos", "vel", "effort_sdk_nm") if self.name in ("left", "right") else ("pos", "vel")))
                         if any(not np.array_equal(self.value.get(k), value.get(k)) for k in fields):
                             self.error = f"{self.name} repeated device timestamp has changed raw feedback"
                             self.feedback_failure = {
@@ -96,7 +104,8 @@ class TelemetryTap:
                                     "current_raw": {
                                         k: value[k] for k in (*fields, "timestamp", "received") if k in value
                                     },
-                                    "delta_raw": {k: (np.asarray(value[k]) - self.value[k]).tolist() for k in fields},
+                                    "delta_raw": {k: (np.asarray(value[k]) - self.value[k]).tolist()
+                                                  for k in fields if value.get(k) is not None and self.value.get(k) is not None},
                                 }},
                             }
                         return accepted
@@ -127,6 +136,9 @@ class TelemetryTap:
                     "api_entered": value["sdk_message_entered"],
                     "kcp_process_entered": value["kcp_process_entered"]})
                 self.error = None
+            callback = self.on_feedback
+            if callback is not None:
+                callback(value)
             if self.recorder is not None:
                 self.recorder.record(f"{self.name}_frame", sequence=self.sequence, received=received,
                                      completed=value["capture_completed"],

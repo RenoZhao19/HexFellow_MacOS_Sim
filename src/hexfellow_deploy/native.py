@@ -349,6 +349,7 @@ class NativeDriver:
         self.acquired = False
         self.pending = None
         self.next_events = None
+        self.next_capture = None
         self._next_receipts = set()
         if record_directory is not None:
             from .next.events import EpisodeLog
@@ -359,6 +360,10 @@ class NativeDriver:
                     mapping=mapping.data, profile_sha256=profile.sha256,
                     feedback_time_basis='host receive timestamp; not sensor acquisition',
                     command_time_basis='SDK send returned; motor application unconfirmed'))
+            from .next.feedback import ArmFeedbackCapture
+            self.next_capture = ArmFeedbackCapture(self.next_events, mapping,
+                {side: self.endpoint.taps[side] for side in ('left', 'right')})
+            self.next_capture.start(time.monotonic())
 
     @property
     def snapshot(self):
@@ -366,16 +371,8 @@ class NativeDriver:
         hands = self.endpoint.hand_feedback()
         self.state = state
         measured = sensor_packet(state,hands,self.endpoint.grippers)
-        if getattr(self, 'next_events', None) is not None:
-            for side, names in [('left', JOINTS[1:8]), ('right', JOINTS[8:15])]:
-                health = state.health[side]
-                self.next_events.feedback(arm=side, sample_time=state.received[side],
-                    receive_time=state.received[side],
-                    device_time=health.get('raw_timestamp'),
-                    sdk_time=health.get('status_sdk_timestamp'), frame_sequence=health.get('sequence'),
-                    q=[measured['joint_positions'][n] for n in names],
-                    qdot=[measured['joint_velocities'][n] for n in names],
-                    tau_motor=health.get('effort_model_nm'), raw_effort=health.get('effort_sdk_nm'))
+        if getattr(self, 'next_capture', None) is not None:
+            self.next_capture.check()
         return dict(measured=measured, received=dict(state.received), timing=state.timing, effort_nm=arm_effort_nm(state))
 
     def check(self):
@@ -432,9 +429,18 @@ class NativeDriver:
             return Receipt(sequence, max(row['sdk_send_returned'] for row in rows), 'sdk_accepted')
 
     def close(self):
-        failures = self.endpoint.close()
+        if getattr(self, 'next_capture', None) is not None:
+            self.next_events.metadata.update(self.next_capture.close())
+        try:
+            failures = self.endpoint.close()
+        except Exception as error:
+            failures = [f'{type(error).__name__}: {error}']
         if getattr(self, 'next_events', None) is not None:
-            self.next_events.event('stop', time_s=time.monotonic())
+            capture_error = self.next_events.metadata.get('feedback_capture_error')
+            if failures or capture_error:
+                self.next_events.metadata['training_eligible'] = False
+            self.next_events.event('fault' if failures or capture_error else 'stop',
+                                   time_s=time.monotonic(), reason=capture_error, stop_errors=failures)
             self.next_events.close()
         if failures:
             raise RuntimeError('Native close: '+str(failures))

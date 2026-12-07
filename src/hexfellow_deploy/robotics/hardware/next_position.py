@@ -7,10 +7,11 @@ from types import MethodType
 import numpy as np
 
 from hexfellow_deploy.next.events import EpisodeLog
+from hexfellow_deploy.next.feedback import ArmFeedbackCapture
 from hexfellow_deploy.robot.joints import JOINTS
 
 from .direct_quest import DirectDownlinkGate, gated_api_type
-from .hexfellow_endpoint import TelemetryTap
+from .hexfellow_endpoint import TelemetryTap, install_ingress_clock
 from .sdk_transport import immediate_api_type
 from .whole_body import RobotMapping
 from .x7 import HardwareSafetyError
@@ -155,7 +156,7 @@ class PositionGate(DirectDownlinkGate):
             # The SDK can have a resend in flight when the next control tick
             # authorizes a new reference. Keep that resend tied to its old ID,
             # and let the next tick proceed only on its own first send receipt.
-            if sequence >= self.record_from_index and (
+            if self.log is not None and sequence >= self.record_from_index and (
                     self.last_completed_sequence != sequence or not np.array_equal(self.following_target, decoded)):
                 self.log.applied(sequence, completed, arm=self.name, confirmed=False,
                                  wire_q_ref=decoded, wire_position_counts=raw, t_send_started=started)
@@ -229,6 +230,7 @@ def execute(arms, mapping, times, positions, log, config, command_type, *,
             clock=time.monotonic, sleep=time.sleep, record_from_index=0):
     started = []
     failure = None
+    capture = None
     cancelled = getattr(config, 'cancelled', lambda: False)
     try:
         if cancelled():
@@ -264,6 +266,8 @@ def execute(arms, mapping, times, positions, log, config, command_type, *,
             arm['gate'].record_from_index = record_from_index
             arm['gate'].transition('active')
         start = clock()
+        capture = ArmFeedbackCapture(log, mapping, {arm['side']: arm['tap'] for arm in arms})
+        capture.start(start+float(times[record_from_index]))
         submitted = None
         for seq, t in enumerate(times):
             due = start+t
@@ -275,6 +279,7 @@ def execute(arms, mapping, times, positions, log, config, command_type, *,
                 wait_for_position_send(arms, seq-1, submitted+SEND_RECEIPT_TIMEOUT_S,
                                        cancelled=cancelled, clock=clock, sleep=sleep)
             now = clock()
+            capture.check()
             if now-due > .025:
                 raise HardwareSafetyError('POSITION schedule missed its deadline')
             expiry = now+COMMAND_TTL_S
@@ -289,12 +294,6 @@ def execute(arms, mapping, times, positions, log, config, command_type, *,
                 raw_torque = row['effort_sdk_nm']
                 if raw_torque is None or not np.isfinite(raw_torque).all():
                     raise HardwareSafetyError(f'{side}: no valid measured effort')
-                if seq >= record_from_index:
-                    log.feedback(arm=side, sample_time=row['received'], receive_time=row['received'],
-                        device_time=row.get('raw_timestamp'),
-                        sdk_time=row.get('status_sdk_timestamp', row.get('timestamp')),
-                        frame_sequence=row.get('sequence'), q=q, qdot=v, raw_effort=raw_torque,
-                        tau_motor=mapping.arm_effort(side, raw_torque))
                 expiry = min(expiry, row['received']+FEEDBACK_TTL_S)
             q_ref = actual[seq]
             if seq >= record_from_index:
@@ -314,6 +313,11 @@ def execute(arms, mapping, times, positions, log, config, command_type, *,
     except BaseException as error:
         failure = f'{type(error).__name__}: {error}'
     finally:
+        if capture is not None:
+            capture_metadata = capture.close()
+            if capture_metadata['feedback_capture_error']:
+                failure = failure or capture_metadata['feedback_capture_error']
+            log.metadata.update(capture_metadata)
         for arm in started:
             arm['gate'].transition('stopping')
         stopped_at = clock()
@@ -339,6 +343,10 @@ def execute(arms, mapping, times, positions, log, config, command_type, *,
             for arm in started:
                 if arm['device'].get_session_holder() != 0:
                     stop_errors.append(f'{arm["side"]}: release not confirmed')
+        # Fence an SDK resend already in flight before the event writer closes.
+        for arm in started:
+            with arm['gate'].lock:
+                arm['gate'].log = None
         log.event('fault' if failure or stop_errors else 'stop', time_s=stopped_at,
                   reason=failure, stop_errors=stop_errors)
     return dict(completed=not failure and not stop_errors, failure=failure, stop_errors=stop_errors)
@@ -381,11 +389,12 @@ def run_hardware(config, times, positions, metadata):
                         return await super()._device_periodic_runner(device_id)
             api = ArmOnlyApi(ws_url=url, control_hz=250, enable_kcp=False, local_port=0)
             stack.callback(api.close)
+            ingress = install_ingress_clock(api)
             device = _wait_for_x7(api, robot_type, config.timeout_s, clock=time.monotonic, sleep=time.sleep)
             names, low, high = _device_identity(device)
             if list(names) != mapping.data['arms'][side]['sdk_joint_names']:
                 raise HardwareSafetyError(f'{side}: SDK joint order disagrees with the supplied mapping')
-            tap = TelemetryTap(side, device)
+            tap = TelemetryTap(side, device, ingress=ingress)
             until = time.monotonic()+2
             while tap.value is None and time.monotonic() < until:
                 time.sleep(.004)

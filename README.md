@@ -8,6 +8,10 @@ independent-arm NEXT estimator and MuJoCo compliance demos. See
 validation, variable-delay recording, commands to test your existing V5 checkpoint,
 and the work still needed for physical Cartesian compliance.
 
+For hardware trajectory collection, follow [the recording workflow](docs/NEXT_HARDWARE_RECORDING.md):
+checked POSITION replay, fresh per-arm feedback logging, batch export and
+independent-arm NEXT training with separate validation recordings.
+
 ## Preview NEXT collection trajectories
 
 Use [the offline trajectory preview](docs/NEXT_TRAJECTORY_PREVIEW.md) to watch

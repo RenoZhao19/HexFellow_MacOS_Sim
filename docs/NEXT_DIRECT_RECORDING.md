@@ -1,5 +1,8 @@
 # NEXT direct MIT collection and full recording
 
+For physical POSITION replay and the complete record/export/train commands, see
+[the hardware recording workflow](NEXT_HARDWARE_RECORDING.md).
+
 All `scripts/collect_next*.py` collectors now select direct joint-space MIT
 tracking. The general IK benchmark still defaults to Pink for its existing
 Cartesian tests; collectors explicitly pass `--solver direct` and never fall

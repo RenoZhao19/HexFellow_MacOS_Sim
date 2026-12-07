@@ -53,6 +53,8 @@ def main():
     p.add_argument('--output', type=Path, required=True)
     p.add_argument('--pilot', action='store_true', help='Left J7 only, anchored at its current pose, <=0.020 rad')
     p.add_argument('--speed-scale', default=1., type=float)
+    p.add_argument('--export-split', choices=['train', 'validation', 'test'],
+                   help='After successful full execution, export to output/aligned; hardware review is still required for training')
     mode = p.add_mutually_exclusive_group()
     mode.add_argument('--probe', action='store_true', help='Read arm state and validate the plan without ownership')
     mode.add_argument('--execute', action='store_true', help='Request the arm API sessions and play the plan')
@@ -63,6 +65,8 @@ def main():
     p.add_argument('--confirm-workspace-clear', action='store_true')
     p.add_argument('--confirm-estop-ready', action='store_true')
     args = p.parse_args()
+    if args.export_split and args.pilot:
+        p.error('Pilot recordings are commissioning evidence and cannot be exported for training')
     if not np.isfinite(args.speed_scale) or not .1 <= args.speed_scale <= 1:
         p.error('--speed-scale must be between 0.1 and 1')
     if args.execute and not all((args.confirm_zero_checked, args.confirm_workspace_clear, args.confirm_estop_ready)):
@@ -87,9 +91,27 @@ def main():
     if args.execute or args.probe:
         from hexfellow_deploy.robotics.hardware.next_position import run_hardware
         result = run_hardware(args, times, positions, metadata)
+        export_failed = False
+        if args.execute and args.export_split and result['completed']:
+            from hexfellow_deploy.next.export import export_recordings
+            try:
+                quality = export_recordings([args.output/'next_raw'], args.output/'aligned',
+                                           split=args.export_split)
+                export_failed = not quality['export_complete']
+                result['export'] = dict(completed=not export_failed,
+                    output=str(args.output/'aligned'), episodes=len(quality['episodes']),
+                    invalid_rows=quality['invalid_rows'],
+                    training_admitted=quality['training_admitted'],
+                    review_required=True)
+            except Exception as error:
+                # Motion completion and data admission are separate outcomes.
+                # Raw evidence is retained even when export fails.
+                export_failed = True
+                result['export'] = dict(completed=False, training_admitted=False,
+                    output=str(args.output/'aligned'), error=f'{type(error).__name__}: {error}')
         (args.output/'result.json').write_text(json.dumps(result,indent=2)+'\n')
         print(json.dumps(result),flush=True)
-        return 0 if result['completed'] else 1
+        return 2 if export_failed else (0 if result['completed'] else 1)
     return 0
 
 
