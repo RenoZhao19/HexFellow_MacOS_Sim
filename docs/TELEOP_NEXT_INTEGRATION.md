@@ -117,8 +117,8 @@ merge. An unresolved local merge must be resolved or deliberately aborted before
 switching branches; do not reset away local changes.
 
 ```bash
-git fetch origin
-git switch integrate-teleop-next
+git fetch origin &&
+git switch integrate-teleop-next &&
 git pull --ff-only origin integrate-teleop-next
 git branch --show-current
 source .venv/bin/activate
@@ -195,3 +195,12 @@ default and spawned processes when run without competing heavy jobs. A contended
 run hit a controller limit, and large combined local pytest processes were killed;
 no timing, safety or solver limits were relaxed to obtain the isolated passes.
 Check this branch's GitHub Actions for Linux/macOS full-suite results.
+
+Mac CI subsequently hit the existing 20 ms compute deadline inside the simulated
+motion/stop integration test on two attempts. That physics test now uses a
+test-local controlled compute clock so host scheduling does not change the
+simulated experiment. Separate boundary tests exercise the real deadline guard,
+including exact expiry and combined feedback age/compute time. Production timing
+sources, the 20 ms limit, collision/braking calculations and dispatch protections
+are unchanged. The shared-runtime smoke checks still use real wall clocks;
+functional test success does not qualify hardware real-time performance.

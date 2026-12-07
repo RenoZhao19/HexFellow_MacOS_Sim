@@ -7,6 +7,7 @@ import numpy as np
 import pinocchio as pin
 import pytest
 
+from hexfellow_deploy.robotics.control import ik_core
 from hexfellow_deploy.robotics.control.ik_core import (
     TCP_FRAMES,
     ControlDeadlineExceeded,
@@ -15,6 +16,21 @@ from hexfellow_deploy.robotics.control.ik_core import (
 )
 from hexfellow_deploy.robotics.control.mit import GravityPayload, MitServoConfig
 from hexfellow_deploy.robotics.control.motion_profile import controller_config_for_profile
+
+
+class ComputeClock:
+    """Test-local compute time; MuJoCo still owns the physical simulation clock."""
+
+    def __init__(self, now_s=0.0, increment_s=0.0):
+        self.now_s = now_s
+        self.increment_s = increment_s
+
+    def perf_counter(self):
+        self.now_s += self.increment_s
+        return self.now_s
+
+    def thread_time(self):
+        return self.now_s
 
 
 def make_core():
@@ -50,6 +66,30 @@ def test_v5_dispatch_deadline_rejects_expired_compute():
         core._validate_dispatch_freshness(time.perf_counter() - 0.021, 0.0)
 
     assert core._deadline_reject_count == 1
+
+
+@pytest.mark.parametrize("elapsed_s,feedback_age_s,fault", [
+    pytest.param(.019, 0., None, id="compute_below_20ms"),
+    pytest.param(.020, 0., "control_deadline_exceeded", id="compute_at_20ms"),
+    pytest.param(.021, 0., "control_deadline_exceeded", id="compute_above_20ms"),
+    pytest.param(.010, .029, None, id="dispatch_age_below_40ms"),
+    pytest.param(.010, .030, None, id="dispatch_age_at_40ms"),
+    pytest.param(.011, .030, "dispatch_state_expired", id="dispatch_age_above_40ms"),
+])
+def test_v5_dispatch_freshness_boundaries(monkeypatch, elapsed_s, feedback_age_s, fault):
+    core, _, _ = make_v5_core()
+    assert core.config.maximum_command_delay_s == .020
+    assert core.config.maximum_feedback_age_s == .040
+    # Replace only this module's provider, never the process-wide time module.
+    monkeypatch.setattr(ik_core, "time", ComputeClock(now_s=elapsed_s))
+    if fault is None:
+        core._validate_dispatch_freshness(0., feedback_age_s)
+        assert core._deadline_reject_count == 0
+    else:
+        with pytest.raises(ControlDeadlineExceeded, match=fault):
+            core._validate_dispatch_freshness(0., feedback_age_s)
+        assert core._deadline_reject_count == 1
+    assert core._dispatch_state_age_s == pytest.approx(feedback_age_s + elapsed_s)
 
 
 def test_v5_late_dispatch_rolls_back_and_returns_non_executable_fault(monkeypatch):
@@ -278,7 +318,7 @@ def test_invalid_declared_payload(mass, com):
 
 
 @pytest.mark.parametrize("physics_hz", [500, 600])
-def test_integration_profile_motion_then_physical_stop(tmp_path, physics_hz):
+def test_integration_profile_motion_then_physical_stop(tmp_path, physics_hz, monkeypatch):
     import mujoco
 
     from hexfellow_deploy.robotics.control.ik import MaverX4PinkController, snap_targets_to_tcp
@@ -303,6 +343,11 @@ def test_integration_profile_motion_then_physical_stop(tmp_path, physics_hz):
                measured_gripper_positions=core.measured_gripper_positions(data),
                state_timestamp=0.)
     assert core.self_collision_system.collision_envelope.requires_dynamic_travel
+    # This tests deterministic physical motion/braking, not CI CPU scheduling.
+    # Advance compute time by 10 us per timing probe while retaining the actual
+    # dispatch guard and profile limits. Deadline boundaries are tested above.
+    # This provider is local to ik_core; other modules keep their real clocks.
+    monkeypatch.setattr(ik_core, "time", ComputeClock(increment_s=.000010))
     for i in range(4 * physics_hz):
         if i == physics_hz:
             targets["left"].translation[0] += .02
