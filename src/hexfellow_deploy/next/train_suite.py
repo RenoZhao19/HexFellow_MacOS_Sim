@@ -60,15 +60,33 @@ def fit_statistics(episodes, history):
 
 def manifest_info(source):
     path = source / "manifest.json" if source.is_dir() else source
+    if not path.exists():
+        return {}
     return json.loads(path.read_text()) if path.suffix == ".json" else {}
+
+
+def expand_source(source, role):
+    """A folder without its own manifest stands for the exported recordings of this role below it."""
+    if not source.is_dir() or (source / "manifest.json").exists():
+        return [source]
+    found = [path.parent for path in sorted(source.rglob("training/manifest.json"))
+             if manifest_info(path).get("split_role") == role]
+    if not found:
+        raise ValueError(f"No exported {role} recordings in {source}")
+    return found
 
 
 def load_split(source, role, names=None, history=50, dt=0.01,
                feature_order=LEGACY_FEATURE_ORDER):
-    info = manifest_info(source)
-    if info.get("split_role", role) != role:
-        raise ValueError(f"The {role} source is marked {info['split_role']!r}.")
-    paths, audit = collect_paths(source)
+    paths, audit = [], dict(accepted_episodes=0, rejected_episodes=[])
+    for part in expand_source(source, role):
+        info = manifest_info(part)
+        if info.get("split_role", role) != role:
+            raise ValueError(f"The {role} source is marked {info['split_role']!r}.")
+        part_paths, part_audit = collect_paths(part)
+        paths += part_paths
+        for key in audit:
+            audit[key] += part_audit[key]
     if names is None:
         with np.load(paths[0], allow_pickle=False) as data:
             names = data["joint_names"].astype(str).tolist()
@@ -174,8 +192,8 @@ def validate(model, loader, baseline):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    p.add_argument("--train", type=Path, help="Training suite folder or manifest")
-    p.add_argument("--val", type=Path, help="Independent validation suite folder or manifest")
+    p.add_argument("--train", type=Path, help="Training suite folder or manifest, or a folder of recordings")
+    p.add_argument("--val", type=Path, help="The same for validation; a folder of recordings can serve both")
     p.add_argument("--reuse-split-checkpoint", type=Path,
                    help="Reuse an existing suite checkpoint's exact data split; train fresh weights")
     p.add_argument("--architecture", choices=("independent", "shared"), default="independent",

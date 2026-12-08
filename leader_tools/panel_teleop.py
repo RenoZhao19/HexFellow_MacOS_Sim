@@ -3,8 +3,9 @@
 
 Takes the same arguments and runs the same session. Starting it arms following, so
 the robot follows as soon as the leader matches it. Commands are the lines
-``resume``, ``hold``, ``finish``, ``cancel`` and the panel's ``alive``. If the panel
-goes quiet or closes the pipe, the session finishes; if it cannot, it brakes.
+``resume``, ``hold``, ``finish``, ``cancel``, ``record-start``, ``record-stop`` and the
+panel's ``alive``. There is no time limit unless --seconds sets one: if the panel goes
+quiet or closes the pipe, the session finishes; if it cannot, it brakes.
 """
 import json
 import sys
@@ -16,7 +17,7 @@ import numpy as np
 from joint_motion import JointMotion, numbers
 from run_leader_hardware import Console, main
 
-EVENTS = ('resume', 'hold', 'finish')
+EVENTS = ('resume', 'hold', 'finish', 'record-start', 'record-stop')
 ALIVE_TIMEOUT_S = 1.5
 FINISH_TIMEOUT_S = 2.
 PERIOD_S = .05
@@ -74,7 +75,7 @@ class PanelConsole(Console):
             event='status', state=status['state'], reason=status.get('reason'), elapsed_s=status.get('elapsed_s'),
             offsets_deg=degrees(status.get('offsets_rad')), tolerance_deg=degrees(status.get('tolerance_rad')),
             tracking_error_rad=status.get('tracking_error_rad'), limited=status.get('limited'),
-            leashed=status.get('leashed'), motion=self.motion.take(),
+            leashed=status.get('leashed'), recording=status.get('recording'), motion=self.motion.take(),
             panel_lost=self.lost_at is not None), default=float)
 
     def _run(self):
@@ -93,4 +94,4 @@ class PanelConsole(Console):
 
 
 if __name__ == '__main__':
-    sys.exit(main(console=PanelConsole()))
+    sys.exit(main(console=PanelConsole(), default_seconds=None))

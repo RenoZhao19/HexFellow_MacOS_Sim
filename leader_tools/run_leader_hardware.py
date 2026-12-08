@@ -2,7 +2,7 @@
 """Follow the leader arms with the real HexFellow arms in native SDK POSITION mode.
 
 Read-only shadow by default: the robot is only observed. Motion needs --execute
-and the three on-site confirmations. Control only; nothing is recorded for NEXT.
+and the three on-site confirmations. With --record, R starts and stops NEXT takes.
 The leader servos are only read.
 """
 import argparse
@@ -53,6 +53,12 @@ def describe(status):
         text.append('at joint limit: '+', '.join(status['limited']))
     if status.get('leashed'):
         text.append('robot behind: '+', '.join(status['leashed']))
+    recording = status.get('recording')
+    if recording and recording['phase'] != 'idle':
+        seconds = '' if recording['seconds'] is None else f' {recording["seconds"]:.0f} s'
+        text.append(f'{recording["phase"]} {recording["take"]}{seconds}')
+    elif recording and recording['error']:
+        text.append(f'recording failed: {recording["error"]}')
     return ' | '.join(text)
 
 
@@ -84,6 +90,9 @@ class Console:
             self.cancel.set()
         elif key in KEYS:
             self.events.put(KEYS[key])
+        elif key in 'rR':
+            recording = (self.status or {}).get('recording') or {}
+            self.events.put('record-stop' if recording.get('phase') in ('starting', 'recording') else 'record-start')
 
     def start(self):
         self.thread.start()
@@ -156,6 +165,8 @@ def build_parser():
                         help='The same for J7, at most 30 (default: %(default)s)')
     parser.add_argument('--seconds', type=float,
                         help='Session length; it then stops and releases (default: 120 with --execute)')
+    parser.add_argument('--record', type=Path, metavar='FOLDER',
+                        help='Allow NEXT takes, saved in this new folder; needs --execute and both arms')
     parser.add_argument('--port', default='/dev/cu.usbserial-FTAAMPJG',
                         help='Serial port of the left leader, and of both when they share one bus')
     parser.add_argument('--right-port', help='Right leader serial port if it has its own U2D2 (default: --port)')
@@ -165,7 +176,7 @@ def build_parser():
     return parser
 
 
-def main(argv=None, console=None):
+def main(argv=None, console=None, default_seconds=120.):
     parser = build_parser()
     args = parser.parse_args(argv)
     arms = parse_arms(args.arms)
@@ -179,12 +190,14 @@ def main(argv=None, console=None):
             parser.error(f'Supply the actual {side} arm endpoint URL (--{side}-url)')
     if args.seconds is not None and (not math.isfinite(args.seconds) or args.seconds <= 0):
         parser.error('--seconds must be positive')
+    if args.record and not (args.execute and len(arms) == 2):
+        parser.error('--record needs --execute and --arms both')
     for name in ('align_j6_deg', 'align_j7_deg'):
         value = getattr(args, name)
         if not math.isfinite(value) or not 0 < value <= 30:
             parser.error(f'--{name.replace("_", "-")} must be within (0, 30]')
     if args.execute and args.seconds is None:
-        args.seconds = 120.
+        args.seconds = default_seconds
 
     from hexfellow_deploy.robotics.hardware.position_stream import run_stream_hardware
     from hexfellow_deploy.robotics.hardware.reference_shaper import ShaperSettings
@@ -201,7 +214,8 @@ def main(argv=None, console=None):
     output.mkdir(parents=True, exist_ok=False)
     mappings = {'left': args.mapping.resolve(), 'right': args.right_mapping.resolve()}
     (output/'invocation.json').write_text(json.dumps(dict(
-        mode=mode, arms=list(arms), pilot=args.pilot, hardware_execution=args.execute, recording=False,
+        mode=mode, arms=list(arms), pilot=args.pilot, hardware_execution=args.execute,
+        recording=str(args.record.resolve()) if args.record else False,
         controller_mode='native_position', robot_mapping=str(args.robot_mapping.resolve()),
         leader_mappings={side: str(mappings[side]) for side in arms}, max_speed_rad_s=args.max_speed,
         max_accel_rad_s2=args.max_accel, align_deg=ALIGN_DEG, align_j6_deg=args.align_j6_deg,
@@ -214,7 +228,8 @@ def main(argv=None, console=None):
         arms=arms, pilot=args.pilot, execute=args.execute, mapping=args.robot_mapping,
         left_url=args.left_url, right_url=args.right_url, confirm_zero_checked=args.confirm_zero_checked,
         confirm_workspace_clear=args.confirm_workspace_clear, confirm_estop_ready=args.confirm_estop_ready,
-        settings=settings, align_tolerance_rad=align_tolerance(args.align_j6_deg, args.align_j7_deg), max_seconds=args.seconds, poll=console.poll, report=console.report,
+        settings=settings, align_tolerance_rad=align_tolerance(args.align_j6_deg, args.align_j7_deg), max_seconds=args.seconds,
+        record_dir=args.record.resolve() if args.record else None, poll=console.poll, report=console.report,
         cancelled=console.cancelled)
     source = LeaderSource(arms, mappings, side_ports(args.port, args.right_port))
     names = ' + '.join(side.upper() for side in arms)
@@ -222,10 +237,11 @@ def main(argv=None, console=None):
         source.start()
         if args.execute:
             scope = 'left J7 only, within 0.020 rad' if args.pilot else f'{names} arm, J1..J7'
-            print(f'EXECUTE | native POSITION | {scope} | no recording\n'
+            print(f'EXECUTE | native POSITION | {scope}\n'
                   f'Enter: arm; following starts once the leader matches the robot within {ALIGN_DEG:g} deg '
                   f'(J6: {args.align_j6_deg:g} deg, J7: {args.align_j7_deg:g} deg)\n'
-                  'Space: hold | Q: stop and release | Esc or Ctrl-C: brake now', flush=True)
+                  +('R: start or stop recording a take\n' if args.record else '')
+                  +'Space: hold | Q: stop and release | Esc or Ctrl-C: brake now', flush=True)
         else:
             print(f'SHADOW | {names} leader against the measured robot | nothing is sent to the robot\n'
                   'Q, Esc or Ctrl-C: quit', flush=True)

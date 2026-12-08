@@ -257,19 +257,10 @@ class Recorder:
 
     def perform(self, action, index):
         if action == 'export':
-            from hexfellow_deploy.next.events import export_episode
+            from hexfellow_deploy.next.events import export_training
             _, recording, split = self.raw
-            target = recording/'training'
-            quality = export_episode(recording/'next_raw', target)
-            if not quality['episodes']:
-                raise ValueError('The recording failed the time alignment check')
-            manifest = {'kind': 'next_aligned_suite', 'schema_version': 2, 'split_role': split,
-                        'completed': True, 'free_motion_reviewed': True, 'quality_path': 'quality.json',
-                        'recorded_until_fault': bool(quality.get('recorded_until_fault')),
-                        'episodes': [dict(name=Path(item['path']).stem, data_path=item['path'], accepted=True)
-                                     for item in quality['episodes']]}
-            (target/'manifest.json').write_text(json.dumps(manifest, indent=2)+'\n')
-            self.set_state(phase='exported', export_path=str(target), aligned_samples=sum(
+            quality = export_training(recording, split)
+            self.set_state(phase='exported', export_path=str(recording/'training'), aligned_samples=sum(
                 item['samples'] for item in quality['episodes']))
             return
 

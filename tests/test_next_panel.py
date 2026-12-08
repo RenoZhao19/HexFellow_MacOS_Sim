@@ -19,7 +19,7 @@ from hexfellow_deploy.robotics.hardware.manual_release import ZeroTorqueGate
 
 MAPPING = ROOT/'robot_resources/config/hardware/hexfellow_gp80_highspeed_both_j6.json'
 URLS = dict(left='ws://left', right='ws://right', lift='ws://lift')
-TELEOP = dict(action='teleop', arms='both', max_speed=.3, max_accel=.5, align_j6_deg=25, align_j7_deg=10, seconds=60, confirmed=True)
+TELEOP = dict(action='teleop', arms='both', max_speed=.3, max_accel=.5, align_j6_deg=25, align_j7_deg=10, confirmed=True)
 
 
 class FakeChild:
@@ -275,13 +275,87 @@ def test_teleop_that_dies_without_a_result_is_reported(panel):
     assert state['phase'] == 'error' and 'E-stop' in state['error'] and 'last words' in state['error']
 
 
-@pytest.mark.parametrize('name,value', [('max_speed', 1.5), ('max_accel', 9), ('max_speed', 'nan'), ('seconds', None),
+@pytest.mark.parametrize('name,value', [('max_speed', 1.5), ('max_accel', 9), ('max_speed', 'nan'), ('max_accel', None),
                                         ('align_j6_deg', 40), ('align_j7_deg', 40), ('arms', 'base')])
 def test_teleop_settings_outside_the_limits_start_nothing(panel, name, value):
     connect(panel)
     with pytest.raises(ValueError):
         panel.submit(dict(TELEOP, **{name: value}))
     assert panel.activity() is None
+
+
+def recorded(panel, session='20261207_170000_000000', take='take_001', **values):
+    directory = panel.takes.root/session/take
+    directory.mkdir(parents=True)
+    (directory/'take.json').write_text(json.dumps(dict(dict(
+        name=take, started_at='2026-12-07T17:00:00', duration_s=60., eligible=True, empty=False, reason=None), **values)))
+    return f'{session}/{take}'
+
+
+def test_recording_is_separate_from_teleop(panel):
+    connect(panel)
+    with pytest.raises(ValueError, match='not running'):
+        panel.submit(dict(action='record-start'))
+    panel.submit(TELEOP)
+    child = FakeChild.last
+    from run_leader_hardware import build_parser
+    parsed = build_parser().parse_args(child.command[2:])
+    assert parsed.record.parent == panel.takes.root and parsed.seconds is None
+    assert not panel.takes.root.exists()  # starting teleop records nothing
+    for action in ('record-start', 'record-stop', 'teleop-hold'):
+        panel.submit(dict(action=action))
+    assert child.sent == ['record-start', 'record-stop', 'hold']
+    # A saved take is listed while teleop goes on.
+    name = recorded(panel)
+    child.on_event(dict(event='status', state='follow', recording=dict(saved=1)))
+    assert [row['id'] for row in panel.status()['takes']['rows']] == [name] and panel.activity() == 'teleop'
+    with pytest.raises(ValueError, match='Teleop is running'):
+        panel.submit(dict(action='export', take=name, split='train', confirmed=True))
+    # The take that Stop teleop closes has no status line of its own.
+    recorded(panel, take='take_002', duration_s=30.)
+    child.exit()
+    assert len(panel.status()['takes']['rows']) == 2
+
+
+def test_one_arm_cannot_record(panel):
+    connect(panel)
+    panel.submit(dict(TELEOP, arms='left'))
+    assert '--record' not in FakeChild.last.command
+    with pytest.raises(ValueError, match='both arms'):
+        panel.submit(dict(action='record-start'))
+
+
+def test_a_take_is_exported_once_and_only_after_confirmation(panel, monkeypatch):
+    from hexfellow_deploy.next import events
+    exported = []
+    def export(path, split):
+        exported.append((path, split))
+        (path/'training').mkdir()
+        (path/'training/manifest.json').write_text(json.dumps(dict(split_role=split)))
+    monkeypatch.setattr(events, 'export_training', export)
+    good, failed = recorded(panel), recorded(panel, take='take_002', eligible=False, reason='left: tracking error')
+    recorded(panel, take='take_003', empty=True)
+    panel.takes.refresh()
+    assert {row['id'] for row in panel.status()['takes']['rows']} == {good, failed}
+    request = dict(action='export', take=good, split='validation', confirmed=True)
+    for bad in (dict(confirmed=None), dict(take=failed), dict(take='../../elsewhere'), dict(split='test'), dict(take=None)):
+        with pytest.raises(ValueError):
+            panel.submit(dict(request, **bad))
+    panel.submit(request)
+    panel.takes.worker.join(5)
+    assert exported == [(panel.takes.root/good, 'validation')]
+    assert panel.status()['takes']['totals']['validation'] == dict(takes=1, seconds=60.)
+    with pytest.raises(ValueError, match='cannot be exported'):
+        panel.submit(request)
+
+
+def test_a_failed_export_is_reported(panel):
+    name = recorded(panel)  # no recording behind the summary
+    panel.takes.refresh()
+    panel.submit(dict(action='export', take=name, split='train', confirmed=True))
+    panel.takes.worker.join(5)
+    state = panel.status()
+    assert name in state['takes']['error'] and state['takes']['rows'][0]['split'] is None and state['activity'] is None
 
 
 def test_a_regenerated_gallery_needs_a_new_check(panel):

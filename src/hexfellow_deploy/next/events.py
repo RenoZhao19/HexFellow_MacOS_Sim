@@ -324,6 +324,9 @@ def export_episode(directory, output, *, hz=100., max_age_s=.025, max_skew_s=.01
         fields += ('qdot_ref', 'tau_ff', 'kp', 'kd')
     arrays = {key: np.full((len(grid), 14), np.nan) for key in fields}
     arrays.update(time_s=grid, valid_mask=np.ones(len(grid), dtype=bool))
+    if commands and all('leashed' in command for command in commands.values()):
+        # Teleoperation: the target was held back to stay near the measured joint.
+        arrays['q_cmd_leashed'] = np.zeros((len(grid), 14), dtype=bool)
     for side, part in [('left', slice(0, 7)), ('right', slice(7, 14))]:
         rt = sorted(receipts[side], key=lambda row: row[0])
         stamp = np.array([r[0] for r in rt])
@@ -381,6 +384,8 @@ def export_episode(directory, output, *, hz=100., max_age_s=.025, max_skew_s=.01
                 arrays[key][i, part] = np.nan if value is None else value
             for key in fields[3:]:
                 arrays[key][i, part] = cmd[key][part]
+            if 'q_cmd_leashed' in arrays:
+                arrays['q_cmd_leashed'][i, part] = cmd['leashed'][part]
             if position_only:
                 # POSITION SDK can slew-limit the requested reference before
                 # serialization. Pair feedback to the actual transmitted target.
@@ -427,4 +432,23 @@ def export_episode(directory, output, *, hz=100., max_age_s=.025, max_skew_s=.01
                                         max_interval_ms=float(np.max(np.diff(t))*1000))
                              for side, t in device_times.items()}
     (output/'quality.json').write_text(json.dumps(quality, indent=2)+'\n')
+    return quality
+
+
+def export_training(recording, split, **export):
+    """Export ``recording/next_raw`` to ``recording/training`` as reviewed, contact-free data.
+
+    Only call this once an operator has confirmed that nothing touched the arms.
+    """
+    if split not in ('train', 'validation', 'test'):
+        raise ValueError('The split must be train, validation or test')
+    target = Path(recording)/'training'
+    quality = export_episode(Path(recording)/'next_raw', target, **export)
+    if not quality['episodes']:
+        raise ValueError('The recording failed the time alignment check')
+    (target/'manifest.json').write_text(json.dumps(dict(
+        kind='next_aligned_suite', schema_version=2, split_role=split, completed=True, free_motion_reviewed=True,
+        quality_path='quality.json', recorded_until_fault=bool(quality.get('recorded_until_fault')),
+        episodes=[dict(name=Path(row['path']).stem, data_path=row['path'], accepted=True)
+                  for row in quality['episodes']]), indent=2)+'\n')
     return quality

@@ -33,7 +33,7 @@ class FakeSource:
 
 
 class LauncherTests(unittest.TestCase):
-    def launch(self, arguments, result=None, error=None):
+    def launch(self, arguments, result=None, error=None, **options):
         FakeSource.instances = []
         seen = {}
 
@@ -49,7 +49,7 @@ class LauncherTests(unittest.TestCase):
             with patch(SESSION, session), patch('leader_source.LeaderSource', FakeSource), \
                     contextlib.redirect_stdout(text), contextlib.redirect_stderr(text):
                 try:
-                    code = main(['--robot-mapping', 'robot.json', '--output', str(output), *arguments])
+                    code = main(['--robot-mapping', 'robot.json', '--output', str(output), *arguments], **options)
                 except SystemExit as exit_:
                     code = exit_.code
             files = {path.name: json.loads(path.read_text()) for path in output.glob('*.json')} if output.exists() else {}
@@ -89,6 +89,8 @@ class LauncherTests(unittest.TestCase):
                 (['--left-url', 'ws://l', '--align-j6-deg', '40'], '--align-j6-deg'),
                 (['--left-url', 'ws://l', '--align-j7-deg', '40'], '--align-j7-deg'),
                 (['--left-url', 'ws://l', '--align-j7-deg', '0'], '--align-j7-deg'),
+                (['--left-url', 'ws://l', '--record', 'x'], '--record needs'),
+                (['--execute', '--left-url', 'ws://l', '--record', 'x', *CONFIRMED], '--record needs'),
                 (['--left-url', 'ws://l', '--seconds', '0'], '--seconds must be positive')):
             code, seen, files, text = self.launch(arguments)
             self.assertEqual(code, 2, arguments)
@@ -114,6 +116,17 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(files['result.json']['max_tracking_error_rad'], dict(left=.02))
         self.assertIn('Esc or Ctrl-C: brake now', text)
 
+    def test_panel_sessions_have_no_time_limit_and_may_record(self):
+        arguments = ['--execute', '--arms', 'both', '--left-url', 'ws://l', '--right-url', 'ws://r', *CONFIRMED]
+        _, seen, files, text = self.launch(arguments+['--record', 'takes'], default_seconds=None)
+        self.assertIsNone(seen['config'].max_seconds)
+        self.assertEqual(seen['config'].record_dir, Path('takes').resolve())
+        self.assertEqual(files['invocation.json']['recording'], str(Path('takes').resolve()))
+        self.assertIn('R: start or stop recording', text)
+        _, seen, _, text = self.launch(arguments)
+        self.assertEqual((seen['config'].max_seconds, seen['config'].record_dir), (120., None))
+        self.assertNotIn('R: start', text)
+
     def test_failed_session_is_reported_and_the_leader_closed(self):
         code, seen, files, _ = self.launch(['--left-url', 'ws://l'], error=RuntimeError('left: motor health is not normal'))
         self.assertEqual(code, 1)
@@ -135,6 +148,13 @@ class ConsoleTests(unittest.TestCase):
         self.assertFalse(console.cancelled())
         console.press('\x1b')
         self.assertTrue(console.cancelled())
+
+    def test_r_starts_and_stops_a_take(self):
+        console = Console(io.StringIO())
+        console.press('r')
+        console.status = dict(recording=dict(phase='recording'))
+        console.press('R')
+        self.assertEqual(console.poll(), ['record-start', 'record-stop'])
 
     def test_terminal_keys_are_read_without_enter_and_settings_restored(self):
         import os
@@ -182,6 +202,8 @@ class ConsoleTests(unittest.TestCase):
                              tracking_error_rad=dict(left=.02, right=.031), limited=['RJ6'], leashed=['LJ2']))
         self.assertEqual(line, 'FOLLOW | leader ahead by up to 3.0 deg | tracking L 0.020 R 0.031 rad | '
                                'at joint limit: RJ6 | robot behind: LJ2')
+        self.assertEqual(describe(dict(state='hold', offsets_rad=None, recording=dict(
+            phase='recording', take='take_002', seconds=3.4, error=None))), 'HOLD | recording take_002 3 s')
         self.assertEqual(describe(dict(state='hold', reason='stale leader sample', offsets_rad=None)),
                          'HOLD | stale leader sample')
 

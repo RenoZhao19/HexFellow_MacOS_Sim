@@ -3,7 +3,7 @@
 Status (2026-12-07): control is implemented and has followed with both physical arms
 in three sessions at the default limits (see Verification). Motion stays behind
 `--execute` and the three on-site confirmations; the default mode only observes.
-NEXT recording is not part of this path yet.
+NEXT recording is optional and has not been run on the robot yet.
 
 ## What it does
 
@@ -12,9 +12,9 @@ mode, at a nominal 100 Hz, through the same wire gate, SDK validator, feedback
 checks, leases and stop sequence as the POSITION replay
 (`src/hexfellow_deploy/robotics/hardware/next_position.py`).
 
-Included: the left arm, the right arm or both (J1–J7 each).
+Included: the left arm, the right arm or both (J1–J7 each), and NEXT recording with both.
 
-Not included: lift, base, grippers, cameras, NEXT recording, MIT mode. Absolute
+Not included: lift, base, grippers, cameras, MIT mode. Absolute
 leader position control in MIT mode remains simulation-only.
 
 ## Usage
@@ -47,11 +47,13 @@ Keys during `--execute`:
 |---|---|
 | Enter | Arm. Following starts once every followed leader joint stays within its start window of the robot for 0.3 s: 25° for J6, 5° for the others by default. |
 | Space | Hold: the reference decelerates to rest and the arm keeps its position. Enter arms again. |
+| R | With `--record`: start or stop recording a take. |
 | Q | Stop: decelerate, brake, release the API sessions. The run counts as completed. |
 | Esc, Ctrl-C | Cancel: brake and release immediately. The run counts as failed. |
 
 The session starts in HOLD on the measured posture, so nothing moves before Enter.
-`--seconds` ends the session like Q; with `--execute` it defaults to 120 s.
+`--seconds` ends the session like Q; with `--execute` it defaults to 120 s. A session
+from the panel has no time limit.
 `--max-speed` (default 0.30, at most 1 rad/s) and `--max-accel` (default 0.5,
 at most 4 rad/s²) set the reference limits.
 
@@ -85,6 +87,7 @@ leader reader process ──newest angles (shared memory)──▶ reference sha
 | `leader_tools/leader_source.py` | Reads the leader in its own process and publishes the newest joint angles. |
 | `src/hexfellow_deploy/robotics/hardware/reference_shaper.py` | Turns a live target into a reference the arm can follow. Pure numpy. |
 | `src/hexfellow_deploy/robotics/hardware/position_stream.py` | The session: `stream()`, `shadow()`, `run_stream_hardware()`. |
+| `src/hexfellow_deploy/robotics/hardware/stream_recording.py` | NEXT takes during a session. |
 | `leader_tools/run_leader_hardware.py` | Launcher, keyboard and status line. |
 
 The package defines the target interface (`TargetSample`, a `latest()` method) and
@@ -162,6 +165,41 @@ replay shares this gate.
 `run_stream_hardware()` repeats the replay's arm connection setup (about 30 lines);
 the two should share one helper.
 
+### Recording takes
+
+The panel always offers recording when both arms follow; a terminal session needs
+`--record <new folder>`. A take starts and stops on request in any state, including
+HOLD, and a session can hold many. Each is a folder of its own:
+
+```
+runs/next_teleop/<session>/take_001/
+    next_raw/    targets sent, SDK send receipts and every feedback frame (250 Hz)
+    take.json    length, frame counts and whether it is usable
+    training/    after export: NPZ at 100 Hz, manifest.json, quality.json
+```
+
+- `q_cmd` is the target sent to the arm after the shaper and the SDK validator, not
+  the leader angle. `q`, `qdot` and `tau_motor` come from the feedback frames. Export
+  and time alignment are those of the replay
+  ([NEXT_TRAJECTORY_PREVIEW.md](NEXT_TRAJECTORY_PREVIEW.md)).
+- `q_cmd_leashed` marks joints whose target the leash held back. There `q_cmd`
+  depends on the measured joint, so it is not an independent input.
+- A recording failure ends the take, not the session. A saved take stays usable
+  whatever happens later.
+- Stop (Q) keeps the take being recorded. A cancel or a robot fault does not; a host
+  timing fault keeps the part before it.
+- The writer process of a take starts outside the control loop. Starting it delayed a
+  2 ms timer loop on this computer by at most 15 ms, against leases of 150 ms.
+- Nothing detects contact. Self-collision is not screened during teleoperation, so
+  the operator confirms each take before export.
+
+Train on everything exported, each take in the split chosen for it:
+
+```bash
+.venv/bin/python -m hexfellow_deploy.next.train_suite \
+    --train runs/next_teleop --val runs/next_teleop --output runs/<new folder>
+```
+
 ## Commissioning order
 
 Each stage must pass before the next. From stage 2 on, a second person holds the
@@ -186,7 +224,9 @@ Record the outcome of each stage in `docs/validation/`.
   stale/jumping/invalid samples, failed source, blocked arm, tracking fault,
   cancel, host stall inside and beyond the lease, time limit, pilot, uncalibrated
   or owned arm, start near a limit or in motion, shadow, confirmations.
-- `leader_tools/test_leader_source.py` (7) and `test_leader_hardware.py` (9): the
+- `tests/test_stream_recording.py` (9): takes inside mocked sessions, up to exported
+  training data — several takes, hold, stop, cancel, late host, failed writer.
+- `leader_tools/test_leader_source.py` (7) and `test_leader_hardware.py` (12): the
   reader process with a fake serial reader, and the launcher's argument checks.
 - A real-clock run of the mocked arms driven by the spawned reader process held
   96 Hz with a longest tick of about 40 ms.
@@ -206,14 +246,10 @@ Record the outcome of each stage in `docs/validation/`.
   frames.
 
 Not verified on the robot: any speed above 0.5 rad/s.
-Runs save no time series, so the delay from leader to robot has not been measured.
+No take has been recorded on the robot, so the delay from leader to robot has not been measured.
 
 ## Deferred
 
-- **NEXT recording.** The wire gate already produces send receipts and the taps
-  see every 250 Hz frame; this path discards both. Recording needs an
-  `EpisodeLog`, a `FeedbackRecorder`, and metadata that keeps teleoperated
-  episodes apart from scripted ones.
 - **Enable switch.** A pedal or working grip triggers would remove the need for a
   second operator.
 - **Grippers and lift.**

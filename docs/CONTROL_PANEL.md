@@ -63,7 +63,15 @@ Its title is the trajectory directory, which is read again on every load.
   start windows of their own; inside them the joint closes the remaining offset as
   soon as following starts.
 - **Hold** (Space), **Resume**, **Stop teleop** (decelerate, brake, release) and
-  **Brake now** (Esc) are the terminal's Space, Enter, Q and Esc.
+  **Brake now** (Esc) are the terminal's Space, Enter, Q and Esc. A session runs until
+  it is stopped.
+- **Start recording** and **Stop recording** bound a NEXT take while teleop keeps running;
+  starting or stopping teleop is separate. The page shows the command and feedback rates
+  of the take. Recording needs both arms. Stop teleop keeps a take still being recorded,
+  Brake now and faults do not.
+- **Confirm no contact and export** turns a take into training data, as train or
+  validation, while teleop is stopped. A take that is not exported is never trained on.
+  See [Recording takes](LEADER_HARDWARE_TELEOP.md#recording-takes).
 
 Each joint shows measured speed and acceleration. A full bar is the limit set for the
 session, the notch is the commanded value. From 80% the joint is marked near its

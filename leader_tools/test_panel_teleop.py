@@ -68,9 +68,9 @@ class PanelConsoleTests(unittest.TestCase):
         return PanelConsole(io.StringIO(text), io.StringIO(), clock=lambda: self.now)
 
     def test_starting_arms_and_commands_become_events(self):
-        console = self.console('alive\nhold\nresume\nnonsense\nfinish\n')
+        console = self.console('alive\nhold\nresume\nnonsense\nrecord-start\nrecord-stop\nfinish\n')
         console.listen()
-        self.assertEqual(console.poll(), ['resume', 'hold', 'resume', 'finish'])
+        self.assertEqual(console.poll(), ['resume', 'hold', 'resume', 'record-start', 'record-stop', 'finish'])
         self.assertFalse(console.cancelled())
         console.command('cancel')
         self.assertTrue(console.cancelled())
@@ -102,7 +102,8 @@ class PanelConsoleTests(unittest.TestCase):
         console.start()
         console.report(dict(state='follow', reason=None, elapsed_s=1., offsets_rad=LEFT_ONLY, limited=['LJ6'],
                             tolerance_rad=align_tolerance(25.), tracking_error_rad=dict(left=np.float64(.01)),
-                            leashed=[], time_s=1., speed_rad_s=LEFT_ONLY, reference_speed_rad_s=LEFT_ONLY, limits=LIMITS))
+                            leashed=[], time_s=1., speed_rad_s=LEFT_ONLY, reference_speed_rad_s=LEFT_ONLY, limits=LIMITS,
+                            recording=dict(phase='recording', take='take_001', seconds=2.)))
         time.sleep(.2)
         console.close()
         lines = output.getvalue().splitlines()
@@ -110,6 +111,7 @@ class PanelConsoleTests(unittest.TestCase):
         row = json.loads(lines[0], parse_constant=self.fail)
         self.assertEqual((row['event'], row['state'], row['limited']), ('status', 'follow', ['LJ6']))
         self.assertIsNone(row['offsets_deg'][8])
+        self.assertEqual(row['recording']['take'], 'take_001')
         self.assertEqual(row['motion']['limits'], LIMITS)
 
     def test_a_broken_output_pipe_counts_as_a_lost_panel(self):

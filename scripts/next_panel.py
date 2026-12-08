@@ -1,4 +1,5 @@
-"""Local control panel: connection check, trajectory recording and leader teleoperation.
+"""Local control panel: connection check, trajectory recording and leader teleoperation,
+which can record NEXT takes of its own.
 
 Pages are served on 127.0.0.1. One hardware activity runs at a time. Trajectory
 recording and returning to the zero pose run in this process, as before. Endpoint
@@ -38,7 +39,7 @@ SERVICE = '_hexfellow._tcp'
 # Live control (a limp arm or a following robot) needs an open panel page.
 OPERATOR_TIMEOUT_S = 3.
 ACTIVITIES = {'connection': 'Connection check', 'zero': 'Zero check', 'trajectory': 'Trajectory', 'home': 'Return to zero',
-              'teleop': 'Teleop'}
+              'teleop': 'Teleop', 'export': 'Export'}
 
 
 def load_settings(path=None):
@@ -484,11 +485,10 @@ class Home(Recorder):
 class Teleop:
     """One leader session at a time, run by leader_tools/panel_teleop.py."""
 
-    LIMITS = dict(max_speed=(.01, 1.), max_accel=(.05, 4.), align_j6_deg=(1., 30.), align_j7_deg=(1., 30.),
-                  seconds=(5., 3600.))
+    LIMITS = dict(max_speed=(.01, 1.), max_accel=(.05, 4.), align_j6_deg=(1., 30.), align_j7_deg=(1., 30.))
 
-    def __init__(self, args, present):
-        self.args, self.present = args, present
+    def __init__(self, args, present, takes):
+        self.args, self.present, self.takes = args, present, takes
         self.child = None
         self.lock = threading.Lock()
         self.state = dict(phase='idle', status=None, error=None, output=None)
@@ -517,16 +517,20 @@ class Teleop:
 
     def start(self, body, urls, leader_port):
         settings = self.settings(body)
-        output = ROOT/'runs/leader_arm'/f'hardware_panel_{settings["arms"]}_{datetime.now():%Y%m%d_%H%M%S_%f}'
+        stamp = f'{datetime.now():%Y%m%d_%H%M%S_%f}'
+        output = ROOT/'runs/leader_arm'/f'hardware_panel_{settings["arms"]}_{stamp}'
         command = [sys.executable, str(ROOT/'leader_tools/panel_teleop.py'), '--execute', '--arms', settings['arms'],
                    '--robot-mapping', str(self.args.mapping), '--output', str(output), '--port', leader_port,
                    '--max-speed', str(settings['max_speed']), '--max-accel', str(settings['max_accel']),
                    '--align-j6-deg', str(settings['align_j6_deg']),
-                   '--align-j7-deg', str(settings['align_j7_deg']), '--seconds', str(settings['seconds']),
+                   '--align-j7-deg', str(settings['align_j7_deg']),
                    '--confirm-zero-checked', '--confirm-workspace-clear', '--confirm-estop-ready']
         for side in ('left', 'right'):
             if settings['arms'] in ('both', side):
                 command += [f'--{side}-url', urls[side]]
+        if settings['arms'] == 'both':
+            # Allows takes; nothing is written before the first one starts.
+            command += ['--record', str(self.takes.root/stamp)]
         with self.lock:
             self.asked = False
             self.state = dict(phase='starting', status=None, error=None, output=str(output), settings=settings)
@@ -537,7 +541,10 @@ class Teleop:
             with self.lock:
                 previous = (self.state.get('status') or {}).get('motion')
                 event['motion'] = event.get('motion') or previous
+                before = ((self.state.get('status') or {}).get('recording') or {}).get('saved', 0)
                 self.state.update(phase=event['state'], status=event, received=time.time())
+            if ((event.get('recording') or {}).get('saved', 0)) != before:
+                self.takes.refresh()
 
     def exited(self, child):
         with self.lock:
@@ -555,6 +562,12 @@ class Teleop:
                     and 'cancelled by operator' in (result.get('failure') or '')):
                 error = None
             self.state.update(phase='error' if error else 'stopped', error=error)
+        self.takes.refresh()
+
+    def record(self, name):
+        if name == 'record-start' and self.busy() and self.state['settings']['arms'] != 'both':
+            raise ValueError('Recording needs both arms')
+        self.command(name)
 
     def command(self, name):
         if not self.busy():
@@ -562,6 +575,63 @@ class Teleop:
         if name == 'cancel':
             self.asked = True
         self.child.send(name)
+
+
+class Takes:
+    """Teleoperation takes on disk. A take trains nothing until it is confirmed and exported."""
+
+    SHOWN = 30
+
+    def __init__(self, root):
+        self.root = root
+        self.lock = threading.Lock()
+        self.worker = None
+        self.rows, self.exporting, self.error = [], None, None
+        self.refresh()
+
+    def busy(self):
+        return self.worker is not None and self.worker.is_alive()
+
+    def refresh(self):
+        rows = []
+        for path in sorted(self.root.glob('*/take_*/take.json'), reverse=True):
+            with suppress(OSError, ValueError, KeyError):
+                take = json.loads(path.read_text())
+                if take['empty']:
+                    continue
+                split = None
+                with suppress(OSError, ValueError, KeyError):
+                    split = json.loads((path.parent/'training/manifest.json').read_text())['split_role']
+                rows.append(dict(id=f'{path.parent.parent.name}/{path.parent.name}', split=split, **{
+                    key: take[key] for key in ('started_at', 'duration_s', 'eligible', 'reason')}))
+        with self.lock:
+            self.rows = rows
+
+    def status(self):
+        with self.lock:
+            totals = {split: dict(takes=len(rows), seconds=sum(row['duration_s'] for row in rows))
+                      for split in ('train', 'validation')
+                      for rows in [[row for row in self.rows if row['split'] == split]]}
+            return dict(rows=self.rows[:self.SHOWN], count=len(self.rows), totals=totals, root=os.path.relpath(self.root, ROOT),
+                        exporting=self.exporting if self.busy() else None, error=self.error)
+
+    def export(self, name, split):
+        row = next((row for row in self.rows if row['id'] == name), None)
+        if row is None or not row['eligible'] or row['split']:
+            raise ValueError('This take cannot be exported')
+        if split not in ('train', 'validation'):
+            raise ValueError('Select train or validation')
+        self.exporting, self.error = name, None
+        self.worker = threading.Thread(target=self._export, args=(name, split), name='panel-export', daemon=True)
+        self.worker.start()
+
+    def _export(self, name, split):
+        try:
+            from hexfellow_deploy.next.events import export_training
+            export_training(self.root/name, split)
+        except Exception as error:
+            self.error = f'{name}: {error}'
+        self.refresh()
 
 
 def zero_poses(mapping_path):
@@ -594,7 +664,8 @@ class Panel:
         self.poses = zero_poses(args.mapping)
         self.home = Home(args, plant, self.poses)
         self.zero = ZeroCheck(self.present)
-        self.teleop = Teleop(args, self.present)
+        self.takes = Takes(ROOT/'runs/next_teleop')
+        self.teleop = Teleop(args, self.present, self.takes)
 
     def reload(self, entries):
         """Use a regenerated gallery, unless the robot is busy with the current one."""
@@ -614,11 +685,13 @@ class Panel:
             return 'trajectory'
         if self.home.worker and self.home.worker.is_alive():
             return 'home'
+        if self.takes.busy():
+            return 'export'
         return next((name for name in ('connection', 'zero', 'teleop') if getattr(self, name).busy()), None)
 
     def status(self):
         return dict(activity=self.activity(), connection=self.connection.status(), zero=self.zero.status(),
-                    home=self.home.status(), teleop=self.teleop.status(),
+                    home=self.home.status(), teleop=self.teleop.status(), takes=self.takes.status(),
                     recording_phase=self.recorder.status()['phase'],
                     poses={name: np.degrees(pose).round(1).tolist() for name, pose in self.poses.items()})
 
@@ -656,6 +729,8 @@ class Panel:
             return self.stop()
         if action in ('teleop-finish', 'teleop-cancel', 'teleop-hold', 'teleop-resume'):
             return self.teleop.command(action.removeprefix('teleop-'))
+        if action in ('record-start', 'record-stop'):
+            return self.teleop.record(action)
         with self.lock:
             self.require_idle()
             if action == 'scan':
@@ -666,6 +741,10 @@ class Panel:
                 self.connection.confirm()
             elif action == 'leader-port':
                 self.connection.choose_leader(body.get('port'))
+            elif action == 'export':
+                if body.get('confirmed') is not True:
+                    raise ValueError('Operator confirmation is required')
+                self.takes.export(body.get('take'), body.get('split'))
             elif action in ('zero', 'home', 'teleop'):
                 if body.get('confirmed') is not True:
                     raise ValueError('Operator confirmation is required')

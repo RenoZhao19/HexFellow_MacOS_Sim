@@ -1,7 +1,7 @@
 // Shared by every page: status polling, actions and the stop button. The open page
 // is also the operator heartbeat that live control depends on.
 (() => {
-  const names = {connection:'Connection check', zero:'Zero check', trajectory:'Trajectory', home:'Return to zero', teleop:'Teleop'};
+  const names = {connection:'Connection check', zero:'Zero check', trajectory:'Trajectory', home:'Return to zero', teleop:'Teleop', export:'Export'};
   const $ = id => document.getElementById(id);
   const headers = {'Content-Type':'application/json', 'X-NEXT-Token':window.PANEL_TOKEN};
   const listeners = [];
@@ -17,7 +17,7 @@
       $('panel-link').textContent = ok ? 'Connected' : 'Not connected';
       $('panel-link').className = 'chip ' + (ok ? 'good' : 'warning');
       $('panel-activity').textContent = panel.error || (s.activity ? names[s.activity] + ' running' : '');
-      $('panel-stop').disabled = !s.activity || s.activity === 'connection';
+      $('panel-stop').disabled = !s.activity || ['connection', 'export'].includes(s.activity);
     }
     if (!panel.online) $('panel-activity').textContent = 'The panel is not responding';
     listeners.forEach(f => f(s));

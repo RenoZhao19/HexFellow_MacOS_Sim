@@ -1,7 +1,8 @@
 """Streaming native POSITION control from a live joint-target source.
 
-Control only. The wire gate, SDK validator, feedback checks, leases and stop
-sequence are those of the POSITION replay; no NEXT evidence is recorded.
+The wire gate, SDK validator, feedback checks, leases and stop sequence are those
+of the POSITION replay. NEXT recording is optional and the operator starts and stops
+it during the session (``stream_recording``); it never decides how the arms move.
 """
 
 from contextlib import ExitStack
@@ -22,6 +23,7 @@ from .next_position import (COMMAND_TTL_S, FEEDBACK_TTL_S, MIN_FRAME_INTERVAL_S,
                             wait_for_position_tick)
 from .reference_shaper import ReferenceShaper, ShaperSettings
 from .sdk_transport import immediate_api_type
+from .stream_recording import TakeRecorder
 from .whole_body import RobotMapping
 from .x7 import HardwareSafetyError
 from .x7_sdk_smoke import (_device_identity, _load_vendor_sdk, _StateTracker, _wait_for_control_session,
@@ -154,7 +156,8 @@ def stream(arms, mapping, source, config, command_type, *, clock=time.monotonic,
     """Follow ``source`` until the operator finishes, then brake and release.
 
     The session starts in HOLD on the measured posture. ``config.poll()`` yields
-    operator events: 'resume' arms alignment, 'hold' stops, 'finish' ends.
+    operator events: 'resume' arms alignment, 'hold' stops, 'finish' ends,
+    'record-start' and 'record-stop' bound a take of ``config.recording``.
     Following starts once every followed joint of the source stays within its
     alignment tolerance of the reference; the reference then closes the
     remaining offset at the shaper's limits. A fault never rearms: it brakes
@@ -168,6 +171,7 @@ def stream(arms, mapping, source, config, command_type, *, clock=time.monotonic,
     report = getattr(config, 'report', lambda status: None)
     max_seconds = getattr(config, 'max_seconds', None)
     pilot = bool(getattr(config, 'pilot', False))
+    recording = getattr(config, 'recording', None)
     sides = [arm['side'] for arm in arms]
     started, transitions = [], []
     failure, host_timing = None, False
@@ -213,8 +217,9 @@ def stream(arms, mapping, source, config, command_type, *, clock=time.monotonic,
             reference[PARTS[side]] = q
         active = np.concatenate([np.arange(14)[PARTS[side]][shapers[side].follow] for side in sides])
         for arm in arms:
-            # Control only: no send receipt is written as evidence.
-            arm['gate'].record_from_index = math.inf
+            # Send receipts are evidence only while a take is being recorded.
+            arm['gate'].log = recording
+            arm['gate'].record_from_index = math.inf if recording is None else 0
             arm['gate'].transition('active')
 
         def feedback():
@@ -232,6 +237,8 @@ def stream(arms, mapping, source, config, command_type, *, clock=time.monotonic,
                     if tracking[side] > MAX_FOLLOWING_ERROR_RAD:
                         raise HardwareSafetyError(f'{side}: excessive POSITION tracking error '
                                                   f'({tracking[side]:.3f} rad)')
+                if recording is not None:
+                    recording.push(side, row)
                 measured[side], speed[side] = q, v
                 expiry = min(expiry, row['received']+FEEDBACK_TTL_S)
             return expiry
@@ -292,7 +299,15 @@ def stream(arms, mapping, source, config, command_type, *, clock=time.monotonic,
                 elif now-aligned_since >= ALIGN_DWELL_S:
                     enter('follow')
 
-            expiry = min(expiry, clock()+COMMAND_TTL_S)
+            if recording is not None:
+                if state == 'finishing' or 'record-stop' in events:
+                    recording.stop(now)
+                elif 'record-start' in events:
+                    recording.start()
+                recording.tick(sequence, now)
+
+            generated = clock()
+            expiry = min(expiry, generated+COMMAND_TTL_S)
             submit_by_arm, limited, leashed = {}, [], []
             for arm in arms:
                 if cancelled():
@@ -312,6 +327,12 @@ def stream(arms, mapping, source, config, command_type, *, clock=time.monotonic,
                 if wake:
                     wake()
             submitted = max(submit_by_arm.values())
+            status = None
+            if recording is not None:
+                recording.command(sequence, generated=generated, submit_by_arm=submit_by_arm, due=due,
+                                  reference=reference, leader=target, state=state,
+                                  leashed=np.concatenate([shapers[side].leashed for side in sides]))
+                status = recording.status(now)
             sequence += 1
             stats['frames'] = sequence
             stats['followed_frames'] += state == 'follow'
@@ -320,7 +341,8 @@ def stream(arms, mapping, source, config, command_type, *, clock=time.monotonic,
             report(dict(state=state, reason=reason or problem, elapsed_s=now-start, offsets_rad=offsets,
                         tolerance_rad=tolerance, tracking_error_rad=dict(tracking), limited=limited,
                         leashed=leashed, leader_age_s=monitor.age_s, time_s=now, limits=limits,
-                        speed_rad_s=measured_v.copy(), reference_speed_rad_s=reference_v.copy()))
+                        speed_rad_s=measured_v.copy(), reference_speed_rad_s=reference_v.copy(),
+                        recording=status))
             if state == 'finishing' and all(shaper.stopped for shaper in shapers.values()) and (
                     now-finishing_since >= SETTLE_TIMEOUT_S
                     or all(np.max(abs(v)) <= MAX_START_VELOCITY_RAD_S for v in speed.values())):
@@ -334,6 +356,8 @@ def stream(arms, mapping, source, config, command_type, *, clock=time.monotonic,
     finally:
         stopped_at = clock()
         stop_errors = _brake_and_release(started, command_type, clock=clock, sleep=sleep)
+        if recording is not None:
+            recording.stop(stopped_at, fault=failure, host_timing=host_timing, stop_errors=stop_errors)
     return dict(completed=not failure and not stop_errors, failure=failure, host_timing=host_timing,
                 stop_errors=stop_errors, mode='pilot' if pilot else 'follow', arms=sides,
                 settings=asdict(settings), measured_speed_limit_rad_s=measured_speed, align_tolerance_deg=np.rad2deg(tolerance).tolist(),
@@ -405,6 +429,12 @@ def run_stream_hardware(config, source):
         raise HardwareSafetyError('On-site motion confirmations are required')
     if config.execute and not config.pilot and not mapping.effective_review.get('mapping_checked'):
         raise HardwareSafetyError('Following with whole arms requires a locally verified joint mapping')
+    config.recording = None
+    if config.execute and getattr(config, 'record_dir', None):
+        if config.pilot or sides != ['left', 'right']:
+            raise HardwareSafetyError('Recording needs both arms')
+        config.recording = TakeRecorder(config.record_dir, mapping, metadata=dict(
+            shaper=asdict(getattr(config, 'settings', None) or ShaperSettings())))
     urls = {'left': config.left_url, 'right': config.right_url}
     with ExitStack() as stack:
         # Same process-wide policy as the POSITION replay; restored after api.close().
@@ -437,6 +467,9 @@ def run_stream_hardware(config, source):
                 sdk_q = device.convert_positions_to_rad(raw, pulse)
                 return mapping.arm_state(side, sdk_q, np.zeros(7))[0]
             gate.decode = decode
+            if config.recording is not None:
+                # Every accepted frame, on the SDK receive thread; dropped unless a take is open.
+                tap.on_update = lambda side=side, tap=tap: config.recording.push(side, tap.value)
             if config.execute:
                 install_position_validator(device)
             arms.append(dict(side=side, device=device, gate=gate, tap=tap,
@@ -444,4 +477,6 @@ def run_stream_hardware(config, source):
         result = (stream(arms, mapping, source, config, command_type) if config.execute
                   else shadow(arms, mapping, source, config))
         result['mapping_sha256'] = mapping.sha256
+        if config.recording is not None:
+            result['takes'] = config.recording.close()
         return result
