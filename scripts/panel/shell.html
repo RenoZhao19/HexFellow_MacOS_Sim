@@ -1,0 +1,13 @@
+<link rel="stylesheet" href="/panel.css">
+<header id="panel-bar">
+  <nav aria-label="Control panel">
+    <a href="/connection">Connection</a>
+    <a href="/trajectory">Trajectory</a>
+    <a href="/teleop">Teleop</a>
+  </nav>
+  <span id="panel-link" class="chip">Not connected</span>
+  <span id="panel-activity" role="status"></span>
+  <button id="panel-stop" class="stop" disabled>Stop</button>
+</header>
+<script>window.PANEL_TOKEN = '__RECORDING_TOKEN__';</script>
+<script src="/panel.js"></script>

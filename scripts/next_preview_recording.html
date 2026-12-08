@@ -8,25 +8,24 @@
 #hardware button#record-stop:not(:disabled){border-color:#e48b8b;color:#ffb2b2}
 </style>
 <section id="hardware" aria-labelledby="hardware-title">
-  <h2 id="hardware-title">真机采集</h2>
-  <p>原生 POSITION · 100 Hz · 原速 1×</p>
+  <h2 id="hardware-title">Hardware recording</h2>
   <div class="bar">
-    <button id="record-check">检查实机起点</button>
-    <button id="record-align" disabled>对齐规划起点</button>
-    <button id="record-start" disabled>开始录制</button>
-    <button id="record-stop" disabled>停止</button>
-    <button id="record-export" disabled>确认无接触并导出</button>
+    <button id="record-check">Check start pose</button>
+    <button id="record-align" disabled>Align to start</button>
+    <button id="record-start" disabled>Start recording</button>
+    <button id="record-stop" disabled>Stop</button>
+    <button id="record-export" disabled>Confirm no contact and export</button>
   </div>
-  <p id="record-state" role="status" aria-live="polite">等待读取实机反馈</p>
+  <p id="record-state" role="status" aria-live="polite">Not checked</p>
   <p id="record-output"></p>
 </section>
 <script>
 document.addEventListener('DOMContentLoaded', () => {
   const labels = {
-    idle:'等待读取实机反馈', checking:'正在读取反馈并筛查所选轨迹', ready_to_align:'当前姿态需要进位',
-    aligning:'正在对齐规划起点', ready_to_record:'在允许的起点范围内，可以开始录制', recording:'正在平滑接入并录制真机反馈',
-    recorded:'录制完成，可现场审核后导出', exporting:'正在对齐记录时间轴', exported:'NEXT 数据已导出',
-    error:'操作中止', stopped:'已停止', pose_hold:'暂停运动，等待核对实机绝对姿态'
+    idle:'Not checked', checking:'Checking the robot and the trajectory', ready_to_align:'Align to the start pose',
+    aligning:'Aligning to the start pose', ready_to_record:'Ready to record', recording:'Recording',
+    recorded:'Recorded, ready to export', exporting:'Exporting', exported:'Exported',
+    error:'Failed', stopped:'Stopped', pose_hold:'Motion on hold until the arm pose is verified'
   };
   const active = new Set(['checking','aligning','recording','exporting']);
   const buttons = Object.fromEntries(['check','align','start','stop','export'].map(key =>
@@ -46,9 +45,16 @@ document.addEventListener('DOMContentLoaded', () => {
     document.getElementById('next').disabled = busy;
     document.getElementById('auto').disabled = busy;
     let info = same ? (state.detail || labels[state.phase] || '') : labels.idle;
+    if (same && state.phase === 'recorded' && state.fault)
+      info = 'Recording cut short; the part before the fault can be exported · '+state.fault;
+    if (same && ['recorded','exported'].includes(state.phase) && state.execution
+        && Number.isFinite(state.execution.recorded_duration_s)) {
+      info += ' · planned '+state.execution.planned_duration_s.toFixed(1)+' s';
+      info += ' · recorded '+state.execution.recorded_duration_s.toFixed(1)+' s';
+    }
     if (same && Number.isFinite(state.arm_error_deg)) {
-      info += ' · 最大关节起点偏差 '+state.arm_error_deg.toFixed(2)+'°';
-      info += ' · 升降柱 '+state.lift_mm.toFixed(1)+' → '+state.target_lift_mm.toFixed(1)+' mm';
+      info += ' · largest joint offset '+state.arm_error_deg.toFixed(2)+'°';
+      info += ' · lift '+state.lift_mm.toFixed(1)+' → '+state.target_lift_mm.toFixed(1)+' mm';
     }
     status.textContent = message || info + (same && state.error ? ' · '+state.error : '');
     output.textContent = same ? (state.export_path || state.raw_path || '') : '';
@@ -56,7 +62,7 @@ document.addEventListener('DOMContentLoaded', () => {
   async function refresh() {
     try {
       const result = await fetch('/api/recording', {cache:'no-store'});
-      if (!result.ok) throw Error('本地录制服务不可用');
+      if (!result.ok) throw Error('The panel is not responding');
       state = await result.json();
     } catch (error) {
       message = error.message;
@@ -79,7 +85,7 @@ document.addEventListener('DOMContentLoaded', () => {
         body:JSON.stringify({action,index:current(),confirmed})
       });
       const data = await result.json();
-      if (!result.ok) throw Error(data.error || '无法执行');
+      if (!result.ok) throw Error(data.error || 'Request failed');
       state = data;
     } catch (error) {
       message = error.message;
@@ -91,19 +97,24 @@ document.addEventListener('DOMContentLoaded', () => {
   buttons.check.onclick = () => send('check', false);
   buttons.align.onclick = () => {
     const lift = state.lift_mm.toFixed(1)+' → '+state.target_lift_mm.toFixed(1)+' mm';
-    if (confirm('确认现场净空、夹爪空载、底座停稳，并能立即按急停。升降柱 '+lift+'，双臂随后同步低速进位。现在对齐？'))
+    if (confirm('Confirm: area clear, grippers empty, base stopped, E-stop within reach.\n\nThe lift moves '+lift+', then both arms move slowly to the start pose. Align now?'))
       send('align', true);
   };
   buttons.start.onclick = () => {
-    if (confirm('确认双臂完整轨迹范围净空、夹爪空载、底座停稳，并能全程按急停。双臂将平滑接入，再录制 '+state.replay_s.toFixed(0)+' 秒。现在开始？'))
+    if (confirm('Confirm: full trajectory range clear, grippers empty, base stopped, E-stop within reach.\n\nBoth arms run the whole '+state.replay_s.toFixed(0)+' s trajectory. Start now?'))
       send('record', true);
   };
   buttons.stop.onclick = () => send('stop', false);
   buttons.export.onclick = () => {
-    if (confirm('确认刚才整段是自由空间运动，无碰撞或外部接触？')) send('export', true);
+    const span = state.fault ? 'the part before the fault' : 'the whole recording';
+    if (confirm('Confirm '+span+' was free-space motion, with no collision or contact?')) send('export', true);
   };
   document.addEventListener('episode-change', () => { message = ''; update(); });
-  refresh();
+  refresh().then(() => {
+    // Coming back from another page: show the episode the robot is working on.
+    const row = rows.findIndex(r => r.index === state.index);
+    if (row >= 0 && row !== Number(sel.value)) load(row);
+  });
   setInterval(refresh, 600);
 });
 </script>

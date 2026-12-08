@@ -27,7 +27,9 @@ it does not scan Downloads or execute trajectory files in the browser.
 
 ## Record through the local preview page
 
-Serve the directory of an existing full `--planned` gallery. Supply the locally
+This is the Trajectory page of the [control panel](CONTROL_PANEL.md), which can
+also find and confirm the endpoints. To launch it with everything given:
+serve the directory of an existing full `--planned` gallery. Supply the locally
 reviewed POSITION mapping and all three device endpoints. The gallery is served
 on `127.0.0.1` and retains the same episode selector and videos.
 
@@ -39,24 +41,76 @@ on `127.0.0.1` and retains the same episode selector and videos.
   --left-url "$HEX_LEFT_URL" --right-url "$HEX_RIGHT_URL" --theta-url "$HEX_THETA_URL"
 ```
 
-Select an episode and use **检查实机起点** for a read-only comparison. The
+Select an episode and use **Check start pose** for a read-only comparison. The
 page displays the maximum arm error and the actual and target lift heights.
-**对齐规划起点** requires on-site confirmation. It screens the lift and arm
+**Align to start** requires on-site confirmation. It screens the lift and arm
 approach, aligns the lift, then moves both arms on a common time axis.
 The approach recording is excluded from NEXT training. For recording admission,
 the measured arm pose must be within 0.045 rad (about 2.58°) of the first target
 and the lift must be within 3 mm of its target.
 
-**开始录制** rechecks the measured start and blends from that pose to the first
+**Start recording** rechecks the measured start and blends from that pose to the first
 target at no more than 5°/s per joint. This setup and the episode share one arm
 control session. The setup frames are outside the NEXT recording. The selected
-episode then runs in native SDK POSITION at 100 Hz on its original trajectory
-time axis, independently of preview video speed.
-**停止** cancels execution and requests a safe stop. Raw logs preserve planned
+episode then runs in native SDK POSITION with a nominal 100 Hz cadence,
+independently of preview video speed. Execution uses an elastic clock: small
+delays extend the recording instead of skipping points, sending catch-up bursts,
+or aborting because of accumulated lag against the plan. All references must
+receive per-arm SDK send receipts, and recording includes fresh feedback after
+the final send before braking. SDK send receipts are host transport evidence,
+not hardware execution acknowledgements. Completion does not assert exact
+settling at the final target.
+
+The 100 ms send-receipt deadline starts at each arm's actual SDK submission;
+feedback reads and validation do not consume that transport deadline. A command
+is valid for 150 ms from its generation and from the receipt of the feedback it
+was computed on, and a tick refuses feedback older than 112 ms. These host
+leases were 45, 40, 30 and 20 ms; stalls of 20-45 ms measured on the collection
+computer aborted recordings although the arm only holds its last target while
+the host is late and every frame and send time is still recorded. A longer
+stall still brakes. Motor health, tracking error, position/speed limits,
+session ownership and emergency-stop protections remain enforced unchanged.
+An expired command cannot be reauthorized by a late control tick. Raw command
+events distinguish nominal plan time from actual generation/submission times.
+The page reports planned and actual recording durations.
+
+A recording stopped by a host timing fault keeps the frames before the fault.
+Host timing faults are the leases the computer itself missed: command expiry,
+stale feedback and a missing SDK send receipt. The arms are braked as for any
+other fault, and the page then offers **Confirm no contact and export** for the part before the
+stop, with the fault shown. The export ends at each arm's last SDK send receipt,
+because the wire gate can brake before the control loop logs the fault; no kept
+row reads a later frame. Faults from a check of the robot (tracking error, motor
+health, limits, session ownership, emergency stop), an operator stop, a
+recording failure and an unconfirmed brake or release are never exportable. A
+new start check is required before the next recording.
+
+Recording is separate from control. The arms report at 250 Hz, and each frame
+carries position, velocity and effort from one robot sample together with the
+robot's monotonic timestamp. During the episode every accepted frame is queued
+on the SDK receive thread and written by a recorder thread. Control ticks still
+read the latest frame for their safety checks, but neither their timing nor the
+elastic clock decides which frames are kept. A full frame buffer or a writer
+failure stops the run. Frames from the setup blend remain outside the recording.
+
+Export places each arm's frames on the host clock by adding the smallest
+observed receive delay to the robot timestamps, then interpolates position,
+velocity and effort linearly to a uniform 100 Hz grid. Frame spacing therefore
+comes from the robot, not from host receive jitter. Two neighbouring frames more
+than 25 ms apart are a gap: those grid rows are invalid and split the exported
+training segments, as do frames without effort. The reference of each row is
+the latest per-arm SDK send receipt at that sample time, so its timing keeps the
+unknown transport and firmware delay. The result is not compressed back to the
+planned duration. Interpolation uses the following frame, up to one frame
+interval later; a live estimator that holds the latest frame differs by that
+much. Recordings made before this change logged one frame per control tick.
+Their device timestamps are used the same way when they increase strictly.
+`quality.json` states the time basis and the frame count and intervals per arm.
+**Stop** cancels execution and requests a safe stop. Raw logs preserve planned
 targets, decoded wire references, measured joint position, velocity, SDK effort,
 and timing. POSITION sends joint position only. The SDK's separate POS_VEL_ACC
 mode specifies velocity and acceleration limits for a trapezoidal profile.
-After observing the run, **确认无接触并导出** writes the aligned NEXT NPZ files
+After observing the run, **Confirm no contact and export** writes the aligned NEXT NPZ files
 and split manifest. Conditional data admission requires successful recording
 and valid synchronized feedback with effort. Preserve the train and validation
 split declared by the selected episode's source manifest.

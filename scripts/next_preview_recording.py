@@ -1,17 +1,13 @@
-"""Local recording controls for an existing NEXT trajectory gallery."""
+"""Hardware recording of the trajectories in a NEXT gallery. Served by next_panel."""
 from contextlib import contextmanager
 from datetime import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
 import hashlib
 import json
 import math
-import secrets
-import sys
 import threading
-from urllib.parse import urlsplit
 
 import numpy as np
 
@@ -51,13 +47,13 @@ def screen_poses(path, positions, heights, cancelled):
     address = model.jnt_qposadr[ids]
     limits = model.jnt_range[ids]
     if min((positions-limits[:, 0]).min(), (limits[:, 1]-positions).min()) < .05:
-        raise ValueError('轨迹进入模型关节限位保留区')
+        raise ValueError('The trajectory enters the model joint limit margin')
     lift = int(model.joint(JOINTS[0]).qposadr[0])
     jaws = [int(model.joint(f'{side}_jaw_{finger}').qposadr[0])
             for side in ('left', 'right') for finger in ('positive', 'negative')]
     for height in heights:
         if cancelled():
-            raise RuntimeError('已停止')
+            raise RuntimeError('Stopped')
         data.qpos[lift] = height
         for left, right in ((0., 0.), (.04, .04), (.04, 0.), (0., .04)):
             data.qpos[jaws] = [left, left, right, right]
@@ -65,7 +61,7 @@ def screen_poses(path, positions, heights, cancelled):
                 data.qpos[address] = position
                 mujoco.mj_fwdPosition(model, data)
                 if data.ncon:
-                    raise ValueError(f'仿真筛查发现接触（升降柱 {height:.3f} m）')
+                    raise ValueError(f'Simulation screening found contact (lift at {height:.3f} m)')
 
 
 class Recorder:
@@ -85,6 +81,15 @@ class Recorder:
         with self.lock:
             return dict(self.state)
 
+    def reload(self, entries):
+        with self.lock:
+            # A recording waiting for review still belongs to the old entries.
+            if (self.worker and self.worker.is_alive()) or self.state['phase'] == 'recorded':
+                return False
+            self.entries = {row['index']: row for row in entries}
+            self.checked, self.raw, self.state = None, None, {'phase': 'idle'}
+            return True
+
     def submit(self, action, episode, confirmed):
         with self.lock:
             if action == 'stop':
@@ -92,23 +97,23 @@ class Recorder:
                     self.cancel.set()
                 return
             if self.worker and self.worker.is_alive():
-                raise ValueError('当前有操作正在运行')
+                raise ValueError('Another operation is running')
             if episode not in self.entries:
-                raise ValueError('未找到所选轨迹')
+                raise ValueError('The selected trajectory was not found')
             if action not in {'check', 'align', 'record', 'export'}:
-                raise ValueError('未知操作')
+                raise ValueError('Unknown action')
             if action != 'check' and confirmed is not True:
-                raise ValueError('需要操作员明确确认')
+                raise ValueError('Operator confirmation is required')
             if action in {'align', 'record'}:
                 if reason := self.pose_hold():
                     raise ValueError(reason)
                 if self.checked is None or self.checked['index'] != episode:
-                    raise ValueError('请先检查当前所选轨迹')
+                    raise ValueError('Check the selected trajectory first')
                 phases = {'align': 'ready_to_align', 'record': 'ready_to_record'}
                 if self.state['phase'] != phases[action]:
-                    raise ValueError('当前姿态或检查状态不允许这项操作')
+                    raise ValueError('Not allowed from the current pose or check state')
             if action == 'export' and (not self.raw or self.raw[0] != episode):
-                raise ValueError('没有可审核的完整录制')
+                raise ValueError('There is no recording to review')
             self.cancel.clear()
             phase = {'check': 'checking', 'align': 'aligning', 'record': 'recording', 'export': 'exporting'}[action]
             self.state = dict(self.state, phase=phase, index=episode, error=None, detail=None)
@@ -126,27 +131,27 @@ class Recorder:
     def prepare(self, index):
         entry = self.entries[index]
         if entry.get('mode') != 'planned' or abs(entry['duration_s']-entry['source_duration_s']) > 1e-6:
-            raise ValueError('真机采集需要完整的规划预览')
+            raise ValueError('Recording needs a full planned preview')
         path = Path(entry['data_path'])
         if hashlib.sha256(path.read_bytes()).hexdigest() != entry['data_sha256']:
-            raise ValueError('预览源文件已变更，请重新生成预览')
+            raise ValueError('The preview source changed; regenerate the preview')
         recorded_plan = entry.get('planner') or {}
         flip_j5 = bool(recorded_plan.get('j5_offset_rad'))
         rows, provenance = self.sample(path, self.load(path), speed=SPEED_SCALE, flip_j5=flip_j5,
                                        preserve_tool_axes=bool(recorded_plan.get('preserve_tool_axes_after_j5')))
         if provenance != entry['planner']:
-            raise ValueError('规划代码或轨迹参数已变更，请重新生成预览')
+            raise ValueError('The planner or trajectory parameters changed; regenerate the preview')
         if flip_j5:
             frozen = self.args.output/Path(entry['position_plan']).name
             raw = frozen.read_bytes()
             if hashlib.sha256(raw).hexdigest() != entry['position_plan_sha256']:
-                raise ValueError('翻转后的规划位置文件已变更，请重新生成预览')
+                raise ValueError('The saved position plan changed; regenerate the preview')
             with np.load(BytesIO(raw), allow_pickle=False) as samples:
                 if any(not np.array_equal(samples[key], rows[field]) for key, field in (
                         ('time_s','time_s'), ('q_target','q_cmd'), ('joint_names','joint_names'), ('lift_m','lift_m'))):
-                    raise ValueError('翻转后的规划文件与当前规划结果不一致')
+                    raise ValueError('The saved position plan differs from the current planner')
         if np.ptp(rows['lift_m']) > 1e-8:
-            raise ValueError('仅支持升降柱固定的轨迹')
+            raise ValueError('Only trajectories with a fixed lift are supported')
         return {'index': index, 'plant': path.parent/'plant.mjb', 't': rows['time_s'],
                 'q': rows['q_cmd'], 'lift': float(rows['lift_m'][0]), 'provenance': provenance}
 
@@ -154,7 +159,7 @@ class Recorder:
         from hexfellow_deploy.robotics.hardware.next_position import run_hardware
 
         if execute and self.cancel.is_set():
-            raise RuntimeError('已停止')
+            raise RuntimeError('Stopped')
         directory.mkdir(parents=True, exist_ok=False)
         config = SimpleNamespace(output=directory, mapping=self.args.mapping, pilot=False,
                                  probe=not execute, execute=execute, left_url=self.args.left_url,
@@ -167,8 +172,9 @@ class Recorder:
                                 joint_names=np.array(JOINTS[1:]))
         report = run_hardware(config, times, q, metadata)
         (directory/'result.json').write_text(json.dumps(report, indent=2)+'\n')
-        if not report['completed']:
-            raise RuntimeError(report.get('failure') or 'POSITION 未完成')
+        # A run cut short only by host timing keeps its earlier frames for review.
+        if not report['completed'] and not (execute and report.get('recorded_until_fault')):
+            raise RuntimeError(report.get('failure') or 'The POSITION run did not complete')
         return report
 
     @contextmanager
@@ -210,7 +216,7 @@ class Recorder:
             steps = math.ceil(abs(sdk_goal-sdk_start)/(THETA_MAX_STEP_M*.9))
             for value in np.linspace(sdk_start, sdk_goal, steps+1)[1:]:
                 if self.cancel.is_set():
-                    raise RuntimeError('已停止')
+                    raise RuntimeError('Stopped')
                 lift.execute(lift.preview_move(float(value)), cancelled=self.cancel.is_set)
             return self.lift_height(lift, mapping)
 
@@ -218,7 +224,7 @@ class Recorder:
         report = self.arms(directory, plan['t'], plan['q'], {})
         sides = [report['arms'][side] for side in ('left', 'right')]
         if any(not arm['calibrated'] or arm['session_holder'] for arm in sides):
-            raise ValueError('双臂需已校准且没有其他控制会话')
+            raise ValueError('Both arms must be calibrated and free of other control sessions')
         with self.lift_device() as lift:
             height = self.lift_height(lift, mapping)
         return np.concatenate([arm['model_q_rad'] for arm in sides]), height
@@ -241,18 +247,25 @@ class Recorder:
             self.checked = None
             self.set_state(phase='stopped' if self.cancel.is_set() else 'error', error=str(error))
 
-    def perform(self, action, index):
+    def reviewed_mapping(self):
         from hexfellow_deploy.robotics.hardware.whole_body import RobotMapping
 
+        mapping = RobotMapping.load(self.args.mapping)
+        if not mapping.effective_review.get('mapping_checked') or not mapping.data.get('next_position_mapping_review'):
+            raise ValueError('A POSITION mapping verified on this machine is required')
+        return mapping
+
+    def perform(self, action, index):
         if action == 'export':
             from hexfellow_deploy.next.events import export_episode
             _, recording, split = self.raw
             target = recording/'training'
             quality = export_episode(recording/'next_raw', target)
             if not quality['episodes']:
-                raise ValueError('录制没有通过时间对齐质量检查')
+                raise ValueError('The recording failed the time alignment check')
             manifest = {'kind': 'next_aligned_suite', 'schema_version': 2, 'split_role': split,
                         'completed': True, 'free_motion_reviewed': True, 'quality_path': 'quality.json',
+                        'recorded_until_fault': bool(quality.get('recorded_until_fault')),
                         'episodes': [dict(name=Path(item['path']).stem, data_path=item['path'], accepted=True)
                                      for item in quality['episodes']]}
             (target/'manifest.json').write_text(json.dumps(manifest, indent=2)+'\n')
@@ -260,13 +273,11 @@ class Recorder:
                 item['samples'] for item in quality['episodes']))
             return
 
-        mapping = RobotMapping.load(self.args.mapping)
-        if not mapping.effective_review.get('mapping_checked') or not mapping.data.get('next_position_mapping_review'):
-            raise ValueError('需要本机逐轴验证过的 POSITION 映射文件')
+        mapping = self.reviewed_mapping()
         directory = self.args.recordings / (datetime.now().strftime('%Y%m%d_%H%M%S_%f') + f'_{index:03d}_{action}')
         plan = self.prepare(index) if action == 'check' else self.checked
         if plan.get('mapping_sha256', mapping.sha256) != mapping.sha256:
-            raise ValueError('映射已变化，请重新检查')
+            raise ValueError('The mapping changed; check again')
         plan['mapping_sha256'] = mapping.sha256
         initial, height = self.measure(directory/'before', plan, mapping)
         heights = plan['lift'] + np.array([-LIFT_TOLERANCE_M, 0., LIFT_TOLERANCE_M])
@@ -288,11 +299,11 @@ class Recorder:
             # The read-only SDK validates the entire approach before anything moves.
             self.arms(directory/'check_approach', t, q, {})
             if abs(height-plan['lift']) > LIFT_TOLERANCE_M:
-                self.set_state(detail='升降柱正在进位')
+                self.set_state(detail='Moving the lift')
                 height = self.move_lift(plan['lift'], mapping)
             if abs(height-plan['lift']) > LIFT_TOLERANCE_M:
-                raise ValueError('升降柱未达到规划高度')
-            self.set_state(detail='双臂正在进位')
+                raise ValueError('The lift did not reach the planned height')
+            self.set_state(detail='Moving both arms')
             if np.max(abs(initial-plan['q'][0])) > START_TOLERANCE_RAD:
                 self.arms(directory/'approach', t, q, dict(notes, setup_only=True), execute=True)
             settled, height = self.measure(directory/'after', plan, mapping)
@@ -302,7 +313,7 @@ class Recorder:
         entry_error = float(np.max(abs(initial-plan['q'][0])))
         if (entry_error > RECORD_ENTRY_TOLERANCE_RAD
                 or abs(height-plan['lift']) > LIFT_TOLERANCE_M):
-            raise ValueError('当前姿态超过录制接入范围，请重新检查并进位')
+            raise ValueError('The arms are too far from the start; check and align again')
         entry = self.entries[index]
         source_manifest = Path(entry.get('source_manifest') or '')
         split = source_manifest.parent.name
@@ -310,95 +321,15 @@ class Recorder:
             manifest = json.loads(source_manifest.read_text()) if source_manifest.is_file() else {}
             split = manifest.get('split_role')
         if split not in ('train', 'validation', 'test'):
-            raise ValueError('该预览没有明确的 train / validation / test 分组')
+            raise ValueError('The preview has no train / validation / test split')
         times, q, record_from_index, entry_s = recording_plan(initial, plan['t'], plan['q'])
         screen_poses(plan['plant'], np.vstack((q[:record_from_index:4], q[record_from_index])),
                      heights, self.cancel.is_set)
         recording = directory/'replay'
-        self.arms(recording, times, q, dict(notes, speed_scale=SPEED_SCALE,
+        report = self.arms(recording, times, q, dict(notes, speed_scale=SPEED_SCALE,
                   record_from_index=record_from_index, episode_start_s=entry_s,
                   initial_entry_error_deg=math.degrees(entry_error)), execute=True)
         self.raw = (index, recording, split)
-        self.set_state(phase='recorded', raw_path=str(recording/'next_raw'))
-
-
-def serve(args, gallery, sample, load):
-    import qpsolvers  # Load native numerical libraries before MuJoCo/Pinocchio.
-    sys.path.insert(0, str(ROOT/'src'))
-    directory = args.output.resolve()
-    manifest = json.loads((directory/'preview_manifest.json').read_text())
-    if not manifest.get('completed'):
-        raise ValueError('预览还没有生成完毕')
-    entries = manifest['episodes']
-    controller = Recorder(args, entries, sample, load) if args.recordings else None
-    token = secrets.token_urlsafe(24)
-    controls = (Path(__file__).with_name('next_preview_recording.html').read_text()
-                .replace('__RECORDING_TOKEN__', token)) if controller else ''
-    page = gallery(directory, entries, manifest['source_manifest'], controls=controls, write=False).encode()
-    files = {'/preview_manifest.json': directory/'preview_manifest.json'}
-    for entry in entries:
-        for field in ('video', 'poster'):
-            name = Path(entry[field]).name
-            files['/'+name] = directory/name
-
-    from http.server import SimpleHTTPRequestHandler
-
-    class Handler(SimpleHTTPRequestHandler):
-        def translate_path(self, path):
-            return str(files.get(urlsplit(path).path, directory/'.unserved'))
-
-        def guarded(self):
-            return self.headers.get('Host') == address
-
-        def send_data(self, data, mime, status=200):
-            self.send_response(status)
-            self.send_header('Content-Type', mime)
-            self.send_header('Content-Length', str(len(data)))
-            self.send_header('Cache-Control', 'no-store')
-            self.end_headers()
-            self.wfile.write(data)
-
-        def send_json(self, data, status=200):
-            self.send_data(json.dumps(data).encode(), 'application/json', status)
-
-        def do_GET(self):
-            if not self.guarded():
-                self.send_error(403)
-            elif self.path in ('/', '/index.html'):
-                self.send_data(page, 'text/html; charset=utf-8')
-            elif self.path == '/api/recording' and controller:
-                self.send_json(controller.status())
-            elif urlsplit(self.path).path in files:
-                super().do_GET()
-            else:
-                self.send_error(404)
-
-        def do_POST(self):
-            if (not self.guarded() or not controller or self.path != '/api/recording'
-                    or self.headers.get('Origin') != 'http://'+address
-                    or self.headers.get('X-NEXT-Token') != token):
-                self.send_error(403)
-                return
-            try:
-                size = int(self.headers.get('Content-Length', 0))
-                if not 0 < size <= 1024:
-                    raise ValueError('请求长度无效')
-                body = json.loads(self.rfile.read(size))
-                controller.submit(body['action'], int(body['index']), body.get('confirmed'))
-            except (ValueError, KeyError, TypeError) as error:
-                self.send_json({'error': str(error)}, 400)
-            else:
-                self.send_json(controller.status(), 202)
-
-    with ThreadingHTTPServer(('127.0.0.1', args.port), Handler) as server:
-        address = f'127.0.0.1:{server.server_port}'
-        print(f'http://{address}/', flush=True)
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            pass
-        finally:
-            if controller:
-                controller.cancel.set()
-                if controller.worker:
-                    controller.worker.join()
+        # The arms are braked mid-plan after a fault; the next recording needs a new check.
+        self.set_state(phase='recorded', raw_path=str(recording/'next_raw'), execution=report.get('execution'),
+                       fault=None if report['completed'] else report.get('failure') or 'The POSITION run did not complete')

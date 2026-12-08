@@ -241,55 +241,33 @@ def render_episode(path, output, *, fps, duration, azimuth, planned=False, flip_
                 mode='planned' if planned else 'recorded', planner=planner, **position_plan)
 
 
-def write_gallery(output, entries, manifest, *, controls='', write=True):
+def write_gallery(output, entries, *, controls='', write=True):
+    """The episode player, titled with the trajectory directory it shows."""
     payload = json.dumps(entries, ensure_ascii=True).replace('<', '\\u003c')
-    page = '''<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+    page = '''<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>NEXT 采集轨迹预览</title><style>
-body{margin:0;background:#0b1220;color:#e4edf9;font:16px system-ui,sans-serif}main{max-width:1280px;margin:auto;padding:28px}
-h1{font-size:28px;margin:0 0 12px}p{line-height:1.7;color:#b6c5db}select,button{font:inherit;background:#1a2a43;color:white;padding:10px;border:1px solid #425775;border-radius:8px}
-.bar{display:flex;gap:16px;align-items:center;flex-wrap:wrap;margin:20px 0}video{width:100%;background:black;border-radius:12px}a{color:#83c8ff}#meta{font-size:14px;overflow-wrap:anywhere}code{font-size:13px} .tag{color:#92e7b4}
-</style><main><h1>NEXT 采集轨迹预览</h1>
-<p>左：实际下发的关节参考 q_cmd。右：同一次仿真记录的关节运动 q。两边使用相同时间戳。<br>
-这是已有采集记录的离线回放，不连接机器人，也不重新运行控制器。片段切换是独立 episode 的重置，不是连续过渡。</p>
-<div class="bar"><label>轨迹 <select id="episode"></select></label><label>播放速度 <select id="speed"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
-<button id="next">下一段</button><label><input id="auto" type="checkbox">自动播放下一段</label><span class="tag" id="count"></span></div>
-<video id="video" controls preload="metadata" playsinline></video><p id="meta"></p>
-__RECORDING_CONTROLS__
-<p>模型可视化用于检查动作形状、方向和范围；不构成实机碰撞、动力学或部署验证。q_cmd 是限速/IK 等处理后的参考，并非上游末端目标。无完整状态 trace 的单关节记录使用保存的初始底盘、升降和夹爪姿态。</p>
-<details><summary>数据来源</summary><p>__MANIFEST__</p><p id="source"></p><a href="preview_manifest.json">预览数据索引</a></details></main>
+<title>__DIRECTORY__</title><style>
+body{margin:0;background:#0b1220;color:#e4edf9;font:16px system-ui,sans-serif}main{max-width:1280px;margin:auto;padding:24px 28px}
+h1{font-size:26px;margin:0;overflow-wrap:anywhere}select,button{font:inherit;background:#1a2a43;color:white;padding:10px;border:1px solid #425775;border-radius:8px}
+.bar{display:flex;gap:16px;align-items:center;flex-wrap:wrap;margin:16px 0}video{width:100%;background:black;border-radius:12px}.tag{color:#92e7b4}
+</style><main><h1>__DIRECTORY__</h1>
+<div class="bar"><label>Trajectory <select id="episode"></select></label><label>Speed <select id="speed"><option value="0.25">0.25×</option><option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="2">2×</option><option value="4">4×</option></select></label>
+<button id="next">Next</button><label><input id="auto" type="checkbox"> Autoplay next</label><span class="tag" id="count"></span></div>
+<video id="video" controls preload="metadata" playsinline></video>
+__RECORDING_CONTROLS__</main>
 <script>
 const rows=__DATA__,sel=document.getElementById('episode'),v=document.getElementById('video'),speed=document.getElementById('speed');
 rows.forEach((r,i)=>{const o=document.createElement('option');o.value=i;o.textContent=r.name+' · '+r.duration_s.toFixed(1)+' s';sel.appendChild(o)});
 function load(i,play=false){const r=rows[i];sel.value=i;v.src=r.video;v.poster=r.poster;v.playbackRate=Number(speed.value);document.getElementById('count').textContent=(i+1)+' / '+rows.length;
-const joints=r.moving_joints.replaceAll('maver_x4_asm_7_urdf_SLDASM2_joint_', '右臂 J').replaceAll('maver_x4_asm_7_urdf_SLDASM_joint_', '左臂 J');
-document.getElementById('meta').textContent='参考运动关节：'+joints;
-document.getElementById('source').textContent='非手臂状态：'+r.non_arm_state+' | 原记录：'+r.data_path;document.dispatchEvent(new Event('episode-change'));if(play)v.play().catch(()=>{});}
+document.dispatchEvent(new Event('episode-change'));if(play)v.play().catch(()=>{});}
 sel.onchange=()=>load(Number(sel.value));speed.onchange=()=>v.playbackRate=Number(speed.value);
 v.onloadedmetadata=()=>v.playbackRate=Number(speed.value);
 document.getElementById('next').onclick=()=>load((Number(sel.value)+1)%rows.length);
 v.onended=()=>{if(document.getElementById('auto').checked&&Number(sel.value)+1<rows.length)load(Number(sel.value)+1,true)};
 load(0);
 </script></html>'''
-    if all(r.get('mode') == 'planned' for r in entries):
-        page = page.replace('NEXT 采集轨迹预览', 'NEXT 直接关节规划预览')
-        page = page.replace('左：实际下发的关节参考 q_cmd。右：同一次仿真记录的关节运动 q。两边使用相同时间戳。',
-                            '两个视角显示同一条直接关节规划：左侧视角 A，右侧视角 B。支持暂停、拖动进度和倍速。')
-        page = page.replace('这是已有采集记录的离线回放，不连接机器人，也不重新运行控制器。',
-                            '使用当前合并仓库的规划函数与已有采集计划的冻结参数；绕过 IK/QP，仅显示规划姿态，没有实测或动力学跟踪结果。')
-        page = page.replace('模型可视化用于检查动作形状、方向和范围；不构成实机碰撞、动力学或部署验证。q_cmd 是限速/IK 等处理后的参考，并非上游末端目标。无完整状态 trace 的单关节记录使用保存的初始底盘、升降和夹爪姿态。',
-                            '这是纯运动学预览：不会连接机器人，不执行控制器，也不检查实机碰撞和跟踪能力。底盘、升降、夹爪使用保存的初始姿态。每段之间的转场尚未规划。')
-    source_path = Path(manifest)
-    label = source_path.parent.name
-    if label in ('train', 'validation', 'test'):
-        label = source_path.parent.parent.name + '/' + label
-    if all((row.get('planner') or {}).get('j5_offset_rad') for row in entries):
-        label += ' · J5 翻转 180°'
-        if all(row['planner'].get('preserve_tool_axes_after_j5') for row in entries):
-            label += ' · J6/J7 取反'
-    page = page.replace('</h1>', ' · '+html.escape(label)+'</h1>')
-    page = page.replace('</title>', ' · '+html.escape(label)+'</title>')
-    page = page.replace('__DATA__', payload).replace('__MANIFEST__', html.escape(str(manifest))).replace('__RECORDING_CONTROLS__', controls)
+    page = page.replace('__DIRECTORY__', html.escape(output.resolve().name))
+    page = page.replace('__RECORDING_CONTROLS__', controls).replace('__DATA__', payload)
     if write:
         (output/'index.html').write_text(page, encoding='utf-8')
     return page
@@ -311,21 +289,28 @@ def main():
     parser.add_argument('--fps', type=int, default=15)
     parser.add_argument('--duration', type=float, help='Limit each clip, for a quick smoke preview')
     parser.add_argument('--azimuth', type=float, default=135.)
-    parser.add_argument('--serve', action='store_true', help='Serve an existing preview on 127.0.0.1')
+    parser.add_argument('--serve', action='store_true', help='Serve an existing preview, and the hardware control panel, on 127.0.0.1')
     parser.add_argument('--port', type=int, default=8765)
     parser.add_argument('--recordings', type=Path, help='Directory for true-hardware recordings')
     parser.add_argument('--mapping', type=Path, help='Locally verified model/SDK mapping for POSITION')
-    parser.add_argument('--left-url')
+    parser.add_argument('--panel-config', type=Path, help='Local panel settings (default: configs/local/panel.json)')
+    parser.add_argument('--left-url', help='Skip the Connection page: all three endpoint URLs')
     parser.add_argument('--right-url')
     parser.add_argument('--theta-url', help='Theta endpoint for measured lift height and gated alignment')
     args = parser.parse_args()
     if args.serve:
+        from next_panel import load_settings, serve
+        args.settings = load_settings(args.panel_config)
+        for name in ('output', 'recordings', 'mapping'):
+            if getattr(args, name) is None and args.settings.get(name):
+                setattr(args, name, Path(__file__).resolve().parents[1]/args.settings[name])
         if args.output is None:
             parser.error('--serve requires --output pointing at the existing gallery')
-        hardware = (args.recordings, args.mapping, args.left_url, args.right_url, args.theta_url)
-        if any(hardware) and not all(hardware):
-            parser.error('Recording requires --recordings, --mapping, --left-url, --right-url and --theta-url')
-        from next_preview_recording import serve
+        urls = (args.left_url, args.right_url, args.theta_url)
+        if any(urls) and not all(urls):
+            parser.error('Supply --left-url, --right-url and --theta-url together, or none to use the Connection page')
+        if bool(args.recordings) != bool(args.mapping) or (any(urls) and not args.mapping):
+            parser.error('Hardware control requires both --recordings and --mapping')
         serve(args, write_gallery, planned_rows, load_episode)
         return
     if args.data is None:
@@ -394,8 +379,8 @@ def main():
                             source_manifest=row['source_manifest'], spec_path=row.get('spec_path'), **entry))
         (output/'preview_manifest.json').write_text(json.dumps(dict(source_manifest=str(manifest),
             completed=len(entries) == len(indices), episodes=entries), indent=2)+'\n')
-        write_gallery(output, entries, manifest)
-    write_gallery(output, entries, manifest)
+        write_gallery(output, entries)
+    write_gallery(output, entries)
     print(output/'index.html', flush=True)
 
 

@@ -1,5 +1,6 @@
 """Offline replay must preserve sample timing and joint identity."""
 import importlib.util
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -98,12 +99,15 @@ def test_j5_half_turn_preserves_downstream_local_references(tmp_path):
     assert provenance['preserve_tool_axes_after_j5']
 
 
-def test_planning_gallery_is_not_labeled_as_measured(tmp_path):
-    preview.write_gallery(tmp_path, [dict(mode='planned')], tmp_path/'manifest.json')
-    page = (tmp_path/'index.html').read_text()
-    assert 'NEXT 直接关节规划预览' in page
-    assert '左侧视角 A，右侧视角 B' in page
-    assert '右：同一次仿真记录的关节运动 q' not in page
+def test_gallery_is_titled_with_its_directory(tmp_path):
+    output = tmp_path/'plans_<v4>'
+    output.mkdir()
+    entry = dict(name='train/a</script>', mode='planned', moving_joints='joint_1')
+    preview.write_gallery(output, [entry], controls='CONTROLS')
+    page = (output/'index.html').read_text()
+    assert page.count('plans_&lt;v4&gt;') == 2 and 'CONTROLS' in page
+    assert 'plans_<v4>' not in page and 'a</script>' not in page
+    assert not any('\u4e00' <= character <= '\u9fff' for character in page)
 
 
 def make_collection(tmp_path):
@@ -166,21 +170,22 @@ def test_hardware_gallery_admits_alignment_and_recording_separately(tmp_path, mo
     residual = np.zeros(14)
     residual[[1, 8]] = np.deg2rad(2.38)
     measurements = iter([(np.ones(14)*.05, .422), (np.ones(14)*.05, .422),
-                         (residual, .3), (residual, .3)])
+                         (residual, .3), (residual, .3), (residual, .3)])
     monkeypatch.setattr(recorder, 'measure', lambda *args: next(measurements))
     monkeypatch.setattr(recorder, 'prepare', lambda index: plan)
     monkeypatch.setattr(recorder, 'move_lift', lambda target, mapping: target)
     monkeypatch.setattr(hardware, 'screen_poses', lambda *args: None)
     motions = []
     monkeypatch.setattr(recorder, 'arms', lambda directory, t, q, metadata, execute=False:
-                        motions.append((directory.name, execute, metadata, t, q)))
+                        motions.append((directory.name, execute, metadata, t, q)) or
+                        {'completed': True, 'execution': {'recorded_duration_s': .02, 'planned_duration_s': .01}})
 
     recorder.perform('check', 0)
     assert recorder.status()['phase'] == 'ready_to_align'
     assert motions == []
-    with pytest.raises(ValueError, match='不允许'):
+    with pytest.raises(ValueError, match='Not allowed'):
         recorder.submit('record', 0, True)
-    with pytest.raises(ValueError, match='明确确认'):
+    with pytest.raises(ValueError, match='confirmation'):
         recorder.submit('align', 0, False)
     recorder.perform('align', 0)
     assert recorder.status()['phase'] == 'ready_to_record'
@@ -188,7 +193,9 @@ def test_hardware_gallery_admits_alignment_and_recording_separately(tmp_path, mo
     assert motions[1][0:2] == ('approach', True)
     assert motions[1][2]['setup_only'] is True
     recorder.perform('record', 0)
+    assert recorder.status()['execution']['recorded_duration_s'] == .02
     assert recorder.status()['phase'] == 'recorded'
+    assert recorder.status()['fault'] is None
     assert motions[2][0:2] == ('replay', True)
     assert motions[2][2]['lift_measured_m'] == .3
     assert motions[2][2]['speed_scale'] == 1.
@@ -198,3 +205,33 @@ def test_hardware_gallery_admits_alignment_and_recording_separately(tmp_path, mo
     np.testing.assert_array_equal(motions[2][4][0], residual)
     np.testing.assert_array_equal(motions[2][4][prefix:], plan['q'])
     np.testing.assert_allclose(motions[2][3][prefix:]-motions[2][2]['episode_start_s'], plan['t'])
+
+    # A run cut short by host timing is offered for review with its reason.
+    late = {'completed': False, 'failure': 'HostTimingFault: late', 'recorded_until_fault': True,
+            'execution': {'recorded_duration_s': .01, 'planned_duration_s': .01}}
+    monkeypatch.setattr(recorder, 'arms', lambda *args, **kwargs: late)
+    recorder.perform('record', 0)
+    status = recorder.status()
+    assert (status['phase'], status['fault']) == ('recorded', 'HostTimingFault: late')
+    assert recorder.raw[0] == 0
+
+
+def test_only_recordings_cut_short_by_host_timing_stay_reviewable(tmp_path, monkeypatch):
+    module_path = Path(__file__).resolve().parents[1]/'scripts/next_preview_recording.py'
+    spec = importlib.util.spec_from_file_location('next_preview_recording', module_path)
+    hardware = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hardware)
+    from hexfellow_deploy.robotics.hardware import next_position
+
+    late = dict(completed=False, failure='HostTimingFault: late', recorded_until_fault=True)
+    reports = iter([late, dict(completed=False, failure='HardwareSafetyError: tracking', recorded_until_fault=False), late])
+    monkeypatch.setattr(next_position, 'run_hardware', lambda *args: next(reports))
+    recorder = hardware.Recorder(SimpleNamespace(recordings=tmp_path, mapping='test', left_url='left', right_url='right'),
+                                 [], None, None)
+    t, q = np.array([0., .01]), np.zeros((2, 14))
+    assert recorder.arms(tmp_path/'late', t, q, {}, execute=True) == late
+    with pytest.raises(RuntimeError, match='tracking'):
+        recorder.arms(tmp_path/'unsafe', t, q, {}, execute=True)
+    with pytest.raises(RuntimeError, match='late'):  # a read-only probe has nothing to review
+        recorder.arms(tmp_path/'probe', t, q, {})
+    assert json.loads((tmp_path/'late/result.json').read_text())['recorded_until_fault']
