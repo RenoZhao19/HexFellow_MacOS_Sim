@@ -4,6 +4,7 @@ Hardware timestamps are host receive/SDK-send clocks unless explicitly stated.
 SDK acceptance is NOT proof of motor application. No PD-computed torque labels.
 """
 import hashlib
+import copy
 import gzip
 import json
 from pathlib import Path
@@ -11,6 +12,37 @@ import queue
 import threading
 
 import numpy as np
+
+
+def _process_event_writer(path, rows, report, failed):
+    """Spawned file-only worker: never imports or opens a hardware endpoint."""
+    summary = dict(written=0, counts={}, missing_torque_rows=0, flagged_rows=0, error=None)
+    try:
+        with gzip.open(path, 'xt', encoding='utf8') as stream:
+            # Start the parent's queue feeder before physical control begins.
+            if rows.get() != 'start':
+                raise RuntimeError('Invalid writer startup handshake')
+            report.send({'ready': True})
+            while True:
+                row = rows.get()
+                if row is None:
+                    break
+                row = plain(row)
+                stream.write(json.dumps(row, allow_nan=False, separators=(',', ':'))+'\n')
+                summary['written'] += 1
+                counts = summary['counts']
+                counts[row['kind']] = counts.get(row['kind'], 0)+1
+                if row['kind'] == 'feedback':
+                    summary['missing_torque_rows'] += row.get('tau_motor') is None
+                    summary['flagged_rows'] += any(row.get('flags', {}).values())
+                if summary['written'] % 256 == 0:
+                    stream.flush()
+    except BaseException as error:
+        summary['error'] = f'{type(error).__name__}: {error}'
+        failed.set()
+    finally:
+        report.send(summary)
+        report.close()
 
 
 def has_robot_contact(contacts, robot_geoms):
@@ -34,7 +66,8 @@ def plain(value):
 
 
 class EpisodeLog:
-    def __init__(self, directory, joint_names, *, backend, metadata=None, capacity=16384):
+    def __init__(self, directory, joint_names, *, backend, metadata=None, capacity=16384,
+                 writer_process=False):
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=False)
         self.metadata = dict(schema_version=2, backend=backend, joint_names=list(joint_names),
@@ -45,15 +78,44 @@ class EpisodeLog:
         self.metadata['source_sha256'] = {str(p.relative_to(package)): hashlib.sha256(p.read_bytes()).hexdigest()
             for p in (Path(__file__), package/'simulation.py', package/'native.py',
                       package/'next/direct.py', package/'robotics/control/mit_command.py') if p.exists()}
-        self.queue = queue.Queue(maxsize=capacity)
+        self.writer_process = writer_process
+        self._enqueued = 0
+        self._count_lock = threading.Lock()
         self.dropped, self.written, self.error, self.closed = 0, 0, None, False
         self._last_feedback = {}
         self.counts = {}
         self.missing_torque_rows = self.flagged_rows = 0
-        self._stream = gzip.open(self.directory/'events.jsonl.gz', 'xt', encoding='utf8')
+        if writer_process:
+            import multiprocessing as mp
+            context = mp.get_context('spawn')
+            self.queue = context.Queue(maxsize=capacity)
+            self._report, sender = context.Pipe(duplex=False)
+            self._failed = context.Event()
+            self.worker = context.Process(target=_process_event_writer,
+                args=(self.directory/'events.jsonl.gz', self.queue, sender, self._failed),
+                name='next-evidence-writer', daemon=True)
+            self.worker.start()
+            sender.close()
+            self.queue.put('start', timeout=1.)
+            try:
+                if not self._report.poll(15.) or not self._report.recv().get('ready'):
+                    raise RuntimeError('NEXT writer process did not become ready')
+            except BaseException:
+                if self.worker.is_alive():
+                    self.worker.terminate()
+                self.worker.join(5.)
+                self.queue.cancel_join_thread()
+                self.queue.close()
+                self._report.close()
+                raise
+            self.metadata['event_writer'] = dict(mode='process', pid=self.worker.pid)
+        else:
+            self.queue = queue.Queue(maxsize=capacity)
+            self._stream = gzip.open(self.directory/'events.jsonl.gz', 'xt', encoding='utf8')
+            self.worker = threading.Thread(target=self._write, name='next-evidence-writer', daemon=True)
+            self.worker.start()
+            self.metadata['event_writer'] = dict(mode='thread')
         self._write_metadata()
-        self.worker = threading.Thread(target=self._write, name='next-evidence-writer', daemon=True)
-        self.worker.start()
 
     def _write_metadata(self):
         (self.directory/'metadata.json').write_text(json.dumps(plain(self.metadata), indent=2, allow_nan=False)+'\n')
@@ -63,11 +125,17 @@ class EpisodeLog:
         self._write_metadata()
 
     def event(self, kind, **values):
+        if self.writer_process and (self._failed.is_set() or not self.worker.is_alive()):
+            self.error = self.error or 'NEXT writer process failed'
         if self.closed or self.error:
             raise RuntimeError(self.error or 'NEXT event log is closed')
-        row = plain(dict(kind=kind, **values))  # freeze arrays before enqueue
+        # Freeze mutable arrays before the queue feeder runs. Scalar conversion,
+        # JSON encoding and gzip run in another process, outside control's GIL.
+        row = (copy.deepcopy if self.writer_process else plain)(dict(kind=kind, **values))
         try:
             self.queue.put_nowait(row)
+            with self._count_lock:
+                self._enqueued += 1
         except queue.Full:
             self.dropped += 1
             raise RuntimeError('NEXT evidence queue overflow; collection must stop')
@@ -117,22 +185,48 @@ class EpisodeLog:
     def close(self):
         if self.closed:
             return
-        while self.worker.is_alive():
+        import time
+        deadline = time.monotonic()+10.
+        while self.worker.is_alive() and time.monotonic() < deadline:
+            if self.writer_process and self._failed.is_set():
+                break
             try:
                 self.queue.put(None, timeout=.1)
                 break
             except queue.Full:
                 continue
-        self.worker.join(10.)
+        self.worker.join(max(0., deadline-time.monotonic()))
+        writer_alive = self.worker.is_alive()
+        if self.writer_process:
+            if writer_alive:
+                self.worker.terminate()  # This process owns only the evidence file.
+                self.worker.join(5.)
+                self.error = 'NEXT writer process did not close'
+            try:
+                summary = self._report.recv() if self._report.poll() else None
+            except EOFError:
+                summary = None
+            if summary is None:
+                self.error = self.error or 'NEXT writer process exited without a report'
+            else:
+                for field in ('written', 'counts', 'missing_torque_rows', 'flagged_rows'):
+                    setattr(self, field, summary[field])
+                self.error = self.error or summary['error']
+                if self.written != self._enqueued:
+                    self.error = self.error or (f'NEXT writer received {self.written} of '
+                                               f'{self._enqueued} enqueued rows')
+            self.queue.cancel_join_thread()
+            self.queue.close()
+            self._report.close()
         self.closed = True
-        self.metadata.update(closed=not self.worker.is_alive(), rows=self.written,
+        self.metadata.update(closed=not writer_alive, rows=self.written,
                              dropped_rows=self.dropped, writer_error=self.error)
         self._write_metadata()
         (self.directory/'quality.json').write_text(json.dumps(dict(
             counts=self.counts, missing_torque_rows=self.missing_torque_rows,
             flagged_rows=self.flagged_rows, dropped_rows=self.dropped,
             writer_error=self.error, closed=self.metadata['closed']), indent=2)+'\n')
-        if self.worker.is_alive() or self.error:
+        if writer_alive or self.error:
             raise RuntimeError(self.error or 'NEXT evidence writer did not close')
 
 
@@ -142,12 +236,47 @@ def read_events(directory):
             yield json.loads(line)
 
 
-def export_episode(directory, output, *, hz=100., max_age_s=.025, max_skew_s=.01, min_samples=50):
-    """Causal per-arm pairing; split at gaps/faults, never fabricate application ACKs.
+INVALID_FLAGS = ('fault', 'contact', 'saturated', 'invalid', 'position_limit', 'velocity_limit')
 
-    Commands are selected at each feedback's time, not the later export grid.
-    Exact simulator command IDs take precedence. Hardware pairs by each arm's
-    SDK-send receipt and explicitly retains its timing uncertainty.
+
+def device_sample_times(metadata, feedback):
+    """Robot sample times on the host clock, or None without usable device stamps.
+
+    Device stamps keep the robot's own frame spacing. Each arm's smallest observed
+    receive delay places them on the host clock of the command send receipts, so
+    the result never depends on when a control tick or the host read a frame.
+    """
+    if metadata.get('backend') != 'hardware':
+        return None
+    required = metadata.get('feedback_sampling') == 'device_frames'
+    times = {}
+    for side, rows in feedback.items():
+        stamps = [row.get('t_device') for row in rows]
+        usable = all(isinstance(stamp, dict) and {'s', 'ns'} <= stamp.keys() for stamp in stamps)
+        if usable:
+            ticks = np.array([int(stamp['s'])*10**9+int(stamp['ns']) for stamp in stamps], dtype=np.int64)
+            usable = bool(np.all(np.diff(ticks) > 0))
+        if not usable:
+            if required:
+                raise ValueError(f'{side}: per-frame recording needs strictly increasing device timestamps')
+            return None
+        elapsed = (ticks-ticks[0])*1e-9
+        received = np.array([row['t_receive'] for row in rows], dtype=float)
+        if not np.isfinite(received).all():
+            raise ValueError(f'{side}: feedback receive times must be finite')
+        times[side] = elapsed+np.min(received-elapsed)
+    return times
+
+
+def export_episode(directory, output, *, hz=100., max_age_s=.025, max_skew_s=.01, min_samples=50):
+    """Per-arm pairing; split at gaps/faults, never fabricate application ACKs.
+
+    Hardware frames carrying device timestamps are interpolated to the uniform
+    grid on the robot's clock; a frame gap above max_age_s is invalid. Commands
+    are then the latest SDK-send receipt at the sample time, with its timing
+    uncertainty retained. Other recordings keep the causal zero-order hold:
+    commands are selected at each feedback's time, not the later export grid,
+    and exact simulator command IDs take precedence.
     """
     directory, output = Path(directory), Path(output)
     if not np.isfinite([hz, max_age_s, max_skew_s]).all() or hz <= 0 or min(max_age_s, max_skew_s) < 0 or min_samples < 1:
@@ -156,6 +285,7 @@ def export_episode(directory, output, *, hz=100., max_age_s=.025, max_skew_s=.01
     if not metadata.get('closed') or metadata.get('dropped_rows') or metadata.get('writer_error'):
         raise ValueError('Incomplete/dropped recording cannot be exported for training')
     commands, feedback, receipts, boundaries = {}, {'left': [], 'right': []}, {'left': [], 'right': []}, []
+    faulted = False
     for row in read_events(directory):
         kind = row['kind']
         if kind == 'command':
@@ -169,9 +299,11 @@ def export_episode(directory, output, *, hz=100., max_age_s=.025, max_skew_s=.01
                 receipts[side].append((row['time_s'], row['command_id'], kind, row.get('wire_q_ref')))
         elif kind in ('fault', 'stop', 'mode_change', 'clock_reset'):
             boundaries.append(float(row['time_s']))
+            faulted = faulted or kind == 'fault'
     if any(not rows for rows in feedback.values()):
         raise ValueError('Both arms need feedback')
-    times = {side: np.array([r['time_s'] for r in rows]) for side, rows in feedback.items()}
+    device_times = device_sample_times(metadata, feedback)
+    times = device_times or {side: np.array([r['time_s'] for r in rows]) for side, rows in feedback.items()}
     if any(not np.isfinite(t).all() or np.any(np.diff(t) <= 0) for t in times.values()):
         raise ValueError('Feedback clocks must increase strictly')
     start = np.ceil(max(t[0] for t in times.values())*hz-1e-7)/hz
@@ -180,6 +312,13 @@ def export_episode(directory, output, *, hz=100., max_age_s=.025, max_skew_s=.01
     if metadata.get('training_eligible') is False:
         raise ValueError('This recording was not admitted for training (pilot or incomplete run)')
     position_only = metadata.get('controller_mode') == 'native_position'
+    cut = np.inf
+    if faulted and position_only and all(receipts.values()):
+        # The POSITION gate can brake on the wire before the control loop logs
+        # the fault. Each arm's last send receipt is the latest moment known to
+        # be under normal control, so nothing later is kept.
+        cut = min(max(row[0] for row in rows) for rows in receipts.values())
+        boundaries.append(cut)
     fields = ('q', 'qdot', 'tau_motor', 'q_ref', 'q_target')
     if not position_only:
         fields += ('qdot_ref', 'tau_ff', 'kp', 'kd')
@@ -191,6 +330,21 @@ def export_episode(directory, output, *, hz=100., max_age_s=.025, max_skew_s=.01
         by_id = {r[1]: r for r in rt}
         indices = np.searchsorted(times[side], grid+1e-10, side='right')-1
         selected_times = times[side][indices]
+        sampled = None
+        if device_times is not None:
+            # The grid lies within both arms' frames, so each point has a frame
+            # at or before it and, unless it coincides with one, a later frame.
+            following = np.minimum(indices+1, len(times[side])-1)
+            following = np.where(grid-selected_times <= 1e-10, indices, following)
+            span = times[side][following]-selected_times
+            weight = np.divide(grid-selected_times, span, out=np.zeros(len(grid)), where=span > 0)[:, None]
+            flagged = np.array([any(row.get('flags', {}).get(k) for k in INVALID_FLAGS) for row in feedback[side]])
+            sampled = {}
+            for key in ('q', 'qdot', 'tau_motor'):
+                frames = np.array([[np.nan]*7 if row[key] is None else row[key] for row in feedback[side]], dtype=float)
+                sampled[key] = (1-weight)*frames[indices]+weight*frames[following]
+            sampled['valid'] = ((span <= max_age_s+1e-10) & ((following > indices) | (grid-selected_times <= 1e-10))
+                                & ~flagged[indices] & ~flagged[following] & (times[side][following] <= cut))
         arrays['feedback_time_'+side] = selected_times
         arrays['feedback_age_'+side] = grid-selected_times
         ids = np.full(len(grid), -1, dtype=np.int64)
@@ -200,12 +354,13 @@ def export_episode(directory, output, *, hz=100., max_age_s=.025, max_skew_s=.01
         exact = np.zeros(len(grid), dtype=bool)
         for i, index in enumerate(indices):
             row = feedback[side][index]
-            cid = row.get('command_id')
-            at = np.searchsorted(stamp, row['time_s']+1e-10, side='right')-1
+            cid = None if sampled is not None else row.get('command_id')
+            paired_at = grid[i] if sampled is not None else row['time_s']
+            at = np.searchsorted(stamp, paired_at+1e-10, side='right')-1
             receipt = rt[at] if at >= 0 else None
             if cid is not None:
                 receipt = by_id.get(cid)
-                if receipt is not None and receipt[0] > row['time_s']+1e-10:
+                if receipt is not None and receipt[0] > paired_at+1e-10:
                     receipt = None
             else:
                 cid = receipt[1] if receipt is not None else None
@@ -215,11 +370,14 @@ def export_episode(directory, output, *, hz=100., max_age_s=.025, max_skew_s=.01
                 continue
             ids[i], exact[i] = cid, receipt[2] == 'applied'
             arrays['command_generated_time_'+side][i] = cmd['t_generated']
-            arrays['command_submit_time_'+side][i] = cmd['t_submit']
+            arrays['command_submit_time_'+side][i] = cmd.get('t_submit_by_arm', {}).get(side, cmd['t_submit'])
             arrays['command_accept_time_'+side][i] = receipt[0]
+            submitted = arrays['command_submit_time_'+side][i]
+            if not np.isfinite(submitted) or not np.isfinite(receipt[0]) or submitted > receipt[0]+1e-10:
+                arrays['valid_mask'][i] = False
             arrays['q_target_available_'+side][i] = cmd.get('q_target_available', False)
             for key in ('q', 'qdot', 'tau_motor'):
-                value = row[key]
+                value = sampled[key][i] if sampled is not None else row[key]
                 arrays[key][i, part] = np.nan if value is None else value
             for key in fields[3:]:
                 arrays[key][i, part] = cmd[key][part]
@@ -230,11 +388,14 @@ def export_episode(directory, output, *, hz=100., max_age_s=.025, max_skew_s=.01
                     arrays['valid_mask'][i] = False
                 else:
                     arrays['q_ref'][i, part] = receipt[3]
-            if any(row.get('flags', {}).get(k) for k in ('fault', 'contact', 'saturated', 'invalid', 'position_limit', 'velocity_limit')):
+            if sampled is None and any(row.get('flags', {}).get(k) for k in INVALID_FLAGS):
                 arrays['valid_mask'][i] = False
         arrays['command_id_'+side], arrays['application_confirmed_'+side] = ids, exact
-        arrays['valid_mask'] &= (indices >= 0) & (grid-selected_times <= max_age_s+1e-10)
-    arrays['valid_mask'] &= abs(arrays['feedback_time_left']-arrays['feedback_time_right']) <= max_skew_s+1e-10
+        arrays['valid_mask'] &= (sampled['valid'] if sampled is not None else
+                                 (indices >= 0) & (grid-selected_times <= max_age_s+1e-10))
+    if device_times is None:
+        # Interpolated arms share each sample time; held samples can differ.
+        arrays['valid_mask'] &= abs(arrays['feedback_time_left']-arrays['feedback_time_right']) <= max_skew_s+1e-10
     arrays['valid_mask'] &= np.isfinite(np.concatenate([arrays[k] for k in fields], axis=1)).all(axis=1)
     # Mode changes/stops/faults prevent histories spanning the event. Stop/fault
     # feedback after the event is not resumed implicitly within this episode.
@@ -254,7 +415,16 @@ def export_episode(directory, output, *, hz=100., max_age_s=.025, max_skew_s=.01
         episodes.append(dict(path=path.name, samples=int(finish-begin)))
     quality = dict(schema_version=2, hz=hz, max_age_s=max_age_s, max_skew_s=max_skew_s,
         rows=len(grid), invalid_rows=int((~arrays['valid_mask']).sum()), episodes=episodes,
-        alignment='per-arm causal zero-order hold; hardware SDK receipt is not motor application',
+        alignment='per-arm causal zero-order hold; hardware SDK receipt is not motor application'
+            if device_times is None else
+            'per-arm linear interpolation of device-stamped frames; command is the latest SDK send '
+            'receipt at the sample time, which is not motor application',
+        time_basis='host_receive' if device_times is None else 'device_monotonic',
+        recorded_until_fault=bool(metadata.get('recorded_until_fault')),
         source=str(directory.resolve()), metadata=metadata)
+    if device_times is not None:
+        quality['frames'] = {side: dict(count=len(t), median_interval_ms=float(np.median(np.diff(t))*1000),
+                                        max_interval_ms=float(np.max(np.diff(t))*1000))
+                             for side, t in device_times.items()}
     (output/'quality.json').write_text(json.dumps(quality, indent=2)+'\n')
     return quality

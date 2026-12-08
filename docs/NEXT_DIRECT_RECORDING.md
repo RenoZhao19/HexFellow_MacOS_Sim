@@ -48,7 +48,10 @@ plant/next_raw/quality.json     event counts, missing torque, flags, writer stat
 The event writer uses a bounded asynchronous queue. Overflow stops collection
 and marks the log incomplete for training; writing never waits for disk in the
 control loop. Existing episode directories cannot be overwritten. Incomplete
-logs remain evidence but cannot be admitted by the exporter.
+logs remain evidence but cannot be admitted by the exporter. The one exception
+is a native POSITION recording stopped by a host timing fault with whole
+evidence: its metadata carries `recorded_until_fault`, and the exporter keeps
+only frames up to each arm's last SDK send receipt.
 
 Commands preserve `command_id`, `t_generated`, `t_submit`, `q_target`, `q_ref`,
 `qdot_ref`, `tau_ff`, `kp`, and `kd`. `q_target_available` explicitly distinguishes
@@ -173,7 +176,8 @@ Do not substitute the stock vendor jog or automatic calibration for this gate.
 
 The replay runs the pinned SDK's POSITION validator with independent state for the
 two arms. It records the encoded position after SDK limiting in `next_raw`, together
-with SDK send times and arm feedback. A send receipt does not prove actuator
+with SDK send times and every arm feedback frame with its robot timestamp; see
+`NEXT_TRAJECTORY_PREVIEW.md` for the export. A send receipt does not prove actuator
 application. POSITION exports omit velocity reference, feedforward and KP/KD,
 which this command does not carry. The export's `q_cmd` is the decoded wire reference.
 Full successful recordings can use the existing exporter after free-motion review.

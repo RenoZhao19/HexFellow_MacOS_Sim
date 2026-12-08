@@ -112,8 +112,9 @@ def test_fault_and_incomplete_recordings_cannot_leak_to_training(tmp_path):
     assert result['episodes'][0]['samples'] == 1
 
 
-def test_raw_evidence_is_exclusive_and_snapshots_are_copied(tmp_path):
-    log = EpisodeLog(tmp_path/'raw', JOINTS[1:], backend='simulation')
+@pytest.mark.parametrize('writer_process', [False, True])
+def test_raw_evidence_is_exclusive_and_snapshots_are_copied(tmp_path, writer_process):
+    log = EpisodeLog(tmp_path/'raw', JOINTS[1:], backend='simulation', writer_process=writer_process)
     target = np.zeros(14)
     log.command(0, mit(), 0., target)
     target[:] = 9
@@ -121,6 +122,56 @@ def test_raw_evidence_is_exclusive_and_snapshots_are_copied(tmp_path):
     assert list(read_events(tmp_path/'raw'))[0]['q_target'] == [0.]*14
     with pytest.raises(FileExistsError):
         EpisodeLog(tmp_path/'raw', JOINTS[1:], backend='simulation')
+
+
+def test_process_writer_exports_same_events_and_propagates_errors(tmp_path):
+    import json
+    import os
+    log = EpisodeLog(tmp_path/'raw', JOINTS[1:], backend='simulation', writer_process=True)
+    assert log.worker.pid != os.getpid()
+    for i in range(100):
+        log.command(i, mit(), i*.01)
+        log.applied(i, i*.01)
+        feedback(log, i*.01+.001, i)
+    log.close()
+    assert not log.worker.is_alive()
+    result = export_episode(tmp_path/'raw', tmp_path/'out', min_samples=1)
+    assert sum(e['samples'] for e in result['episodes']) >= 98
+    assert log.counts == {'command': 100, 'applied': 100, 'feedback': 200}
+    assert not log.dropped and not log.error
+
+    broken = EpisodeLog(tmp_path/'broken', JOINTS[1:], backend='hardware', writer_process=True)
+    broken.event('unsupported', value={1, 2})  # Picklable, but not JSON serializable.
+    assert broken._failed.wait(5)
+    with pytest.raises(RuntimeError, match='writer process failed'):
+        broken.event('command', command_id=2)
+    with pytest.raises(RuntimeError):
+        broken.close()
+    meta = json.loads((tmp_path/'broken/metadata.json').read_text())
+    assert meta['writer_error']
+    with pytest.raises(ValueError, match='Incomplete/dropped'):
+        export_episode(tmp_path/'broken', tmp_path/'bad_out')
+
+
+def test_process_writer_crash_cannot_silently_accept_more_rows(tmp_path):
+    log = EpisodeLog(tmp_path/'raw', JOINTS[1:], backend='hardware', writer_process=True)
+    log.worker.terminate()
+    log.worker.join(5)
+    with pytest.raises(RuntimeError, match='writer process failed'):
+        log.event('command', command_id=0)
+    with pytest.raises(RuntimeError):
+        log.close()
+    assert log.metadata['writer_error']
+
+
+def test_process_writer_detects_queue_feeder_dropped_rows(tmp_path):
+    log = EpisodeLog(tmp_path/'raw', JOINTS[1:], backend='hardware', writer_process=True)
+    # A multiprocessing feeder otherwise prints a pickle error and drops this
+    # record without notifying the producer. Never admit that file for training.
+    log.event('unsupported', callback=lambda: None)
+    with pytest.raises(RuntimeError, match='received 0 of 1 enqueued rows'):
+        log.close()
+    assert log.metadata['writer_error']
 
 
 def test_native_partial_sdk_receipts_are_per_arm_and_not_application(tmp_path):
@@ -201,3 +252,98 @@ def test_direct_simulation_never_solves_qp_and_exports_trainable_data(tmp_path, 
         assert np.array_equal(data['q_ref'], data['q_cmd'])
         assert not data['qdot_ref'].any()
         assert data['valid_mask'].all()
+
+
+def device_frames(log, side, lag, skip=()):
+    """Robot frames every 4 ms on its own clock, received after a varying delay."""
+    rng = np.random.default_rng(3)
+    for k in range(30):
+        jitter = 0. if k == 7 else rng.uniform(0., .003)
+        if k in skip:
+            continue
+        elapsed = k*.004
+        received = 100.005+elapsed+lag+jitter
+        stamp = 5000*10**9+k*4_000_000  # unrelated epoch
+        log.feedback(arm=side, sample_time=received, receive_time=received,
+                     device_time={'s': stamp//10**9, 'ns': stamp % 10**9},
+                     q=np.full(7, 2.*elapsed), qdot=np.full(7, 2.), tau_motor=np.full(7, 1.+elapsed))
+
+
+def position_commands(log, count=12):
+    for cid in range(count):
+        t = 100.+cid*.01
+        log.event('command', command_id=cid, t_generated=t, t_submit=t,
+                  q_target_available=True, q_target=[cid*.1]*14, q_ref=[cid*.1]*14)
+        for side in ('left', 'right'):
+            log.applied(cid, t+.001, arm=side, confirmed=False, wire_q_ref=[cid*.1]*7)
+
+
+@pytest.mark.parametrize('declared', [True, False])
+def test_hardware_frames_are_interpolated_on_the_robot_clock(tmp_path, declared):
+    metadata = {'controller_mode': 'native_position'}
+    if declared:
+        metadata['feedback_sampling'] = 'device_frames'
+    log = EpisodeLog(tmp_path/'raw', JOINTS[1:], backend='hardware', metadata=metadata)
+    position_commands(log)
+    lags = {'left': .001, 'right': .002}
+    for side, lag in lags.items():
+        device_frames(log, side, lag)
+    log.close()
+    quality = export_episode(tmp_path/'raw', tmp_path/'out', min_samples=1)
+    assert quality['time_basis'] == 'device_monotonic'
+    assert quality['invalid_rows'] == 0 and quality['rows'] == 12
+    assert quality['frames']['left']['count'] == 30
+    np.testing.assert_allclose(quality['frames']['left']['median_interval_ms'], 4.)
+    with np.load(tmp_path/'out/episode_0000.npz') as data:
+        grid = data['time_s']
+        np.testing.assert_allclose(np.diff(grid), .01)
+        for side, part in (('left', slice(0, 7)), ('right', slice(7, 14))):
+            # Receive jitter and the 4 ms/10 ms beat leave no trace: values follow
+            # the robot's own sample times, placed by the smallest receive delay.
+            elapsed = grid-100.005-lags[side]
+            np.testing.assert_allclose(data['q'][:, part], np.tile(2.*elapsed[:, None], 7), atol=1e-9)
+            np.testing.assert_allclose(data['tau_motor'][:, part], np.tile(1.+elapsed[:, None], 7), atol=1e-9)
+            np.testing.assert_allclose(data['qdot'][:, part], 2.)
+            np.testing.assert_array_equal(data['command_id_'+side], np.arange(12))
+            assert np.all(data['command_accept_time_'+side] <= grid)
+        np.testing.assert_allclose(data['q_cmd'][:, 0], np.arange(12)*.1)
+        assert not data['application_confirmed_left'].any()
+
+
+@pytest.mark.parametrize('faulted', [True, False])
+def test_position_fault_keeps_only_frames_before_the_last_send(tmp_path, faulted):
+    metadata = {'controller_mode': 'native_position', 'feedback_sampling': 'device_frames'}
+    log = EpisodeLog(tmp_path/'raw', JOINTS[1:], backend='hardware', metadata=metadata)
+    position_commands(log, 11)  # last send receipt at 100.101
+    device_frames(log, 'left', .001)
+    device_frames(log, 'right', .002)
+    # The gate may already have braked on the wire when the control loop logs the fault.
+    log.event('fault' if faulted else 'stop', time_s=100.119, reason='late' if faulted else None)
+    log.close()
+    quality = export_episode(tmp_path/'raw', tmp_path/'out', min_samples=1)
+    assert quality['episodes'] == [dict(path='episode_0000.npz', samples=9 if faulted else 11)]
+    with np.load(tmp_path/'out/episode_0000.npz') as data:
+        # No kept row reads a frame after the last send, not even through interpolation.
+        assert (data['time_s'][-1] < 100.095) == faulted
+        np.testing.assert_array_equal(data['command_id_left'], np.arange(len(data['time_s'])))
+
+
+def test_hardware_frame_gap_splits_and_declared_frames_need_device_stamps(tmp_path):
+    metadata = {'controller_mode': 'native_position', 'feedback_sampling': 'device_frames'}
+    log = EpisodeLog(tmp_path/'raw', JOINTS[1:], backend='hardware', metadata=metadata)
+    position_commands(log)
+    device_frames(log, 'left', .001, skip=range(10, 19))  # 40 ms without left frames
+    device_frames(log, 'right', .002)
+    log.close()
+    quality = export_episode(tmp_path/'raw', tmp_path/'out', min_samples=1)
+    assert len(quality['episodes']) == 2 and quality['invalid_rows'] == 4
+    with np.load(tmp_path/'out/episode_0000.npz') as first, np.load(tmp_path/'out/episode_0001.npz') as second:
+        assert first['time_s'][-1] < 100.006+9*.004 and second['time_s'][0] > 100.006+19*.004
+
+    log = EpisodeLog(tmp_path/'unstamped', JOINTS[1:], backend='hardware', metadata=metadata)
+    position_commands(log)
+    feedback(log, 100.01)
+    feedback(log, 100.02)
+    log.close()
+    with pytest.raises(ValueError, match='device timestamps'):
+        export_episode(tmp_path/'unstamped', tmp_path/'rejected', min_samples=1)
