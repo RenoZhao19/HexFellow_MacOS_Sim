@@ -33,3 +33,15 @@ def parse_arms(value):
 
 def joint_by_id(ids_by_side):
     return {motor: ROBOT_JOINTS[side][i] for side, ids in ids_by_side.items() for i, motor in enumerate(ids)}
+
+
+def reader_groups(arms, ports, ids):
+    """Arms sharing a serial port are read with one SYNC_READ; IDs must not collide."""
+    groups = {}
+    for side in arms:
+        groups.setdefault(ports[side], []).append(side)
+    for port, sides in groups.items():
+        motors = [i for side in sides for i in ids[side]]
+        if len(motors) != len(set(motors)):
+            raise ValueError(f'Leader arms on {port} share servo IDs; give each arm its own IDs')
+    return groups

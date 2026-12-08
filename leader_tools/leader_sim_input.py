@@ -19,7 +19,7 @@ from hexfellow_deploy.robot.kinematics import Kinematics
 from hexfellow_deploy.robot.assembly import load_assembly
 from hexfellow_deploy.interfaces.contract import Action
 from hexfellow_deploy.robot.joints import JOINTS
-from arms import ROBOT_JOINTS, SIDES, parse_arms
+from arms import ROBOT_JOINTS, SIDES, parse_arms, reader_groups
 from preview_leader import load_mapping, ContinuousEncoderMapping, positions
 from read_leader import Reader
 
@@ -108,18 +108,6 @@ class TargetMapper:
             rotation_deg=float(np.degrees((Rotation.from_quat(action[s]['quaternion_xyzw']).inv()*
                 Rotation.from_quat(actual[s]['quaternion_xyzw'])).magnitude())))
             for s in SIDES}
-
-
-def reader_groups(arms, ports, ids):
-    """Arms sharing a serial port are read with one SYNC_READ; IDs must not collide."""
-    groups = {}
-    for side in arms:
-        groups.setdefault(ports[side], []).append(side)
-    for port, sides in groups.items():
-        motors = [i for side in sides for i in ids[side]]
-        if len(motors) != len(set(motors)):
-            raise ValueError(f'Leader arms on {port} share servo IDs; give each arm its own IDs')
-    return groups
 
 
 class LeaderSimInput(DABaseInterface):

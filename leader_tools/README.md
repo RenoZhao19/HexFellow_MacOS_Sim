@@ -89,6 +89,28 @@ as `LJ4 +12`, `RJ2 -7` and so on. Position gains from `position_gains.yaml` and
 `--no-gravity-compensation` apply to each followed arm. The arm that is not followed
 stays at its startup pose, as the right arm does in a left-only session.
 
+### Following with the real robot arms
+
+`teleop` drives the real HexFellow arms from the leader in the SDK's native POSITION
+mode. Without `--execute` it is a read-only shadow: it prints leader-minus-robot
+joint offsets and sends nothing to the robot.
+
+```bash
+# Read-only shadow of both arms.
+bash scripts/leader.sh teleop --arms both --left-url <left> --right-url <right> \
+    --robot-mapping <model-to-SDK mapping.json>
+# Motion: left J7 only, within 0.020 rad. Whole arms need a locally verified mapping.
+bash scripts/leader.sh teleop --pilot --execute --left-url <left> \
+    --robot-mapping <mapping.json> \
+    --confirm-zero-checked --confirm-workspace-clear --confirm-estop-ready
+```
+
+Enter arms following, Space holds, Q stops and releases, Esc or Ctrl-C brakes at
+once. This path records nothing for NEXT. Read
+[`docs/LEADER_HARDWARE_TELEOP.md`](../docs/LEADER_HARDWARE_TELEOP.md) for the
+limits, the commissioning order and the second-operator requirement before any
+`--execute` run.
+
 ### Physical left-arm reference example
 
 ![Physical left leader arm in its hanging reference pose](docs/left_reference_pose.png)
@@ -244,7 +266,7 @@ bash scripts/leader.sh simulate --replay path/to/reader.jsonl
 The controller accepts `joint_target` requests only when `leader_joint_control` is
 explicitly enabled and the backend is simulation. Requests have a lease of at most
 250 ms; expired input transitions to HOLD. This input path does not authorize
-physical Hexfellow execution.
+physical Hexfellow execution; the separate `teleop` command above does not use it.
 
 Mechanical design:
 [Hexfellow Teleop Leader Arm Design](https://github.com/RenoZhao19/Hexfellow-Teleop-Leader-Arm-Design).
