@@ -1,0 +1,123 @@
+{
+ "protocol": "cv",
+ "configs": [
+  [
+   "joint",
+   false
+  ],
+  [
+   "separate",
+   false
+  ],
+  [
+   "joint_wide",
+   false
+  ],
+  [
+   "joint",
+   true
+  ],
+  [
+   "separate",
+   true
+  ],
+  [
+   "joint_wide",
+   true
+  ]
+ ],
+ "folds": [
+  [
+   [
+    8,
+    9
+   ],
+   [
+    6,
+    7
+   ]
+  ],
+  [
+   [
+    0,
+    1
+   ],
+   [
+    8,
+    9
+   ]
+  ],
+  [
+   [
+    2,
+    3
+   ],
+   [
+    0,
+    1
+   ]
+  ],
+  [
+   [
+    4,
+    5
+   ],
+   [
+    2,
+    3
+   ]
+  ],
+  [
+   [
+    6,
+    7
+   ],
+   [
+    4,
+    5
+   ]
+  ]
+ ],
+ "seeds": [
+  1206,
+  1207,
+  1208
+ ],
+ "epochs": 80,
+ "warmup": 10,
+ "patience": 20,
+ "batch": 128,
+ "stride": 3,
+ "lr": 0.001,
+ "wide_hidden": 184,
+ "pulse_nm": [
+  2.0,
+  2.0,
+  2.0,
+  2.0,
+  0.2,
+  0.2,
+  0.2,
+  2.0,
+  2.0,
+  2.0,
+  2.0,
+  0.2,
+  0.2,
+  0.2
+ ],
+ "device": "mps",
+ "script_sha256": "a43042b2c07e288dbf90d600b6d5ff62f9b7cf185566da9e88da002a08a6a5e1",
+ "data": {
+  "000": "4bd075e28388d77dbe7cf09a2c3e52fd9a90f9623512f168562ef9f554ded749",
+  "001": "c782be812fbc45cbd29475ed8a256e599d5b8f9e78b76e907ed670017aaa3997",
+  "002": "421adb0689c2b41a1f568d02963bcb3b7cc47d02ee09b39787c8e093c349cd34",
+  "003": "7bf956ca36553543005cb7fa121f56f6b5d430d9d3f50d46c3cdb69a160fb6e8",
+  "004": "f977faaf671ee56ae34efc646b5d1ed691102037941306299440b58d291552aa",
+  "005": "b5ac627104b9e0ec69a579836dbf4409be06c448eaa176c5210b314de833d6d2",
+  "006": "b159de39ee3a014a39db454bce509fc75b423e634c0e2606e7e43b451460a1b1",
+  "007": "3313848a8ceb5d0b698540d55c674217c78e52ee9fca7f90b7e7adb473debeba",
+  "008": "365148c17138f48a7f089ac6a833672e207d51374e674b3c7307d2c775913bbb",
+  "009": "aae4b2a25d7d8e1b3e2abe285e99839e3cdeebdc84384ad06dcdf5d80098a1f8"
+ }
+}
