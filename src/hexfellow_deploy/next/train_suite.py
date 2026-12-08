@@ -90,6 +90,13 @@ def load_split(source, role, names=None, history=50, dt=0.01,
 
 def validate_split_separation(train_source, val_source, train_records, val_records):
     train_info, val_info = manifest_info(train_source), manifest_info(val_source)
+    # Keep hardware recording identity checks when retesting the older model.
+    raw_train = {r['events_sha256'] for r in train_info.get('source_recordings', [])
+                 if r.get('events_sha256')}
+    raw_val = {r['events_sha256'] for r in val_info.get('source_recordings', [])
+               if r.get('events_sha256')}
+    if raw_train & raw_val:
+        raise ValueError('Training and validation share a raw recording, possibly exported differently.')
     if (train_info.get("seed") is not None
             and train_info.get("seed") == val_info.get("seed")):
         raise ValueError("Use different collection seeds for training and validation; "

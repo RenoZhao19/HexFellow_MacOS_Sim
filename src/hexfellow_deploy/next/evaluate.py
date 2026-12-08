@@ -27,6 +27,10 @@ ROOT = Path(__file__).resolve().parents[3]
 def read_episode(path, names, dt, feature_order=FEATURE_ORDER):
     """Read aligned rows; fail on gaps instead of making windows across them."""
     with np.load(path, allow_pickle=False) as data:
+        if 'valid_mask' in data and (data['valid_mask'].shape != data['time_s'].shape or not data['valid_mask'].all()):
+            raise ValueError('Invalid recording rows; export split valid episodes before training')
+        if 'q_ref' in data and not np.array_equal(data['q_ref'], data['q_cmd']):
+            raise ValueError('q_cmd must equal the recorded MIT q_ref')
         if data["joint_names"].astype(str).tolist() != names:
             raise ValueError(f"Joint names/order differ: {path}")
         t = np.asarray(data["time_s"], dtype=np.float64)
@@ -71,6 +75,21 @@ def collect_paths(source):
         check_audit(source.parent.parent / "summary.json")
         return [source.resolve()], {"accepted_episodes": 1, "rejected_episodes": []}
     manifest = json.loads(manifest_path.read_text())
+    if manifest.get('kind') == 'next_aligned_suite':
+        if not manifest.get('completed') or not manifest.get('free_motion_reviewed'):
+            raise ValueError('Aligned suite has not passed free-motion admission')
+        quality = json.loads((manifest_path.parent/manifest['quality_path']).read_text())
+        meta = quality['metadata']
+        if (not meta.get('closed') or meta.get('dropped_rows')
+                or meta.get('writer_error') or meta.get('feedback_capture_error')):
+            raise ValueError('Incomplete aligned recording')
+        root = manifest_path.parent.resolve()
+        accepted = {(root/row['path']).resolve() for row in quality['episodes']}
+        paths = [(manifest_path.parent/row['data_path']).resolve() for row in manifest['episodes'] if row['accepted']]
+        if (not paths or len(set(paths)) != len(paths)
+                or any(p not in accepted or not p.is_relative_to(root) for p in paths)):
+            raise ValueError('Invalid aligned episode manifest')
+        return paths, dict(accepted_episodes=len(paths), rejected_episodes=[])
     if manifest.get("kind") != "next_free_motion_test_suite" or not manifest.get("completed"):
         raise ValueError("Expected a completed NEXT test-suite manifest.")
     paths, rejected = [], []
