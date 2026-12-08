@@ -5,6 +5,7 @@ sequence are those of the POSITION replay; no NEXT evidence is recorded.
 """
 
 from contextlib import ExitStack
+import copy
 from dataclasses import asdict
 import math
 import time
@@ -159,6 +160,11 @@ def stream(arms, mapping, source, config, command_type, *, clock=time.monotonic,
     alignment tolerance of the reference; the reference then closes the
     remaining offset at the shaper's limits. A fault never rearms: it brakes
     and ends the session.
+
+    A feedback-driven source may implement ``on_session_start(acquired, mapping)``
+    and ``on_feedback(frames, *, now, reference, state)``. These hooks receive
+    detached snapshots and must only enqueue work, never block the control loop.
+    They do not replace any feedback, target, lease or wire validation.
     """
     settings = getattr(config, 'settings', None) or ShaperSettings()
     tolerance = align_tolerance(config)
@@ -167,6 +173,7 @@ def stream(arms, mapping, source, config, command_type, *, clock=time.monotonic,
     poll = getattr(config, 'poll', lambda: ())
     report = getattr(config, 'report', lambda status: None)
     max_seconds = getattr(config, 'max_seconds', None)
+    on_feedback = getattr(source, 'on_feedback', None)
     pilot = bool(getattr(config, 'pilot', False))
     sides = [arm['side'] for arm in arms]
     started, transitions = [], []
@@ -212,6 +219,9 @@ def stream(arms, mapping, source, config, command_type, *, clock=time.monotonic,
             shapers[side] = ReferenceShaper(q, low, high, settings, follow)
             reference[PARTS[side]] = q
         active = np.concatenate([np.arange(14)[PARTS[side]][shapers[side].follow] for side in sides])
+        on_session_start = getattr(source, 'on_session_start', None)
+        if on_session_start is not None:
+            on_session_start(copy.deepcopy(acquired), mapping)
         for arm in arms:
             # Control only: no send receipt is written as evidence.
             arm['gate'].record_from_index = math.inf
@@ -219,6 +229,7 @@ def stream(arms, mapping, source, config, command_type, *, clock=time.monotonic,
 
         def feedback():
             expiry = np.inf
+            frames = {}
             for arm in arms:
                 side = arm['side']
                 row, q, v = read_arm(arm, mapping, now=clock, max_speed=measured_speed)
@@ -234,7 +245,9 @@ def stream(arms, mapping, source, config, command_type, *, clock=time.monotonic,
                                                   f'({tracking[side]:.3f} rad)')
                 measured[side], speed[side] = q, v
                 expiry = min(expiry, row['received']+FEEDBACK_TTL_S)
-            return expiry
+                if on_feedback is not None:
+                    frames[side] = dict(row=copy.deepcopy(row), q=q.copy(), qdot=v.copy())
+            return expiry, frames
 
         monitor = TargetMonitor(source, sides, clock)
         state, reason = 'hold', 'waiting to be armed'
@@ -261,13 +274,15 @@ def stream(arms, mapping, source, config, command_type, *, clock=time.monotonic,
                 due = max(submitted+PERIOD_S, max(receipts.values())+MIN_FRAME_INTERVAL_S)
             wait_for_position_tick(due, cancelled=cancelled, clock=clock, sleep=sleep)
             now = clock()
-            expiry = feedback()
+            expiry, frames = feedback()
             dt = now-last if sequence else PERIOD_S
             last = now
             if sequence:
                 stats['max_tick_interval_ms'] = max(stats['max_tick_interval_ms'], dt*1000)
 
             events = set(poll())
+            if on_feedback is not None:
+                on_feedback(frames, now=clock(), reference=reference.copy(), state=state)
             target, problem, source_failed = monitor.read()
             if state != 'finishing':
                 if source_failed:
@@ -342,11 +357,21 @@ def stream(arms, mapping, source, config, command_type, *, clock=time.monotonic,
 
 
 def shadow(arms, mapping, source, config, *, clock=time.monotonic, sleep=time.sleep):
-    """Compare the source with the measured arms. Takes no ownership; sends nothing."""
+    """Compare the source with the measured arms. Takes no ownership; sends nothing.
+
+    ``observe_motion=True`` admits healthy moving feedback instead of applying
+    the stationary start check. Optional feedback hooks get ``reference=None``:
+    this observer has neither commanded nor witnessed a POSITION reference.
+    """
     cancelled = getattr(config, 'cancelled', lambda: False)
     poll = getattr(config, 'poll', lambda: ())
     report = getattr(config, 'report', lambda status: None)
     max_seconds = getattr(config, 'max_seconds', None)
+    observe_motion = bool(getattr(config, 'observe_motion', False))
+    period = getattr(config, 'shadow_period_s', SHADOW_PERIOD_S)
+    if not np.isfinite(period) or not PERIOD_S <= period <= 1.:
+        raise ValueError('shadow_period_s must be within [0.01, 1] seconds')
+    on_feedback = getattr(source, 'on_feedback', None)
     sides = [arm['side'] for arm in arms]
     tolerance = align_tolerance(config)
     monitor = TargetMonitor(source, sides, clock)
@@ -362,14 +387,34 @@ def shadow(arms, mapping, source, config, *, clock=time.monotonic, sleep=time.sl
             break
         measured = np.full(14, np.nan)
         problem = None
+        frames = {}
         try:
-            for side, state in check_start(arms, mapping, clock=clock).items():
+            if observe_motion:
+                states = {}
+                for arm in arms:
+                    row, q, v = read_arm(arm, mapping, now=clock)
+                    states[arm['side']] = dict(row=row, q=q, qdot=v)
+            else:
+                states = check_start(arms, mapping, clock=clock)
+            for side, state in states.items():
                 measured[PARTS[side]] = state['q']
                 robot[side] = dict(model_q_deg=np.rad2deg(state['q']).tolist(),
                                    calibrated=state['row']['calibrated'],
                                    session_holder=state['row']['session_holder'])
+                if on_feedback is not None:
+                    row = state['row']
+                    v = state.get('qdot')
+                    if v is None:
+                        v = mapping.arm_state(side, row['pos'], row['vel'])[1]
+                    frames[side] = dict(row=copy.deepcopy(row), q=state['q'].copy(), qdot=v.copy())
         except HardwareSafetyError as error:
             problem = str(error)
+        if problem is None and on_feedback is not None:
+            try:
+                on_feedback(frames, now=clock(), reference=None, state='shadow')
+            except Exception as error:
+                failure = f'{type(error).__name__}: {error}'
+                break
         target, leader_problem, source_failed = monitor.read()
         if source_failed:
             failure = f'Leader source failed: {leader_problem}'
@@ -386,7 +431,7 @@ def shadow(arms, mapping, source, config, *, clock=time.monotonic, sleep=time.sl
         report(dict(state='shadow', reason=problem or ('aligned' if aligned else 'not aligned'),
                     elapsed_s=now-start, offsets_rad=offsets, tolerance_rad=tolerance, tracking_error_rad={},
                     limited=[], leashed=[], leader_age_s=monitor.age_s))
-        sleep(SHADOW_PERIOD_S)
+        sleep(period)
     return dict(completed=failure is None, failure=failure, mode='read_only', arms=sides, samples=samples,
                 aligned_samples=aligned_samples, problems=problems, robot=robot,
                 max_offset_deg=np.rad2deg(worst[index]).tolist(), duration_s=clock()-start)
@@ -400,6 +445,10 @@ def run_stream_hardware(config, source):
         raise HardwareSafetyError('Pilot is limited to left J7')
     sdk, command_type, robot_type = _load_vendor_sdk()
     mapping = RobotMapping.load(config.mapping)
+    expected_mapping_sha256 = getattr(config, 'expected_mapping_sha256', None)
+    if expected_mapping_sha256 is not None and mapping.sha256 != expected_mapping_sha256:
+        raise HardwareSafetyError('Robot mapping changed since source initialization; '
+                                  'restart using one reviewed mapping revision')
     if config.execute and not all((config.confirm_zero_checked, config.confirm_workspace_clear,
                                    config.confirm_estop_ready)):
         raise HardwareSafetyError('On-site motion confirmations are required')
