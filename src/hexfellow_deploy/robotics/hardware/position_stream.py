@@ -20,7 +20,8 @@ from .direct_quest import gated_api_type
 from .hexfellow_endpoint import TelemetryTap
 from .next_position import (COMMAND_TTL_S, FEEDBACK_TTL_S, MEASURED_SPEED_FACTOR, MEASURED_SPEED_RAD_S,
                             MIN_FRAME_INTERVAL_S, PARTS, PILOT_TRAVEL_RAD,
-                            POSITION_SCHEDULING, SEND_RECEIPT_TIMEOUT_S, HostTimingFault, PositionGate,
+                            POSITION_SCHEDULING, SEND_RECEIPT_TIMEOUT_S, TRACKING_LIMIT_CEILING_RAD,
+                            HostTimingFault, PositionGate,
                             install_position_validator, read_arm, sdk_positions, wait_for_position_send,
                             wait_for_position_tick)
 from .reference_shaper import ReferenceShaper, ShaperSettings
@@ -151,21 +152,15 @@ def _brake_and_release(started, command_type, *, clock, sleep):
     return errors
 
 
-# Ceilings for ``config.tracking_error_rad``, the fault limit per joint (J1-J7) a
-# session may ask for in place of 0.050 rad. They are the replay's: the firmware
-# tracks as error = torque/Kp + lag*speed, and the wrist needs no more than 0.050.
-# Here the reference never leaves the measured joint by more than the shaper's
-# leash, so the limit does not set the torque a blocked joint reaches. What it
-# bounds is how far the joint moves between a feedback frame and the reference
-# computed from it: a hand that overpowers the servo drags the reference 0.040 rad
-# behind, and at 0.44-0.46 rad/s the 22 ms or so in between used up the 0.010 rad
-# left (2026-12-09, two sessions ended that way).
-TRACKING_LIMIT_CEILING_RAD = (.090, .090, .075, .075, MAX_FOLLOWING_ERROR_RAD, MAX_FOLLOWING_ERROR_RAD,
-                              MAX_FOLLOWING_ERROR_RAD)
-
-
 def tracking_limits(config):
-    """Tracking-error fault limit of each joint, rad; 0.050 unless the session raises it."""
+    """Tracking-error fault limit of each joint, rad; 0.050 unless the session raises it.
+
+    ``config.tracking_error_rad`` may ask for more, up to the replay's ceilings.
+    Here the reference never leaves the measured joint by more than the shaper's
+    leash, so the limit does not set the torque a blocked joint reaches. It bounds
+    how far a joint a hand moves gets ahead of the reference: the leash, the joint's
+    travel during the feedback delay (about 22 ms) and what the step cap loses.
+    """
     limits = getattr(config, 'tracking_error_rad', None)
     if limits is None:
         return np.full(7, MAX_FOLLOWING_ERROR_RAD)
