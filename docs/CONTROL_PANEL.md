@@ -44,6 +44,25 @@ the arm is owned, moving, uncalibrated or stopped. Support the arm until the pag
 says it is locked again. If the page says the brake is not confirmed, do not let go;
 use the E-stop.
 
+**Calibrate left/right arm** is for an arm that reads *Not calibrated*. The vendor SDK
+sends `calibrate` by itself whenever it holds such an arm, which is how running the
+vendor's `arm_release.py` used to clear this. Every session here blocks that, except this
+one, which the operator starts for one arm (`arm_calibration.py`). It takes control,
+lets the SDK's `calibrate` through for at most 5 s, sends no motor target but BRAKE, and
+releases the arm. An arm that is already calibrated is refused before control is taken.
+The vendor does not document whether the command moves the arm or changes its zero, so
+support the arm. The session stops if any joint reading changes by more than 0.02 rad;
+check the mechanical zero then. It has run only against a simulated controller so far.
+
+**Clear left/right arm timeout** is for an arm whose check reads *Communication timeout*:
+the controller stops an arm by itself when commands stop arriving (parking stop category
+5). The vendor SDK clears that and takes control again; every session here blocks both.
+This one (`arm_clear_stop.py`), started by the operator for one arm, sends a single
+`clear_parking_stop` without taking control, and no motor target. It refuses any other
+stop, the E-stop included, and an arm that is owned, moving or faulty, and it reports
+whether the stop cleared and how far the arm moved. Nothing resumes: run **Check** again
+and start over. It has run only against a simulated controller so far.
+
 ## Trajectory
 
 The recording page described in [NEXT_TRAJECTORY_PREVIEW.md](NEXT_TRAJECTORY_PREVIEW.md).

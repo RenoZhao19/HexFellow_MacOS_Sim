@@ -69,7 +69,33 @@ leases were 45, 40, 30 and 20 ms; stalls of 20-45 ms measured on the collection
 computer aborted recordings although the arm only holds its last target while
 the host is late and every frame and send time is still recorded. A longer
 stall still brakes. Motor health, tracking error, position/speed limits,
-session ownership and emergency-stop protections remain enforced unchanged.
+session ownership and emergency-stop protections remain enforced.
+
+A plan may reach 0.70 rad/s (0.45 before 2026-12-07). A run brakes at a measured
+0.6 rad/s, or 1.2 times its own planned peak if higher. These are host limits. The
+0.05 rad tracking-error limit is unchanged, and it is what bounds J1 and J2: in the
+recorded replays the error is torque/kp plus 0.043 s times the speed on J1-J4.
+
+Both limits can be raised for one panel session, for the graded tracking test in
+`runs/tracking_test_20261209/`:
+
+```bash
+bash scripts/panel.sh --output runs/tracking_test_20261209_preview \
+  --recordings runs/tracking_test_20261209_hardware \
+  --replay-plan-speed 1.0 --replay-tracking-limit 0.085 0.085 0.070 0.070 0.050 0.050 0.050
+```
+
+`--replay-plan-speed` goes up to 1.0 rad/s, where a 100 Hz plan still stays below the
+SDK validator's 0.015 rad step on J1-J4. `--replay-tracking-limit` sets the limit of
+each joint J1-J7, the same on both arms, up to 0.090 rad on J1/J2 and 0.075 on J3/J4.
+The wrist stays at 0.050: it needs about 0.021 rad at 1 rad/s. A raised tracking limit
+also raises the torque a blocked joint reaches before the host brakes, by Kp times the
+increase (312 Nm/rad on J1/J2, 249 on J3/J4): 0.085 rad is about 27 Nm on J1/J2 against
+16 Nm at 0.050. The terminal prints the limits in force at launch, and every run records
+them in `result.json` and the raw log's metadata. The start-pose check, alignment and
+recording use the same limits; the pilot refuses raised ones. Without the options nothing
+changes.
+
 An expired command cannot be reauthorized by a late control tick. Raw command
 events distinguish nominal plan time from actual generation/submission times.
 The page reports planned and actual recording durations.
@@ -124,6 +150,17 @@ before using the corresponding approach and recording targets.
 Add `--preserve-tool-axes` with `--flip-j5` to mirror the J6 and J7 reference
 angles. The resulting forward tool direction and undirected jaw opening axis
 follow the original plan, and the two jaw sides are exchanged by the tool roll.
+
+Do not use `--flip-j5` here for single-joint sweeps: a J5 sweep shifted by a half-turn
+leaves its joint limits. Generate them with `collect_next_joint_sweeps.py --flip-j5`,
+which plans about the flipped posture, and preview with `--planned` alone. `--spec`
+sets a range and speed per sweep, for bounds that the simulator does not know (SDK
+joint limits, tracking error on the robot).
+
+For motions of several joints at once, `scripts/collect_next_plans.py --plans <plans.json>
+--output <new folder>` simulates point-to-point plans given as a file and writes a
+collection with the same plan format. Preview it with `--planned` alone. Its plans must
+end at their starting posture, so consecutive episodes need no alignment in between.
 
 ## Current direct-joint plans
 

@@ -178,7 +178,9 @@ def test_left_and_right_must_differ(panel, monkeypatch):
         panel.submit(dict(action='check', interface='en7', endpoints=dict(left=one, right=one)))
 
 
-@pytest.mark.parametrize('body', [dict(action='zero', side='left'), dict(action='home', pose='mechanical'), TELEOP])
+@pytest.mark.parametrize('body', [dict(action='zero', side='left'), dict(action='calibrate', side='left'),
+                                  dict(action='clear-stop', side='left'),
+                                  dict(action='home', pose='mechanical'), TELEOP])
 def test_motion_needs_confirmation_and_a_connection(panel, body):
     with pytest.raises(ValueError, match='Connection'):
         panel.submit(dict(body, confirmed=True))
@@ -197,9 +199,9 @@ def test_one_activity_at_a_time_and_stop_is_never_refused(panel):
     assert child.command[child.command.index('--url')+1] == 'ws://right'
     for body in (TELEOP, dict(action='home', pose='mechanical', confirmed=True), dict(action='scan', interface='en7'),
                  dict(action='zero', side='left', confirmed=True)):
-        with pytest.raises(ValueError, match='Zero check is running'):
+        with pytest.raises(ValueError, match='Arm check is running'):
             panel.submit(body)
-    with pytest.raises(ValueError, match='Zero check is running'):
+    with pytest.raises(ValueError, match='Arm check is running'):
         panel.record('check', 0, False)
     panel.submit(dict(action='stop'))
     assert child.sent == ['stop']
@@ -229,6 +231,49 @@ def test_zero_check_tells_locked_refused_and_lost_apart(panel):
     assert during['phase'] == 'unconfirmed' and after['phase'] == 'lost'
     # A crash without any event must not look like a locked arm.
     assert run()[1]['phase'] == 'lost'
+
+
+def test_calibration_runs_on_request_and_updates_the_check(panel):
+    connect(panel)
+    panel.connection.state['checks'] = {side: dict(device=dict(ok=True, calibrated=False)) for side in ('left', 'right')}
+    with pytest.raises(ValueError, match='left or the right'):
+        panel.submit(dict(action='calibrate', side='both', confirmed=True))
+    panel.submit(dict(action='calibrate', side='left', confirmed=True))
+    child = FakeChild.last
+    assert 'calibrate' in child.command and 'release' not in child.command and 'ws://left' in child.command
+    with pytest.raises(ValueError, match='Arm check is running'):
+        panel.submit(dict(action='zero', side='left', confirmed=True))
+    for event in (dict(event='active'), dict(event='calibrated', max_change_rad=.001), dict(event='stopped', error=None)):
+        child.on_event(event)
+    child.exit()
+    state = panel.status()
+    assert (state['zero']['phase'], state['zero']['task'], state['zero']['max_change_rad']) == ('stopped', 'calibrate', .001)
+    assert [state['connection']['checks'][side]['device']['calibrated'] for side in ('left', 'right')] == [True, False]
+    # The next release starts from a clean state.
+    panel.submit(dict(action='zero', side='left', confirmed=True))
+    assert 'release' in FakeChild.last.command and 'max_change_rad' not in panel.zero.status()
+
+
+def test_clearing_a_timeout_updates_only_that_arm(panel):
+    connect(panel)
+    stop = dict(reason='API communication timeout', category=5, is_remotely_clearable=True)
+    def run(*events):
+        panel.connection.state['checks'] = {side: dict(device=dict(ok=True, parking_stop=stop)) for side in ('left', 'right')}
+        panel.submit(dict(action='clear-stop', side='left', confirmed=True))
+        for event, details in events:
+            FakeChild.last.on_event(dict(event=event, **details))
+        FakeChild.last.exit()
+        state = panel.status()
+        return state['zero'], [state['connection']['checks'][side]['device']['parking_stop'] for side in ('left', 'right')]
+    zero, stops = run(('clearing', {}), ('cleared', dict(max_change_rad=.001)), ('done', dict(error=None, sent=True)))
+    assert 'clear-stop' in FakeChild.last.command and 'ws://left' in FakeChild.last.command
+    assert (zero['phase'], zero['error'], stops) == ('cleared', None, [None, stop])
+    zero, stops = run(('fault', dict(error='category 0')), ('done', dict(error='category 0', sent=False)))
+    assert (zero['phase'], zero['error'], stops) == ('refused', 'category 0', [stop, stop])
+    zero, _ = run(('clearing', {}), ('fault', dict(error='Still stopped')), ('done', dict(error='Still stopped', sent=True)))
+    assert zero['phase'] == 'not_cleared'
+    zero, _ = run(('clearing', {}))  # a crash
+    assert (zero['phase'], zero['error']) == ('not_cleared', 'last words')
 
 
 def test_teleop_command_and_result(panel, tmp_path):
@@ -496,6 +541,7 @@ def test_a_lost_reader_never_raises_into_the_brake_sequence():
     assert json.loads(stream.getvalue()) == dict(event='sample', position_rad=[0., 0.])
 
 
-def test_release_needs_the_support_confirmation():
+@pytest.mark.parametrize('command', ['release', 'calibrate', 'clear-stop'])
+def test_live_commands_need_the_support_confirmation(command):
     with pytest.raises(SystemExit):
-        arm_checks.main(['release', '--side', 'left', '--url', 'ws://left'])
+        arm_checks.main([command, '--side', 'left', '--url', 'ws://left'])

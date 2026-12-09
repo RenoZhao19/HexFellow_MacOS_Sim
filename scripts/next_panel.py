@@ -3,7 +3,7 @@ which can record NEXT takes of its own.
 
 Pages are served on 127.0.0.1. One hardware activity runs at a time. Trajectory
 recording and returning to the zero pose run in this process, as before. Endpoint
-checks, the zero-torque arm check and teleoperation run in processes of their own,
+checks, the arm release, calibration and timeout clearing, and teleoperation run in processes of their own,
 which stop the robot when this one goes away.
 """
 from collections import deque
@@ -38,7 +38,7 @@ DEFAULT_PORTS = {'right': 8439, 'left': 9439, 'lift': 8439}
 SERVICE = '_hexfellow._tcp'
 # Live control (a limp arm or a following robot) needs an open panel page.
 OPERATOR_TIMEOUT_S = 3.
-ACTIVITIES = {'connection': 'Connection check', 'zero': 'Zero check', 'trajectory': 'Trajectory', 'home': 'Return to zero',
+ACTIVITIES = {'connection': 'Connection check', 'zero': 'Arm check', 'trajectory': 'Trajectory', 'home': 'Return to zero',
               'teleop': 'Teleop', 'export': 'Export'}
 
 
@@ -381,6 +381,14 @@ class Connection:
         save_settings(self.path, self.settings)
         self.on_confirm(self.urls)
 
+    def update_device(self, side, **values):
+        """Keep the last check's row current; everything that moves checks again by itself."""
+        with self.lock:
+            row = self.state['checks'].get(side)
+            if row and row.get('device'):
+                self.state['checks'] = dict(self.state['checks'], **{
+                    side: dict(row, device=dict(row['device'], **values))})
+
     def choose_leader(self, port):
         if not re.fullmatch(r'/dev/(cu|tty)[\w.-]+', str(port)):
             raise ValueError('Invalid leader serial port')
@@ -389,12 +397,13 @@ class Connection:
 
 
 class ZeroCheck:
-    """One limp arm at a time, for comparing its straight pose with seven zero angles."""
+    """One arm at a time: limp, for comparing its straight pose with seven zero angles, calibrating,
+    or clearing a communication timeout."""
 
-    def __init__(self, present):
-        self.present = present
+    def __init__(self, present, update_device):
+        self.present, self.update_device = present, update_device
         self.child = None
-        self.state = dict(phase='idle', side=None, position_rad=None, error=None)
+        self.state = dict(phase='idle', task=None, side=None, position_rad=None, error=None)
         self.lock = threading.Lock()
 
     def busy(self):
@@ -404,10 +413,10 @@ class ZeroCheck:
         with self.lock:
             return dict(self.state)
 
-    def start(self, side, url):
+    def start(self, task, side, url):
         with self.lock:
-            self.state = dict(phase='connecting', side=side, position_rad=None, error=None)
-        self.child = Child([sys.executable, '-m', 'hexfellow_deploy.robotics.hardware.arm_checks', 'release',
+            self.state = dict(phase='connecting', task=task, side=side, position_rad=None, error=None)
+        self.child = Child([sys.executable, '-m', 'hexfellow_deploy.robotics.hardware.arm_checks', task,
                             '--side', side, '--url', url, '--confirm-supported'],
                            self.received, self.exited, self.present)
 
@@ -420,6 +429,14 @@ class ZeroCheck:
                     self.state['phase'] = 'active'
             elif kind in ('initializing', 'active', 'stopping', 'stopped', 'unconfirmed'):
                 self.state['phase'] = kind
+            elif kind == 'calibrated':
+                self.state['max_change_rad'] = event['max_change_rad']
+                self.update_device(self.state['side'], calibrated=True)
+            elif kind in ('clearing', 'cleared'):
+                self.state['phase'] = kind
+                if kind == 'cleared':
+                    self.state['max_change_rad'] = event['max_change_rad']
+                    self.update_device(self.state['side'], parking_stop=None)
             elif kind == 'done':
                 self.state['done'] = event
             if event.get('error'):
@@ -428,7 +445,12 @@ class ZeroCheck:
     def exited(self, child):
         with self.lock:
             done = self.state.get('done')
-            if self.state['phase'] == 'stopped':
+            if self.state['phase'] in ('stopped', 'cleared'):
+                return
+            if self.state['task'] == 'clear-stop':
+                # The arm was never taken, so there is no brake to confirm.
+                self.state['phase'] = 'refused' if done is not None and not done['sent'] else 'not_cleared'
+                self.state['error'] = self.state['error'] or ' '.join(list(child.log)[-2:])
                 return
             # Nothing was acquired, so the arm never left its own position hold.
             if done is not None and not done['acquired']:
@@ -663,7 +685,7 @@ class Panel:
         plant = next((Path(row['data_path']).parent/'plant.mjb' for row in entries), None)
         self.poses = zero_poses(args.mapping)
         self.home = Home(args, plant, self.poses)
-        self.zero = ZeroCheck(self.present)
+        self.zero = ZeroCheck(self.present, self.connection.update_device)
         self.takes = Takes(ROOT/'runs/next_teleop')
         self.teleop = Teleop(args, self.present, self.takes)
 
@@ -745,16 +767,16 @@ class Panel:
                 if body.get('confirmed') is not True:
                     raise ValueError('Operator confirmation is required')
                 self.takes.export(body.get('take'), body.get('split'))
-            elif action in ('zero', 'home', 'teleop'):
+            elif action in ('zero', 'calibrate', 'clear-stop', 'home', 'teleop'):
                 if body.get('confirmed') is not True:
                     raise ValueError('Operator confirmation is required')
                 # A page must be open before anything that depends on it moves.
                 self.seen = time.monotonic()
-                if action == 'zero':
+                if action in ('zero', 'calibrate', 'clear-stop'):
                     side = body.get('side')
                     if side not in ('left', 'right'):
                         raise ValueError('Select the left or the right arm')
-                    self.zero.start(side, self.require_connection()[side])
+                    self.zero.start('release' if action == 'zero' else action, side, self.require_connection()[side])
                 elif action == 'home':
                     self.require_connection('lift')
                     if self.home.plant is None:
@@ -773,7 +795,7 @@ class Panel:
         for part in (self.recorder, self.home):
             if part.worker:
                 part.worker.join()
-        for part, name in ((self.zero, 'Zero check'), (self.teleop, 'Teleop')):
+        for part, name in ((self.zero, 'Arm check'), (self.teleop, 'Teleop')):
             if part.busy() and not part.child.ended.wait(10.):
                 print(f'{name} process {part.child.process.pid} is still confirming the brake. Check the arms; E-stop if needed.', flush=True)
 

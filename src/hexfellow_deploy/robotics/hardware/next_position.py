@@ -2,6 +2,7 @@
 
 from collections import deque
 from contextlib import ExitStack
+from dataclasses import dataclass
 import threading
 import time
 from types import MethodType
@@ -32,7 +33,59 @@ COMMAND_TTL_S = .15
 PILOT_TRAVEL_RAD = .020
 SEND_RECEIPT_TIMEOUT_S = .100
 MIN_FRAME_INTERVAL_S = .008
+# Host limits, not hardware ones: the SDK clamps at 3.77 rad/s (J1-J4) and 12.56
+# (J5-J7). A run brakes at a measured 0.6 rad/s, or 1.2 times its own planned peak.
+PLAN_SPEED_RAD_S = .70
+MEASURED_SPEED_RAD_S, MEASURED_SPEED_FACTOR = .6, 1.2
+# Ceilings for ReplayLimits, an opt-in for the graded tracking test. Up to 1 rad/s a
+# 100 Hz plan stays below the SDK validator's 0.015 rad step on J1-J4. The firmware
+# tracks as error = torque/Kp + lag*speed (Kp 312, 249, 150 Nm/rad; lag 0.048, 0.046,
+# 0.021 s), so a raised tracking limit also raises the torque a blocked joint reaches
+# before the host brakes: 0.090 rad is 28 Nm on J1/J2 and 0.075 rad 19 Nm on J3/J4.
+# The wrist needs no more than 0.050 at 1 rad/s, so it cannot be raised.
+PLAN_SPEED_CEILING_RAD_S = 1.
+TRACKING_LIMIT_CEILING_RAD = (.090, .090, .075, .075, MAX_FOLLOWING_ERROR_RAD, MAX_FOLLOWING_ERROR_RAD,
+                              MAX_FOLLOWING_ERROR_RAD)
 POSITION_SCHEDULING = {'gil_switch_s': .0002, 'cyclic_gc': False}
+
+
+@dataclass(frozen=True)
+class ReplayLimits:
+    """Plan speed and per-joint tracking-error limits of one replay (J1-J7, both arms).
+
+    The defaults are the module limits. A raised value is recorded with the run.
+    """
+    plan_speed_rad_s: float = PLAN_SPEED_RAD_S
+    tracking_error_rad: tuple = (MAX_FOLLOWING_ERROR_RAD,)*7
+
+    def __post_init__(self):
+        speed = float(self.plan_speed_rad_s)
+        tracking = tuple(float(x) for x in self.tracking_error_rad)
+        if not np.isfinite(speed) or not .05 <= speed <= PLAN_SPEED_CEILING_RAD_S:
+            raise ValueError(f'Plan speed limit must be within 0.05..{PLAN_SPEED_CEILING_RAD_S:.2f} rad/s')
+        if len(tracking) != 7 or any(not np.isfinite(x) or not .010 <= x <= ceiling+1e-12
+                                     for x, ceiling in zip(tracking, TRACKING_LIMIT_CEILING_RAD)):
+            raise ValueError('Tracking-error limits need seven values (J1-J7), each from 0.010 rad up to '
+                             + ', '.join(f'{c:.3f}' for c in TRACKING_LIMIT_CEILING_RAD)+' rad')
+        object.__setattr__(self, 'plan_speed_rad_s', speed)
+        object.__setattr__(self, 'tracking_error_rad', tracking)
+
+    @property
+    def raised(self):
+        return self.plan_speed_rad_s > PLAN_SPEED_RAD_S or max(self.tracking_error_rad) > MAX_FOLLOWING_ERROR_RAD
+
+    def as_dict(self):
+        return dict(plan_speed_rad_s=self.plan_speed_rad_s, tracking_error_rad=list(self.tracking_error_rad),
+                    raised=self.raised)
+
+
+def replay_limits(config):
+    limits = getattr(config, 'replay_limits', None)
+    if limits is None:
+        return ReplayLimits()
+    if not isinstance(limits, ReplayLimits):
+        raise HardwareSafetyError('Replay limits must be a checked ReplayLimits')
+    return limits
 
 
 class HostTimingFault(HardwareSafetyError):
@@ -263,7 +316,7 @@ class PositionGate(DirectDownlinkGate):
             return receipt, self.receipt_time
 
 
-def read_arm(arm, mapping, *, now=time.monotonic, max_speed=.6):
+def read_arm(arm, mapping, *, now=time.monotonic, max_speed=MEASURED_SPEED_RAD_S):
     side = arm['side']
     row = arm['tap'].read()
     age = now()-row['received']
@@ -283,7 +336,7 @@ def read_arm(arm, mapping, *, now=time.monotonic, max_speed=.6):
     return row, q, v
 
 
-def check_plan(arms, mapping, positions, pilot, *, clock=time.monotonic):
+def check_plan(arms, mapping, positions, pilot, *, clock=time.monotonic, plan_speed=PLAN_SPEED_RAD_S):
     if positions.ndim != 2 or positions.shape[1] != 14 or len(positions) < 2 or not np.isfinite(positions).all():
         raise HardwareSafetyError('Replay requires at least two finite 14-joint references')
     result = positions.copy()
@@ -302,8 +355,8 @@ def check_plan(arms, mapping, positions, pilot, *, clock=time.monotonic):
         targets = np.array([sdk_positions(mapping, side, sample) for sample in result[:, part]])
         if np.any(targets < arm['low']) or np.any(targets > arm['high']):
             raise HardwareSafetyError(f'{side}: plan enters the SDK limit margin')
-        if np.max(abs(np.diff(targets, axis=0)))*100 > .45:
-            raise HardwareSafetyError(f'{side}: plan exceeds the 0.45 rad/s replay envelope')
+        if np.max(abs(np.diff(targets, axis=0)))*100 > plan_speed:
+            raise HardwareSafetyError(f'{side}: plan exceeds the {plan_speed:.2f} rad/s replay envelope')
         mismatch = float(np.max(abs(q-result[0, part])))
         report[side] = dict(sdk_q_rad=row['pos'].tolist(), model_q_rad=q.tolist(),
                             model_q_deg=np.rad2deg(q).tolist(), qdot_rad_s=v.tolist(),
@@ -410,11 +463,14 @@ def execute(arms, mapping, times, positions, log, config, command_type, *,
     timing_window = deque(maxlen=32)
     max_lateness_s = 0.
     max_receipt_wait_s = 0.
+    measured_speed = MEASURED_SPEED_RAD_S
     start = None
     submitted = None
     submitted_count = 0
     recorded_start = None
     cancelled = getattr(config, 'cancelled', lambda: False)
+    limits = replay_limits(config)
+    tracking_limit = np.array(limits.tracking_error_rad)
     # Hardware sessions pass a recorder already fed by every telemetry frame.
     # Each control-tick read is offered too; it is the only source without one.
     recorder = recorder or FeedbackRecorder(mapping, log)
@@ -425,12 +481,17 @@ def execute(arms, mapping, times, positions, log, config, command_type, *,
         received = {}
         for arm in arms:
             side = arm['side']
-            row, q, v = read_arm(arm, mapping, now=clock)
+            row, q, v = read_arm(arm, mapping, now=clock, max_speed=measured_speed)
             if not row['initialized'] or not row['calibrated'] or row['mine'] == 0 or row['session_holder'] != row['mine']:
                 raise HardwareSafetyError(f'{side}: POSITION session lost readiness')
             _, reference = arm['gate'].check()
-            if reference is not None and np.max(abs(q-reference)) > MAX_FOLLOWING_ERROR_RAD:
-                raise HardwareSafetyError(f'{side}: excessive POSITION tracking error')
+            if reference is not None:
+                error = abs(q-reference)
+                over = np.flatnonzero(error > tracking_limit)
+                if over.size:
+                    k = int(over[0])
+                    raise HardwareSafetyError(f'{side}: excessive POSITION tracking error on J{k+1} '
+                                              f'({error[k]:.3f} rad, limit {tracking_limit[k]:.3f})')
             raw_torque = row['effort_sdk_nm']
             if raw_torque is None or not np.isfinite(raw_torque).all():
                 raise HardwareSafetyError(f'{side}: no valid measured effort')
@@ -449,7 +510,7 @@ def execute(arms, mapping, times, positions, log, config, command_type, *,
             raise HardwareSafetyError('POSITION replay requires an explicit 100 Hz reference grid')
         if type(record_from_index) is not int or not 0 <= record_from_index < len(times):
             raise HardwareSafetyError('POSITION recording start index is outside the reference grid')
-        _, report = check_plan(arms, mapping, positions, config.pilot, clock=clock)
+        _, report = check_plan(arms, mapping, positions, config.pilot, clock=clock, plan_speed=limits.plan_speed_rad_s)
         for arm in arms:
             side = arm['side']
             if not report[side]['calibrated'] or report[side]['session_holder']:
@@ -465,7 +526,9 @@ def execute(arms, mapping, times, positions, log, config, command_type, *,
             device.start()
         for arm in arms:
             _wait_for_control_session(arm['device'], _StateTracker(), config, clock=clock, sleep=sleep)
-        actual, acquired = check_plan(arms, mapping, positions, config.pilot, clock=clock)
+        actual, acquired = check_plan(arms, mapping, positions, config.pilot, clock=clock,
+                                      plan_speed=limits.plan_speed_rad_s)
+        measured_speed = max(measured_speed, MEASURED_SPEED_FACTOR*float(np.max(abs(np.diff(actual, axis=0))))*100)
         for side, state in acquired.items():
             movement = np.asarray(state['sdk_q_rad']) - report[side]['sdk_q_rad']
             if np.max(abs(movement)) > .005 or state['first_target_error_rad'] > .01:
@@ -585,7 +648,7 @@ def execute(arms, mapping, times, positions, log, config, command_type, *,
     recorded_until_fault = bool(host_timing and not recording_error and not stop_errors
                                 and recorded_start is not None)
     return dict(completed=not failure and not stop_errors, failure=failure, stop_errors=stop_errors,
-                recorded_until_fault=recorded_until_fault,
+                recorded_until_fault=recorded_until_fault, limits=limits.as_dict(),
                 execution=dict(policy='elastic_full_trajectory', submitted_frames=submitted_count,
                                planned_frames=len(times),
                                planned_duration_s=float(times[-1]-times[record_from_index])
@@ -617,6 +680,9 @@ def run_hardware(config, times, positions, metadata):
     config.timeout_s = 5.
     sdk, command_type, robot_type = _load_vendor_sdk()
     mapping = RobotMapping.load(config.mapping)
+    limits = replay_limits(config)
+    if config.pilot and limits.raised:
+        raise HardwareSafetyError('The pilot runs only under the default replay limits')
     if config.execute and not all((config.confirm_zero_checked, config.confirm_workspace_clear,
                                    config.confirm_estop_ready)):
         raise HardwareSafetyError('On-site motion confirmations are required')
@@ -637,7 +703,7 @@ def run_hardware(config, times, positions, metadata):
                 mapping_sha256=mapping.sha256, torque_source='SDK feedback effort, mapped to model joint axes',
                 reference_source='post-validation POSITION wire target decoded from encoder counts',
                 feedback_time_basis='device monotonic stamp with the SDK fixed offset; host monotonic receive retained',
-                feedback_sampling='device_frames', plan=metadata,
+                feedback_sampling='device_frames', plan=metadata, replay_limits=limits.as_dict(),
                 execution_policy='elastic_full_trajectory',
                 python_scheduling=runtime_state()))
             # Start/warm the writer before SDK acquisition and close it after
@@ -678,7 +744,8 @@ def run_hardware(config, times, positions, metadata):
             arms.append(arm)
         if config.probe:
             # Pilot admission targets only left J7; optionally report the right as measured context.
-            _, report = check_plan(arms[:1] if config.pilot else arms, mapping, positions, config.pilot)
+            _, report = check_plan(arms[:1] if config.pilot else arms, mapping, positions, config.pilot,
+                                   plan_speed=limits.plan_speed_rad_s)
             if config.pilot and len(arms) == 2:
                 row = arms[1]['tap'].read()
                 q, v = mapping.arm_state('right', row['pos'], row['vel'])
@@ -686,7 +753,8 @@ def run_hardware(config, times, positions, metadata):
                     model_q_deg=np.rad2deg(q).tolist(), qdot_rad_s=v.tolist(),
                     session_holder=row['session_holder'], calibrated=row['calibrated'],
                     wire_joint_names=row['joint_names'])
-            return dict(completed=True, mode='read_only', arms=report, mapping_sha256=mapping.sha256)
+            return dict(completed=True, mode='read_only', arms=report, mapping_sha256=mapping.sha256,
+                        limits=limits.as_dict())
         result = execute(arms, mapping, times, positions, log, config, command_type,
                          record_from_index=metadata.get('record_from_index', 0), recorder=recorder)
         admitted = not config.pilot and not metadata.get('setup_only', False)

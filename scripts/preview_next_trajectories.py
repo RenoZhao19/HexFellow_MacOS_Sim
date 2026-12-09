@@ -297,6 +297,11 @@ def main():
     parser.add_argument('--left-url', help='Skip the Connection page: all three endpoint URLs')
     parser.add_argument('--right-url')
     parser.add_argument('--theta-url', help='Theta endpoint for measured lift height and gated alignment')
+    parser.add_argument('--replay-plan-speed', type=float, metavar='RAD_S',
+                        help='Raise the 0.70 rad/s plan speed limit of recordings, up to 1.0 (graded tracking test)')
+    parser.add_argument('--replay-tracking-limit', type=float, nargs=7, metavar=('J1', 'J2', 'J3', 'J4', 'J5', 'J6', 'J7'),
+                        help='Tracking-error fault limit per joint of recordings, rad (default 0.050 each; '
+                             'at most 0.090 on J1/J2, 0.075 on J3/J4, 0.050 on the wrist)')
     args = parser.parse_args()
     if args.serve:
         from next_panel import load_settings, serve
@@ -311,6 +316,20 @@ def main():
             parser.error('Supply --left-url, --right-url and --theta-url together, or none to use the Connection page')
         if bool(args.recordings) != bool(args.mapping) or (any(urls) and not args.mapping):
             parser.error('Hardware control requires both --recordings and --mapping')
+        args.replay_limits = None
+        if args.replay_plan_speed is not None or args.replay_tracking_limit is not None:
+            if not args.recordings:
+                parser.error('Replay limits apply to hardware recordings: give --recordings and --mapping')
+            from hexfellow_deploy.robotics.hardware.next_position import ReplayLimits
+            try:
+                args.replay_limits = ReplayLimits(**{key: value for key, value in (
+                    ('plan_speed_rad_s', args.replay_plan_speed),
+                    ('tracking_error_rad', args.replay_tracking_limit)) if value is not None})
+            except ValueError as error:
+                parser.error(str(error))
+            print(f'Recordings use raised limits: plan speed {args.replay_limits.plan_speed_rad_s:.2f} rad/s, '
+                  'tracking error J1-J7 ' + ' '.join(f'{x:.3f}' for x in args.replay_limits.tracking_error_rad)
+                  + ' rad', flush=True)
         serve(args, write_gallery, planned_rows, load_episode)
         return
     if args.data is None:

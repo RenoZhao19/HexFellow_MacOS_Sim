@@ -3,11 +3,15 @@
 ``probe`` identifies the configured endpoints without sending a control message.
 ``release`` lets one arm go limp for the mechanical zero check, through the gated
 zero-torque session of manual_release: no calibration, no gripper command, no
-rearm. Each event is one JSON line on stdout. The panel renews the release with
-``alive`` lines on stdin; a ``stop`` line, silence or a closed pipe brakes the arm.
+rearm. ``calibrate`` is the only command here that lets the controller calibrate, see
+arm_calibration. ``clear-stop`` clears one arm's communication timeout without taking
+control of it, see arm_clear_stop. Each event is one JSON line on stdout. The panel renews these
+sessions with ``alive`` lines on stdin; a ``stop`` line, silence or a closed pipe ends
+them, braking an arm that was taken.
 """
 
 import argparse
+import asyncio
 import json
 import signal
 import sys
@@ -144,11 +148,22 @@ def identify(urls, emit):
 
 def release(side, url, operator, emit):
     """Zero torque on one arm until the operator stops; returns after a confirmed brake."""
+    from .manual_release import ZeroTorqueGate, release_session
+    return hold(side, url, operator, emit, ZeroTorqueGate, release_session)
+
+
+def calibrate(side, url, operator, emit):
+    """Let one uncalibrated arm calibrate; returns after a confirmed brake."""
+    from .arm_calibration import CalibrationGate, calibration_session
+    return hold(side, url, operator, emit, CalibrationGate, calibration_session)
+
+
+def hold(side, url, operator, emit, gate_type, session):
     from .hexfellow_endpoint import TelemetryTap, passive_api_close
-    from .manual_release import ZeroTorqueGate, release_api_type, release_session
+    from .manual_release import release_api_type
     from .x7_sdk_smoke import _load_vendor_sdk, _wait_for_x7
 
-    gate = ZeroTorqueGate(operator.heartbeat, operator.stopped.is_set)
+    gate = gate_type(operator.heartbeat, operator.stopped.is_set)
     last_sample = 0.
 
     def record(event, **details):
@@ -171,8 +186,7 @@ def release(side, url, operator, emit):
         device = _wait_for_x7(api, robot_type, 5., clock=time.monotonic, sleep=time.sleep)
         tap = TelemetryTap(side, device)
         _first_frame(tap, operator.stopped.is_set)
-        error = release_session(device, tap, gate, command_type, operator.stopped.is_set,
-                                operator.heartbeat, record)
+        error = session(device, tap, gate, command_type, operator.stopped.is_set, operator.heartbeat, record)
     except Exception as failure:
         error = str(failure)
         record('fault', error=error)
@@ -187,6 +201,41 @@ def release(side, url, operator, emit):
     return error
 
 
+def clear_stop(side, url, operator, emit):
+    """Clear one arm's communication timeout. The arm is never acquired."""
+    from .arm_clear_stop import SEND_TIMEOUT_S, ClearStopGate, clear_session, clear_stop_api_type
+    from .hexfellow_endpoint import TelemetryTap, passive_api_close
+    from .x7_sdk_smoke import _load_vendor_sdk, _wait_for_x7
+
+    gate = ClearStopGate()
+    api = error = None
+    try:
+        sdk, _, robot_type = _load_vendor_sdk()
+        api = clear_stop_api_type(sdk, gate)(ws_url=url, control_hz=250, enable_kcp=False, local_port=0)
+        device = _wait_for_x7(api, robot_type, 5., clock=time.monotonic, sleep=time.sleep)
+        tap = TelemetryTap(side, device)
+        _first_frame(tap, operator.stopped.is_set)
+
+        def send():
+            # The SDK's own clear waits for its periodic task, which does not run here.
+            asyncio.run_coroutine_threadsafe(
+                api._send_down_message(device._construct_clear_parking_stop_message()),
+                api._HexDeviceApi__loop).result(SEND_TIMEOUT_S)
+        error = clear_session(device, tap, gate, send, operator.stopped.is_set, operator.heartbeat, emit)
+    except Exception as failure:
+        error = str(failure) or type(failure).__name__
+        emit('fault', error=error)
+    finally:
+        gate.close()
+        if api is not None:
+            try:
+                passive_api_close(api)
+            except Exception as failure:
+                emit('fault', error=f'close: {failure}')
+    emit('done', error=error, sent=gate.sent)
+    return error
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
@@ -195,11 +244,12 @@ def main(argv=None):
         check.add_argument(f'--{name}')
     kinds = commands.add_parser('identify')
     kinds.add_argument('urls', nargs='+')
-    limp = commands.add_parser('release')
-    limp.add_argument('--side', choices=('left', 'right'), required=True)
-    limp.add_argument('--url', required=True)
-    limp.add_argument('--confirm-supported', action='store_true',
-                      help='The arm is held by a person and the E-stop is within reach')
+    for name in ('release', 'calibrate', 'clear-stop'):
+        live = commands.add_parser(name)
+        live.add_argument('--side', choices=('left', 'right'), required=True)
+        live.add_argument('--url', required=True)
+        live.add_argument('--confirm-supported', action='store_true',
+                          help='The arm is held by a person and the E-stop is within reach')
     args = parser.parse_args(argv)
     if args.command == 'probe':
         urls = {name: getattr(args, name) for name in ('right', 'left', 'lift') if getattr(args, name)}
@@ -209,14 +259,15 @@ def main(argv=None):
         identify(args.urls, Events(sys.stdout, threading.Event()))
         return 0
     if not args.confirm_supported:
-        parser.error('release requires --confirm-supported')
-    # Only the panel's pipe ends a release; every way out goes through the brake.
+        parser.error(f'{args.command} requires --confirm-supported')
+    # Only the panel's pipe ends a session; every way out goes through the brake.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     operator = Operator(sys.stdin)
     for name in (signal.SIGTERM, signal.SIGHUP):
         signal.signal(name, lambda *_: operator.stopped.set())
     threading.Thread(target=operator.listen, name='panel-commands', daemon=True).start()
-    return 1 if release(args.side, args.url, operator, Events(sys.stdout, operator.stopped)) else 0
+    run = {'release': release, 'calibrate': calibrate, 'clear-stop': clear_stop}[args.command]
+    return 1 if run(args.side, args.url, operator, Events(sys.stdout, operator.stopped)) else 0
 
 
 if __name__ == '__main__':

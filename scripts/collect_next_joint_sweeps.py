@@ -67,6 +67,19 @@ def sample(plan, t):
     return q, v, a
 
 
+def flip_j5(q):
+    """J5 half-turn with mirrored J6/J7: the recorded hardware posture.
+
+    Same convention as preview_next_trajectories --flip-j5 --preserve-tool-axes,
+    but applied before the range scan, so a J5 sweep stays inside its limits.
+    """
+    q = np.array(q, dtype=float)
+    for j in (5, 12):
+        q[j] += -np.pi if q[j] >= 0 else np.pi
+        q[j+1:j+3] *= -1
+    return q
+
+
 def json_write(path, value):
     path.write_text(json.dumps(value, indent=2, allow_nan=False,
         default=lambda x: x.tolist() if isinstance(x, np.ndarray) else float(x))+'\n')
@@ -104,7 +117,15 @@ def main():
     p.add_argument('--reference-velocity', choices=['zero', 'trajectory'], default='zero')
     p.add_argument('--feedforward', choices=['zero', 'gravity'], default='gravity')
     p.add_argument('--extent', type=float, default=.9)
+    p.add_argument('--flip-j5', action='store_true', help='Sweep about the hardware wrist posture')
+    p.add_argument('--spec', type=Path, help='JSON rows of joint, speed_index, speed, low, high. '
+                   'Replaces --joints/--speeds/--extent; ranges are clipped to the collision scan')
     args = p.parse_args()
+    spec = json.loads(args.spec.read_text()) if args.spec else None
+    if spec is not None:
+        args.joints, args.speeds, args.extent = [], [row['speed'] for row in spec], 1.
+        if any(row['joint'] not in range(14) or not row['low'] < row['high'] for row in spec):
+            p.error('Invalid --spec row')
     if not 0 < args.extent <= 1 or any(j not in range(14) for j in args.joints):
         p.error('Require extent in (0,1] and joint indices 0..13')
     if any(not np.isfinite(s) or not 0 < s <= .8 for s in args.speeds):
@@ -130,15 +151,17 @@ def main():
     kinematics = Kinematics(ROOT/'robot_resources/urdf/maver_x4_gp80_zed_40deg.urdf',
                             load_assembly(ROOT/'configs/robot/maver_gp80.yaml'))
     core = UMIPinkIK(kinematics, config_path).core
-    q0 = initial_state('nominal')
+    q0 = flip_j5(initial_state('nominal')) if args.flip_j5 else initial_state('nominal')
     lower, upper = core.model.lowerPositionLimit, core.model.upperPositionLimit
     manifest = dict(kind='next_free_motion_test_suite', schema_version=1,
         split_role=args.split, seed=args.seed, completed=False, episodes=[],
         scope='Simulated direct joint-space MIT reference, fixed nominal posture; no IK remapping')
     ranges = None
     failures = []
-    for j in args.joints:
-        for k, speed in enumerate(args.speeds):
+    groups = ([(row['joint'], [(row['speed_index'], row['speed'], (row['low'], row['high']))]) for row in spec]
+              if spec is not None else [(j, [(k, v, None) for k, v in enumerate(args.speeds)]) for j in args.joints])
+    for j, sweeps in groups:
+        for k, speed, bounds in sweeps:
             name = f'joint_{j:02d}_speed_{k}'
             out = args.output/name
             out.mkdir()
@@ -158,7 +181,12 @@ def main():
                     nominal=q0[1:], ranges=ranges, urdf_lower=lower[1:], urdf_upper=upper[1:],
                     note='Connected 1D collision-enabled slices at nominal posture, 0.025 rad scan, '
                          '0.15 rad limit margin and 10% retreat; not all joint combinations.'))
-            plan = make_plan(q0, j+1, *ranges[j], speed, args.extent, args.seed+31*j+k)
+            low, high = ranges[j]
+            if bounds is not None:
+                low, high = max(low, bounds[0]), min(high, bounds[1])
+                if not low <= q0[j+1] <= high:
+                    raise ValueError(f'{name}: the range excludes the nominal posture')
+            plan = make_plan(q0, j+1, low, high, speed, args.extent, args.seed+31*j+k)
             json_write(out/'plan.json', plan)
             limit_v = np.array(profile.arm_velocity_rad_s)
             ref_margin, measured_margin = float('inf'), float('inf')

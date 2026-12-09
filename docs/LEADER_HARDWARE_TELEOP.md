@@ -126,7 +126,7 @@ Why these values:
 - The pinned SDK validator moves J1–J4 by at most 0.015 rad per 250 Hz send and
   slews a larger step by itself. The wire gate then sees a target it did not
   authorize and brakes. The step cap reaches 0.012 rad at 1 rad/s; ordinary ticks
-  take 10.25 ms. The replay keeps its own 0.45 rad/s plan limit.
+  take 10.25 ms. The replay has its own 0.70 rad/s plan limit.
 - The extra 0.02 rad keeps tracking overshoot inside the margin that `read_arm`
   enforces on the measured position. A session does not start with a joint
   inside that band.
@@ -151,7 +151,7 @@ Unchanged from the replay: feedback freshness, motor health, parking/E-stop,
 session ownership, tracking error (0.050 rad), the
 0.003 rad wire comparison, blocked calibration, BRAKE and confirmed release.
 A late host leaves the arm on its last target; a stall beyond the lease brakes.
-The replay brakes at a measured 0.6 rad/s; a session with `--max-speed` above 0.5
+The replay brakes at a measured 0.6 rad/s, or 1.2 times its planned peak; a session with `--max-speed` above 0.5
 brakes at 1.2 times its own limit instead.
 
 The SDK thread builds its 250 Hz resends outside the gate lock, so a resend of the

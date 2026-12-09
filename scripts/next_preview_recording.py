@@ -165,7 +165,7 @@ class Recorder:
                                  probe=not execute, execute=execute, left_url=self.args.left_url,
                                  right_url=self.args.right_url, confirm_zero_checked=execute,
                                  confirm_workspace_clear=execute, confirm_estop_ready=execute,
-                                 cancelled=self.cancel.is_set)
+                                 cancelled=self.cancel.is_set, replay_limits=getattr(self.args, 'replay_limits', None))
         if execute:
             from hexfellow_deploy.robot.joints import JOINTS
             np.savez_compressed(directory/'position_plan.npz', time_s=times, q_target=q,

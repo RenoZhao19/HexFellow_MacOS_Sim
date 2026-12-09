@@ -235,3 +235,41 @@ def test_only_recordings_cut_short_by_host_timing_stay_reviewable(tmp_path, monk
     with pytest.raises(RuntimeError, match='late'):  # a read-only probe has nothing to review
         recorder.arms(tmp_path/'probe', t, q, {})
     assert json.loads((tmp_path/'late/result.json').read_text())['recorded_until_fault']
+
+
+def test_recordings_pass_the_panel_replay_limits(tmp_path, monkeypatch):
+    module_path = Path(__file__).resolve().parents[1]/'scripts/next_preview_recording.py'
+    spec = importlib.util.spec_from_file_location('next_preview_recording', module_path)
+    hardware = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hardware)
+    from hexfellow_deploy.robotics.hardware import next_position
+
+    seen = []
+    monkeypatch.setattr(next_position, 'run_hardware',
+                        lambda config, *args: seen.append(config.replay_limits) or dict(completed=True))
+    limits = next_position.ReplayLimits(plan_speed_rad_s=1.)
+    t, q = np.array([0., .01]), np.zeros((2, 14))
+    for name, given in (('raised', limits), ('default', None)):
+        args = SimpleNamespace(recordings=tmp_path, mapping='test', left_url='left', right_url='right')
+        if given is not None:
+            args.replay_limits = given
+        hardware.Recorder(args, [], None, None).arms(tmp_path/name, t, q, {}, execute=True)
+    assert seen == [limits, None]
+
+
+def test_sweep_wrist_flip_matches_the_gallery_convention():
+    source = Path(__file__).resolve().parents[1]/'scripts/collect_next_joint_sweeps.py'
+    module = importlib.util.spec_from_file_location('sweep_planner', source)
+    sweeps = importlib.util.module_from_spec(module)
+    module.loader.exec_module(sweeps)
+    nominal = np.r_[.3, 1.2, .5, .5, 1.3, -1.9, .6, .2, -1.2, .5, -.5, 1.3, 1.9, .6, -.2]
+    expected = nominal.copy()
+    expected[[5, 12]] += [np.pi, -np.pi]
+    expected[[6, 7, 13, 14]] *= -1
+    flipped = sweeps.flip_j5(nominal)
+    np.testing.assert_allclose(flipped, expected)
+    # A J5 sweep is planned about the flipped posture instead of being shifted past its limit.
+    plan = sweeps.make_plan(flipped, 5, -2.6, 2.6, .65, 1., 0)
+    q = np.array([sweeps.sample(plan, t)[0] for t in np.arange(0, plan['duration_s'], .05)])
+    assert q[:, 5].min() >= -2.6-1e-9 and q[:, 5].max() <= 2.6+1e-9
+    np.testing.assert_allclose(np.delete(q, 5, axis=1), np.delete(np.tile(flipped, (len(q), 1)), 5, axis=1))

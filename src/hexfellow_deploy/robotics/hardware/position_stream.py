@@ -17,7 +17,8 @@ from hexfellow_deploy.scheduling import python_scheduling
 
 from .direct_quest import gated_api_type
 from .hexfellow_endpoint import TelemetryTap
-from .next_position import (COMMAND_TTL_S, FEEDBACK_TTL_S, MIN_FRAME_INTERVAL_S, PARTS, PILOT_TRAVEL_RAD,
+from .next_position import (COMMAND_TTL_S, FEEDBACK_TTL_S, MEASURED_SPEED_FACTOR, MEASURED_SPEED_RAD_S,
+                            MIN_FRAME_INTERVAL_S, PARTS, PILOT_TRAVEL_RAD,
                             POSITION_SCHEDULING, SEND_RECEIPT_TIMEOUT_S, HostTimingFault, PositionGate,
                             install_position_validator, read_arm, sdk_positions, wait_for_position_send,
                             wait_for_position_tick)
@@ -42,9 +43,6 @@ TARGET_JUMP_RAD = math.radians(20.)
 # reference stops this far inside it and leaves room for tracking overshoot.
 LIMIT_APPROACH_RAD = .02
 SETTLE_TIMEOUT_S = 1.
-# The replay brakes at a measured 0.6 rad/s. A session allowed to move faster than
-# 0.5 rad/s brakes at this multiple of its own speed limit instead.
-MEASURED_SPEED_RAD_S, MEASURED_SPEED_FACTOR = .6, 1.2
 SHADOW_PERIOD_S = .05
 
 

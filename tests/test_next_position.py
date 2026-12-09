@@ -8,7 +8,8 @@ import pytest
 from hexfellow_deploy.next.events import EpisodeLog, export_episode
 from hexfellow_deploy.robot.joints import JOINTS
 from hexfellow_deploy.robotics.hardware.next_position import (
-    HostTimingFault, PositionGate, check_plan, execute, install_position_validator, position_targets, sdk_positions,
+    HostTimingFault, PositionGate, ReplayLimits, check_plan, execute, install_position_validator, position_targets,
+    sdk_positions,
 )
 from hexfellow_deploy.robotics.hardware.whole_body import RobotMapping
 
@@ -151,12 +152,62 @@ def test_pilot_rejects_another_joint():
         check_plan([fake_arm()], mapping(), q, True)
 
 
+@pytest.mark.parametrize('speed,accepted', [(.65, True), (.69, True), (.72, False)])
+def test_plan_speed_envelope(speed, accepted):
+    q = np.zeros((2, 14))
+    q[1, 4] = speed/100
+    arms = [fake_arm('left'), fake_arm('right')]
+    if accepted:
+        check_plan(arms, mapping(), q, False)
+    else:
+        with pytest.raises(RuntimeError, match='0.70 rad/s'):
+            check_plan(arms, mapping(), q, False)
+
+
+@pytest.mark.parametrize('speed,accepted', [(.95, True), (1.05, False)])
+def test_raised_plan_speed_envelope(speed, accepted):
+    q = np.zeros((2, 14))
+    q[1, 4] = speed/100
+    arms = [fake_arm('left'), fake_arm('right')]
+    if accepted:
+        check_plan(arms, mapping(), q, False, plan_speed=ReplayLimits(plan_speed_rad_s=1.).plan_speed_rad_s)
+    else:
+        with pytest.raises(RuntimeError, match='1.00 rad/s'):
+            check_plan(arms, mapping(), q, False, plan_speed=1.)
+
+
+def test_replay_limits_default_and_ceilings():
+    default = ReplayLimits()
+    assert default.plan_speed_rad_s == .70 and default.tracking_error_rad == (.05,)*7 and not default.raised
+    raised = ReplayLimits(1., (.085, .085, .07, .07, .05, .05, .05))
+    assert raised.raised and raised.as_dict()['tracking_error_rad'] == [.085, .085, .07, .07, .05, .05, .05]
+    assert ReplayLimits(tracking_error_rad=(.04,)*7).raised is False  # lowering is not raising
+    for bad in (dict(plan_speed_rad_s=1.01), dict(plan_speed_rad_s=float('nan')),
+                dict(tracking_error_rad=(.091, .05, .05, .05, .05, .05, .05)),
+                dict(tracking_error_rad=(.05, .05, .076, .05, .05, .05, .05)),
+                dict(tracking_error_rad=(.05, .05, .05, .05, .051, .05, .05)),  # the wrist cannot be raised
+                dict(tracking_error_rad=(.05,)*6), dict(tracking_error_rad=(.005,)*7)):
+        with pytest.raises(ValueError):
+            ReplayLimits(**bad)
+
+
+def test_pilot_refuses_raised_limits(monkeypatch, tmp_path):
+    from hexfellow_deploy.robotics.hardware import next_position
+    monkeypatch.setattr(next_position, '_load_vendor_sdk', lambda: (None, None, None))
+    config = SimpleNamespace(mapping=ROOT/'robot_resources/config/hardware/hexfellow_gp80_highspeed_both_j6.json',
+                             pilot=True, execute=False, probe=True, replay_limits=ReplayLimits(plan_speed_rad_s=.9))
+    with pytest.raises(RuntimeError, match='default replay limits'):
+        next_position.run_hardware(config, np.arange(2)*.01, np.zeros((2, 14)), {})
+
+
 @pytest.mark.parametrize('wake_delay,receipt_delay,record_from_index,feedback_delay,fault', [
     (0., 0., 0, 0., None), (0., .013, 0, 0., None), (0., .021, 0, 0., None), (0., .101, 0, 0., None),
     (0., 0., 2, 0., None), (.019, 0., 0, 0., None), (.040, 0., 0, 0., None), (.160, 0., 0, 0., None),
     (0., 0., 0, .019, None), (0., 0., 0, .045, None),
     (0., 0., 0, 0., 'session'), (0., 0., 0, 0., 'tracking'), (0., 0., 0, 0., 'effort'),
     (0., 0., 0, 0., 'cancel'), (0., 0., 0, 0., 'final_receipt'),
+    (0., 0., 0, 0., 'speed'), (0., 0., 0, 0., 'fast_plan'), (0., 0., 0, 0., 'fast_plan_speed'),
+    (0., 0., 0, 0., 'raised_tracking'), (0., 0., 0, 0., 'raised_tracking_wrist'), (0., 0., 0, 0., 'default_tracking_j1'),
 ])
 def test_replay_dispatches_position_and_brakes_in_mocked_full_session(monkeypatch, tmp_path, receipt_delay,
                                                                      record_from_index, wake_delay, feedback_delay, fault):
@@ -195,8 +246,16 @@ def test_replay_dispatches_position_and_brakes_in_mocked_full_session(monkeypatc
                     row['session_holder'] = 2
                 elif fault == 'tracking':
                     row['pos'] = sdk_positions(m, side, np.full(7, .1))
+                elif fault in ('raised_tracking', 'default_tracking_j1'):
+                    row['pos'] = sdk_positions(m, side, np.r_[.07, -.08, .06, -.06, .04, 0., 0.])
+                elif fault == 'raised_tracking_wrist':
+                    row['pos'] = sdk_positions(m, side, np.r_[0., 0., 0., 0., .06, 0., 0.])
                 elif fault == 'effort':
                     row['effort_sdk_nm'] = None
+                elif fault in ('speed', 'fast_plan'):
+                    row['vel'] = np.full(7, .7)
+                elif fault == 'fast_plan_speed':
+                    row['vel'] = np.full(7, .9)
             return row
         def send(mode, values, side=side, gate=gate):
             commands.append((side, mode))
@@ -224,17 +283,32 @@ def test_replay_dispatches_position_and_brakes_in_mocked_full_session(monkeypatc
                          low=np.full(7,-2.), high=np.full(7,2.)))
     monkeypatch.setattr(next_position, '_wait_for_control_session', lambda *args, **kwargs: None)
     target = np.zeros((5, 14))
-    target[:, 6] = np.arange(5)*.001
+    target[:, 6] = np.arange(5)*(.0065 if fault in ('fast_plan', 'fast_plan_speed') else .001)
     raw = tmp_path/'raw'
     log = EpisodeLog(raw, JOINTS[1:], backend='hardware', metadata={'controller_mode':'native_position'})
+    raised = ReplayLimits(1., (.085, .085, .07, .07, .05, .05, .05))
     result = execute(arms, m, np.arange(5)*.01, target, log,
-                     SimpleNamespace(pilot=False, cancelled=lambda: fault == 'cancel' and len(commands) >= 4),
+                     SimpleNamespace(pilot=False, cancelled=lambda: fault == 'cancel' and len(commands) >= 4,
+                                     replay_limits=raised if fault and fault.startswith('raised') else None),
                      SimpleNamespace(POSITION='POSITION', BRAKE='BRAKE'), clock=clock, sleep=sleep,
                      record_from_index=record_from_index)
     log.close()
+    if fault == 'fast_plan':
+        # 0.65 rad/s planned: 0.7 measured is inside 1.2 times the plan.
+        assert result['completed'], result
+        assert result['limits'] == ReplayLimits().as_dict()
+        return
+    if fault == 'raised_tracking':
+        # Errors of 0.04-0.08 rad on J1-J5 stay inside the raised per-joint limits.
+        assert result['completed'], result
+        assert result['limits']['raised'] and result['limits']['tracking_error_rad'][0] == .085
+        return
     if fault:
         assert not result['completed']
         reason = {'session': 'lost readiness', 'tracking': 'tracking error', 'effort': 'measured effort',
+                  'speed': 'speed outside', 'fast_plan_speed': 'speed outside',
+                  'raised_tracking_wrist': 'tracking error on J5 (0.060 rad, limit 0.050)',
+                  'default_tracking_j1': 'tracking error on J1 (0.070 rad, limit 0.050)',
                   'cancel': 'cancelled', 'final_receipt': 'right: POSITION frame 4 had no SDK send receipt'}[fault]
         assert reason in result['failure']
         # Only a missed host deadline leaves the earlier frames reviewable.
