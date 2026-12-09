@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Control panel: connection check, trajectory recording and leader teleoperation.
+# Control panel: connection check, trajectory recording, leader teleoperation and compliance.
 # Paths come from configs/local/panel.json; see docs/CONTROL_PANEL.md.
 set -euo pipefail
 repo_root="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"

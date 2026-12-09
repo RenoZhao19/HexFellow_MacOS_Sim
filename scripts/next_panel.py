@@ -1,14 +1,16 @@
-"""Local control panel: connection check, trajectory recording and leader teleoperation,
-which can record NEXT takes of its own.
+"""Local control panel: connection check, trajectory recording, leader teleoperation,
+which can record NEXT takes of its own, and the NEXT monitor and compliance demo.
 
 Pages are served on 127.0.0.1. One hardware activity runs at a time. Trajectory
 recording and returning to the zero pose run in this process, as before. Endpoint
-checks, the arm release, calibration and timeout clearing, and teleoperation run in processes of their own,
-which stop the robot when this one goes away.
+checks, the arm release, calibration and timeout clearing, teleoperation and compliance
+run in processes of their own, which stop the robot when this one goes away.
 """
 from collections import deque
 from contextlib import suppress
 from datetime import datetime
+import hashlib
+import html
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
@@ -39,7 +41,7 @@ SERVICE = '_hexfellow._tcp'
 # Live control (a limp arm or a following robot) needs an open panel page.
 OPERATOR_TIMEOUT_S = 3.
 ACTIVITIES = {'connection': 'Connection check', 'zero': 'Arm check', 'trajectory': 'Trajectory', 'home': 'Return to zero',
-              'teleop': 'Teleop', 'export': 'Export'}
+              'teleop': 'Teleop', 'compliance': 'Compliance', 'export': 'Export'}
 
 
 def load_settings(path=None):
@@ -504,6 +506,23 @@ class Home(Recorder):
         self.set_state(phase='done', offset_deg=math.degrees(offset))
 
 
+def session_error(output, child, asked):
+    """Why a POSITION stream session ended, from its result.json; None if it ended as asked."""
+    result = None
+    with suppress(OSError, ValueError):
+        result = json.loads((Path(output)/'result.json').read_text())
+    if result is None:
+        return ('The control process died without confirming the brake. Check the arms; E-stop if needed. '
+                + ' '.join(list(child.log)[-2:]))
+    error = '; '.join(filter(None, [result.get('failure'), *(result.get('stop_errors') or [])])) or None
+    if result.get('stop_errors'):
+        error = 'Brake or release not confirmed. Check the arms; E-stop if needed. '+error
+    # Braking on request is how the operator ended it, not a fault.
+    if asked and not result.get('stop_errors') and 'cancelled by operator' in (result.get('failure') or ''):
+        error = None
+    return error
+
+
 class Teleop:
     """One leader session at a time, run by leader_tools/panel_teleop.py."""
 
@@ -570,19 +589,7 @@ class Teleop:
 
     def exited(self, child):
         with self.lock:
-            result = None
-            with suppress(OSError, ValueError):
-                result = json.loads((Path(self.state['output'])/'result.json').read_text())
-            if result is None:
-                error = 'The control process died without confirming the brake. Check the arms; E-stop if needed. '+' '.join(list(child.log)[-2:])
-            else:
-                error = '; '.join(filter(None, [result.get('failure'), *(result.get('stop_errors') or [])])) or None
-                if result.get('stop_errors'):
-                    error = 'Brake or release not confirmed. Check the arms; E-stop if needed. '+error
-            # Braking on request is how the operator ended it, not a fault.
-            if (self.asked and result and not result.get('stop_errors')
-                    and 'cancelled by operator' in (result.get('failure') or '')):
-                error = None
+            error = session_error(self.state['output'], child, self.asked)
             self.state.update(phase='error' if error else 'stopped', error=error)
         self.takes.refresh()
 
@@ -594,6 +601,131 @@ class Teleop:
     def command(self, name):
         if not self.busy():
             raise ValueError('Teleop is not running')
+        if name == 'cancel':
+            self.asked = True
+        self.child.send(name)
+
+
+class Compliance:
+    """One NEXT session at a time, run by scripts/panel_compliance.py.
+
+    ``monitor`` only observes: it takes no arm and sends nothing, and shows the torque
+    the model estimates from outside. ``compliance`` holds both arms in POSITION and lets
+    the selected one yield to that torque, joint by joint (next_hardware_demo.py).
+    """
+
+    NUMBERS = ('seconds', 'contact_damping', 'max_excursion', 'reference_speed')
+    VECTORS = ('joint_stiffness', 'joint_deadband', 'joint_speed_deadband')
+    CONFIRMATIONS = ('zero-checked', 'workspace-clear', 'estop-ready', 'fixed-support', 'estimator-checked')
+    SECONDS = (10., 600.)
+
+    def __init__(self, args, present, settings, remember):
+        self.args, self.present, self.settings, self.remember = args, present, settings, remember
+        self.child = None
+        self.lock = threading.Lock()
+        self.state = dict(phase='idle', status=None, error=None, output=None)
+        self.asked = False
+        self.found, self.listed_at = [], -math.inf
+
+    def busy(self):
+        return self.child is not None and self.child.alive
+
+    def checkpoints(self):
+        """Trained models in runs/, and the one used last."""
+        if time.monotonic()-self.listed_at > 3.:
+            self.listed_at = time.monotonic()
+            found = {shown(path) for path in ROOT.glob('runs/*/best.pt')}
+            saved = self.settings.get('checkpoint')
+            if saved and (ROOT/saved).is_file():
+                found.add(saved)
+            self.found = sorted(found)
+        return self.found
+
+    def status(self):
+        choices = self.checkpoints()
+        with self.lock:
+            return dict(self.state, checkpoints=choices, checkpoint=self.settings.get('checkpoint'))
+
+    def command(self, body, urls, output):
+        """The child's arguments, checked by the demo script's own parser before anything starts."""
+        mode = body.get('mode')
+        if mode not in ('monitor', 'compliance'):
+            raise ValueError('Select monitor or compliance')
+        checkpoint = body.get('checkpoint')
+        if checkpoint not in self.checkpoints():
+            raise ValueError('Select one of the listed models')
+
+        def number(value, name):
+            try:
+                value = float(value)
+            except (TypeError, ValueError):
+                raise ValueError(f'Invalid {name}') from None
+            if not math.isfinite(value):
+                raise ValueError(f'Invalid {name}')
+            return repr(value)
+        seconds = number(body.get('seconds'), 'seconds')
+        if not self.SECONDS[0] <= float(seconds) <= self.SECONDS[1]:
+            raise ValueError(f'seconds must be between {self.SECONDS[0]:g} and {self.SECONDS[1]:g}')
+        command = ['--hardware', '--mode', mode, '--checkpoint', str(ROOT/checkpoint),
+                   '--robot-mapping', str(self.args.mapping), '--left-url', urls['left'], '--right-url', urls['right'],
+                   '--seconds', seconds, '--port', '0', '--no-browser', '--output', str(output)]
+        if mode == 'compliance':
+            command += ['--execute', '--admittance', 'joint', '--arm', str(body.get('arm')),
+                        *(f'--confirm-{name}' for name in self.CONFIRMATIONS)]
+            for name in self.NUMBERS[1:]:
+                command += ['--'+name.replace('_', '-'), number(body.get(name), name)]
+            for name in self.VECTORS:
+                values = body.get(name)
+                if not isinstance(values, list) or len(values) != 7:
+                    raise ValueError(f'{name} needs seven values, joints 1 to 7')
+                command += ['--'+name.replace('_', '-'), *(number(value, name) for value in values)]
+            if body.get('rezero') is not False:
+                command.append('--rezero-after-arming')
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import next_hardware_demo as demo
+        parser = demo.parser()
+
+        def refuse(message):
+            raise ValueError(message)
+        parser.error = refuse
+        demo.validate(parser, parser.parse_args(command))
+        return command
+
+    def start(self, body, urls):
+        stamp = f'{datetime.now():%Y%m%d_%H%M%S_%f}'
+        mode = body.get('mode')
+        label = f'{mode}_{body.get("arm")}' if mode == 'compliance' else str(mode)
+        output = ROOT/'runs/next_compliance'/f'panel_{stamp}_{label}'
+        command = self.command(body, urls, output)
+        output.parent.mkdir(parents=True, exist_ok=True)
+        self.remember(checkpoint=body['checkpoint'])
+        with self.lock:
+            self.asked = False
+            self.state = dict(phase='starting', status=None, error=None, output=shown(output), mode=mode,
+                              arm=body.get('arm') if mode == 'compliance' else None)
+        self.child = Child([sys.executable, str(ROOT/'scripts/panel_compliance.py'), *command],
+                           self.received, self.exited, self.present)
+
+    def received(self, event):
+        if event['event'] == 'status':
+            with self.lock:
+                previous = (self.state.get('status') or {}).get('motion')
+                event['motion'] = event.get('motion') or previous
+                self.state.update(phase=event['state'], status=event, received=time.time())
+
+    def exited(self, child):
+        with self.lock:
+            error = session_error(ROOT/self.state['output'], child, self.asked)
+            self.state.update(phase='error' if error else 'stopped', error=error)
+
+    def send(self, name):
+        if not self.busy():
+            raise ValueError('Compliance is not running')
+        if name == 'resume':
+            with self.lock:
+                status = self.state.get('status') or {}
+            if not status.get('ready'):
+                raise ValueError('The estimator is not ready: keep both arms still and untouched')
         if name == 'cancel':
             self.asked = True
         self.child.send(name)
@@ -656,6 +788,71 @@ class Takes:
         self.refresh()
 
 
+def read_gallery(directory):
+    manifest = json.loads((directory/'preview_manifest.json').read_text())
+    if not manifest.get('completed'):
+        raise ValueError('The preview is incomplete')
+    return manifest['episodes']
+
+
+def shown(path):
+    """A path as the pages show it: relative to the repository when it is inside."""
+    with suppress(ValueError):
+        return str(Path(path).resolve().relative_to(ROOT.resolve()))
+    return str(path)
+
+
+class Galleries:
+    """The trajectory folder the Trajectory page shows and records from.
+
+    Folders are the completed previews in the repository, in runs/ and beside the
+    one the panel was launched with. Recordings of the launch folder go where the
+    launch said; those of another folder go beside it, to ``<name>_hardware`` for
+    a folder called ``<name>_preview``.
+    """
+
+    def __init__(self, args):
+        self.args = args
+        self.launch = args.output.resolve(), Path(args.recordings).resolve()
+        args.hold_directories = [args.recordings]
+
+    def recordings(self, directory):
+        if directory == self.launch[0]:
+            return self.launch[1]
+        return directory.with_name(directory.name.removesuffix('_preview')+'_hardware')
+
+    def choices(self):
+        current, found = self.args.output.resolve(), {}
+        for base in (ROOT.resolve(), ROOT.resolve()/'runs', self.launch[0].parent, current.parent):
+            for manifest in base.glob('*/preview_manifest.json'):
+                found[manifest.parent.resolve()] = None
+        found[current] = None
+        rows = []
+        for directory in sorted(found, key=lambda path: path.name):
+            try:
+                episodes = len(read_gallery(directory))
+            except (OSError, ValueError, KeyError, TypeError):
+                if directory != current:
+                    continue
+                episodes = None
+            rows.append(dict(path=shown(directory), name=directory.name, episodes=episodes,
+                             recordings=shown(self.recordings(directory)), current=directory == current))
+        return rows
+
+    def find(self, path):
+        """The folder and episodes of one of the choices; nothing else on disk can be named."""
+        row = next((row for row in self.choices() if row['path'] == path), None)
+        if row is None or row['episodes'] is None:
+            raise ValueError('Select one of the listed trajectory folders')
+        directory = (ROOT/path).resolve()
+        return directory, read_gallery(directory)
+
+    def use(self, directory):
+        self.args.output, self.args.recordings = directory, self.recordings(directory)
+        if self.args.recordings not in self.args.hold_directories:
+            self.args.hold_directories.append(self.args.recordings)
+
+
 def zero_poses(mapping_path):
     """Model joint angles of each zero pose, left J1..J7 then right J1..J7."""
     from hexfellow_deploy.robotics.hardware.whole_body import RobotMapping
@@ -688,6 +885,12 @@ class Panel:
         self.zero = ZeroCheck(self.present, self.connection.update_device)
         self.takes = Takes(ROOT/'runs/next_teleop')
         self.teleop = Teleop(args, self.present, self.takes)
+        self.galleries = Galleries(args) if getattr(args, 'output', None) else None
+        self.compliance = Compliance(args, self.present, self.connection.settings, self.remember)
+
+    def remember(self, **values):
+        self.connection.settings.update(values)
+        save_settings(self.connection.path, self.connection.settings)
 
     def reload(self, entries):
         """Use a regenerated gallery, unless the robot is busy with the current one."""
@@ -695,6 +898,23 @@ class Panel:
             if self.activity():
                 return False
             return self.recorder.reload(entries)
+
+    def choose_gallery(self, path):
+        """Show and record from another trajectory folder. Nothing moves."""
+        with self.lock:
+            self.require_idle()
+            if self.galleries is None:
+                raise ValueError('The panel was started without a trajectory folder')
+            directory, entries = self.galleries.find(path)
+            if not self.recorder.reload(entries):
+                raise ValueError('A recording is waiting for review; export it or check a trajectory again first')
+            self.galleries.use(directory)
+            plant = next((Path(row['data_path']).parent/'plant.mjb' for row in entries), None)
+            self.home.plant = plant or self.home.plant
+            # The next launch opens the same folder.
+            settings = self.connection.settings
+            settings.update(output=shown(directory), recordings=shown(self.args.recordings))
+            save_settings(self.connection.path, settings)
 
     def present(self):
         return time.monotonic()-self.seen <= OPERATOR_TIMEOUT_S
@@ -709,11 +929,13 @@ class Panel:
             return 'home'
         if self.takes.busy():
             return 'export'
-        return next((name for name in ('connection', 'zero', 'teleop') if getattr(self, name).busy()), None)
+        return next((name for name in ('connection', 'zero', 'teleop', 'compliance')
+                     if getattr(self, name).busy()), None)
 
     def status(self):
         return dict(activity=self.activity(), connection=self.connection.status(), zero=self.zero.status(),
                     home=self.home.status(), teleop=self.teleop.status(), takes=self.takes.status(),
+                    compliance=self.compliance.status(),
                     recording_phase=self.recorder.status()['phase'],
                     poses={name: np.degrees(pose).round(1).tolist() for name, pose in self.poses.items()})
 
@@ -739,8 +961,9 @@ class Panel:
 
     def stop(self):
         """Stop whatever is running. Never refused."""
-        if self.teleop.busy():
-            self.teleop.child.send('finish')
+        for part in (self.teleop, self.compliance):
+            if part.busy():
+                part.child.send('finish')
         self.zero.stop()
         self.recorder.cancel.set()
         self.home.cancel.set()
@@ -753,6 +976,8 @@ class Panel:
             return self.teleop.command(action.removeprefix('teleop-'))
         if action in ('record-start', 'record-stop'):
             return self.teleop.record(action)
+        if action in ('compliance-finish', 'compliance-cancel', 'compliance-hold', 'compliance-resume'):
+            return self.compliance.send(action.removeprefix('compliance-'))
         with self.lock:
             self.require_idle()
             if action == 'scan':
@@ -763,11 +988,17 @@ class Panel:
                 self.connection.confirm()
             elif action == 'leader-port':
                 self.connection.choose_leader(body.get('port'))
+            elif action == 'gallery':
+                self.choose_gallery(body.get('path'))
             elif action == 'export':
                 if body.get('confirmed') is not True:
                     raise ValueError('Operator confirmation is required')
                 self.takes.export(body.get('take'), body.get('split'))
-            elif action in ('zero', 'calibrate', 'clear-stop', 'home', 'teleop'):
+            elif action == 'monitor':
+                # Observation only: no arm is taken and nothing is sent, so no confirmation.
+                self.seen = time.monotonic()
+                self.compliance.start(dict(body, mode='monitor'), self.require_connection())
+            elif action in ('zero', 'calibrate', 'clear-stop', 'home', 'teleop', 'compliance'):
                 if body.get('confirmed') is not True:
                     raise ValueError('Operator confirmation is required')
                 # A page must be open before anything that depends on it moves.
@@ -782,6 +1013,8 @@ class Panel:
                     if self.home.plant is None:
                         raise ValueError('No simulation model for collision screening')
                     self.home.start(body.get('pose'))
+                elif action == 'compliance':
+                    self.compliance.start(dict(body, mode='compliance'), self.require_connection())
                 else:
                     self.teleop.start(body, self.require_connection(), self.connection.leader_port)
             else:
@@ -789,51 +1022,69 @@ class Panel:
 
     def close(self):
         self.stop()
-        for part in (self.zero, self.teleop):
+        for part in (self.zero, self.teleop, self.compliance):
             if part.busy():
                 part.child.hang_up()
         for part in (self.recorder, self.home):
             if part.worker:
                 part.worker.join()
-        for part, name in ((self.zero, 'Arm check'), (self.teleop, 'Teleop')):
+        for part, name in ((self.zero, 'Arm check'), (self.teleop, 'Teleop'), (self.compliance, 'Compliance')):
             if part.busy() and not part.child.ended.wait(10.):
                 print(f'{name} process {part.child.process.pid} is still confirming the brake. Check the arms; E-stop if needed.', flush=True)
-
-
-def read_gallery(directory):
-    manifest = json.loads((directory/'preview_manifest.json').read_text())
-    if not manifest.get('completed'):
-        raise ValueError('The preview is incomplete')
-    return manifest['episodes']
 
 
 def serve(args, gallery, sample, load):
     import qpsolvers  # Load native numerical libraries before MuJoCo/Pinocchio.
     sys.path.insert(0, str(ROOT/'src'))
     os.environ.update(NO_PROXY='*', no_proxy='*')
-    directory = args.output.resolve()
-    entries = read_gallery(directory)
+    args.output = args.output.resolve()
+    entries = read_gallery(args.output)
     panel = Panel(args, entries, sample, load) if args.recordings else None
     token = secrets.token_urlsafe(24)
-    files = {'/preview_manifest.json': directory/'preview_manifest.json'}
+    files, served = {'/preview_manifest.json': args.output/'preview_manifest.json'}, args.output
     # Read once: a page must match the running server, also while its files are edited.
     texts = {path.name: path.read_text() for path in PAGES.iterdir() if path.suffix in ('.html', '.css', '.js')}
     controls = Path(__file__).with_name('next_preview_recording.html').read_text()
 
+    def chooser():
+        rows = panel.galleries.choices()
+        options = ''.join(
+            f'<option value="{html.escape(row["path"], quote=True)}"{" selected" if row["current"] else ""}>'
+            f'{html.escape(row["name"])} · {row["episodes"] if row["episodes"] is not None else "?"} trajectories</option>'
+            for row in rows)
+        return texts['gallery.html'].replace('__OPTIONS__', options).replace(
+            '__RECORDINGS__', html.escape(shown(args.recordings)))
+
     def trajectory():
-        # The directory is read on every load, so a regenerated gallery shows up.
-        nonlocal entries
+        # The folder is the one chosen on the page, and it is read on every load, so a
+        # regenerated gallery shows up.
+        nonlocal entries, served
+        directory = args.output
+        if directory != served:
+            # Chosen on the page: the recorder holds the new folder's trajectories, and
+            # the videos of the folder shown before are no longer served.
+            files.clear()
+            files['/preview_manifest.json'] = directory/'preview_manifest.json'
+            entries, served = list(panel.recorder.entries.values()), directory
         with suppress(OSError, ValueError, KeyError):
             latest = read_gallery(directory)
             if latest != entries and (panel is None or panel.reload(latest)):
                 entries = latest
+        # Every folder names its clips episode_000.mp4 and so on. Each gets addresses of
+        # its own, or the browser shows the clip it cached from the folder shown before.
+        prefix = '/media/'+hashlib.sha256(str(directory).encode()).hexdigest()[:12]+'/'
+        rows = []
         for entry in entries:
+            row = dict(entry)
             for field in ('video', 'poster'):
                 name = Path(entry[field]).name
-                files['/'+name] = directory/name
+                files[prefix+name] = directory/name
+                row[field] = prefix+name
+            rows.append(row)
         if panel is None:
-            return gallery(directory, entries, write=False)
-        return gallery(directory, entries, controls=controls, write=False).replace('<main>', texts['shell.html']+'<main>', 1)
+            return gallery(directory, rows, write=False)
+        page = gallery(directory, rows, controls=controls, write=False)
+        return page.replace('<main>', texts['shell.html']+'<main>'+chooser(), 1)
 
     def page(name):
         return texts[f'{name}.html'].replace('__SHELL__', texts['shell.html'])
@@ -843,11 +1094,11 @@ def serve(args, gallery, sample, load):
         pages['/'] = trajectory
     else:
         pages.update({'/': lambda: page('connection'), '/connection': lambda: page('connection'),
-                      '/teleop': lambda: page('teleop')})
+                      '/teleop': lambda: page('teleop'), '/compliance': lambda: page('compliance')})
 
     class Handler(SimpleHTTPRequestHandler):
         def translate_path(self, path):
-            return str(files.get(urlsplit(path).path, directory/'.unserved'))
+            return str(files.get(urlsplit(path).path, ROOT/'.unserved'))
 
         def log_request(self, code='-', size='-'):
             # The pages poll several times a second; only failures are worth a line.

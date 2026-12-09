@@ -545,3 +545,212 @@ def test_a_lost_reader_never_raises_into_the_brake_sequence():
 def test_live_commands_need_the_support_confirmation(command):
     with pytest.raises(SystemExit):
         arm_checks.main([command, '--side', 'left', '--url', 'ws://left'])
+
+
+# --- trajectory folder chosen on the page ----------------------------------------
+
+def gallery(directory, *names, completed=True):
+    directory.mkdir(parents=True)
+    episodes = [dict(index=index, name=name, data_path=str(directory/'data'/'next_data.npz'))
+                for index, name in enumerate(names)]
+    (directory/'preview_manifest.json').write_text(json.dumps(dict(completed=completed, episodes=episodes)))
+    return episodes
+
+
+@pytest.fixture
+def folders(tmp_path, monkeypatch):
+    monkeypatch.setattr(next_panel, 'Child', FakeChild)
+    monkeypatch.setattr(next_panel, 'ROOT', tmp_path)
+    entries = gallery(tmp_path/'runs/sweeps_preview', 'a', 'b')
+    gallery(tmp_path/'runs/multi_preview', 'c')
+    gallery(tmp_path/'runs/unfinished_preview', 'd', completed=False)
+    gallery(tmp_path/'old_gallery', 'e')
+    args = SimpleNamespace(output=tmp_path/'runs/sweeps_preview', recordings=tmp_path/'somewhere/else', mapping=MAPPING,
+                           left_url=None, right_url=None, theta_url=None, settings={},
+                           panel_config=tmp_path/'panel.json')
+    return next_panel.Panel(args, entries, None, None)
+
+
+def test_trajectory_folders_are_listed_with_where_their_recordings_go(folders):
+    rows = {row['name']: row for row in folders.galleries.choices()}
+    assert list(rows) == ['multi_preview', 'old_gallery', 'sweeps_preview']  # the unfinished one is left out
+    assert rows['sweeps_preview']['current'] and rows['sweeps_preview']['episodes'] == 2
+    # The launch folder keeps the launch's recordings; another one gets its own, beside it.
+    assert rows['sweeps_preview']['recordings'] == 'somewhere/else'
+    assert rows['multi_preview']['recordings'] == 'runs/multi_hardware'
+    assert rows['old_gallery']['recordings'] == 'old_gallery_hardware'
+
+
+def test_choosing_a_folder_switches_trajectories_recordings_and_the_next_launch(folders, tmp_path):
+    folders.recorder.checked, folders.recorder.state = dict(index=0), dict(phase='ready_to_record', index=0)
+    folders.submit(dict(action='gallery', path='runs/multi_preview'))
+    assert folders.args.output == (tmp_path/'runs/multi_preview').resolve()
+    assert folders.args.recordings == (tmp_path/'runs/multi_hardware').resolve()
+    assert [row['name'] for row in folders.recorder.entries.values()] == ['c']
+    # A check made in the other folder does not carry over.
+    assert folders.recorder.checked is None and folders.recorder.status()['phase'] == 'idle'
+    assert json.loads((tmp_path/'panel.json').read_text()) == dict(output='runs/multi_preview', recordings='runs/multi_hardware')
+    assert [row['name'] for row in folders.galleries.choices() if row['current']] == ['multi_preview']
+    # Back at the launch folder the recordings go where the launch said.
+    folders.submit(dict(action='gallery', path='runs/sweeps_preview'))
+    assert folders.args.recordings == (tmp_path/'somewhere/else').resolve()
+
+
+@pytest.mark.parametrize('path', ['runs/unfinished_preview', 'runs/missing', '../outside', '/etc', None])
+def test_only_a_listed_folder_can_be_chosen(folders, path, tmp_path):
+    with pytest.raises(ValueError, match='listed trajectory folders'):
+        folders.submit(dict(action='gallery', path=path))
+    assert folders.args.output == tmp_path/'runs/sweeps_preview' and not (tmp_path/'panel.json').exists()
+
+
+def test_a_folder_is_not_switched_under_a_running_or_unreviewed_recording(folders, tmp_path):
+    connect(folders)
+    folders.submit(TELEOP)
+    with pytest.raises(ValueError, match='Teleop is running'):
+        folders.submit(dict(action='gallery', path='runs/multi_preview'))
+    FakeChild.last.exit()
+    folders.recorder.state = dict(phase='recorded', index=0)
+    with pytest.raises(ValueError, match='waiting for review'):
+        folders.submit(dict(action='gallery', path='runs/multi_preview'))
+    assert folders.args.output == tmp_path/'runs/sweeps_preview'
+
+
+def test_a_pose_hold_survives_switching_folders(folders, tmp_path):
+    (tmp_path/'somewhere/else').mkdir(parents=True)
+    (tmp_path/'somewhere/else/position_pose_hold.txt').write_text('Verify the left arm pose')
+    folders.submit(dict(action='gallery', path='runs/multi_preview'))
+    assert folders.recorder.pose_hold() == 'Verify the left arm pose' == folders.home.pose_hold()
+
+
+# --- compliance ---------------------------------------------------------------------
+
+COMPLIANCE = dict(action='compliance', arm='both', checkpoint='runs/model_a/best.pt', seconds=120, confirmed=True,
+                  joint_stiffness=[30, 30, 20, 20, 3, 3, 3], joint_deadband=[3, 3, 2, 2, .3, .3, .3],
+                  joint_speed_deadband=[5, 5, 5, 5, 1.5, 1.5, 1.5], contact_damping=4, max_excursion=.35,
+                  reference_speed=.3, rezero=True)
+
+
+@pytest.fixture
+def model(panel, tmp_path):
+    (tmp_path/'runs/model_a').mkdir(parents=True)
+    (tmp_path/'runs/model_a/best.pt').write_bytes(b'model')
+    connect(panel)
+    return panel
+
+
+def demo_arguments(command):
+    import next_hardware_demo
+    assert command[1] == str(ROOT/'scripts/panel_compliance.py') or command[1].endswith('scripts/panel_compliance.py')
+    return next_hardware_demo.parser().parse_args(command[2:])
+
+
+def test_monitor_observes_without_confirmation_or_ownership(model, tmp_path):
+    assert model.status()['compliance']['checkpoints'] == ['runs/model_a/best.pt']
+    model.submit(dict(action='monitor', checkpoint='runs/model_a/best.pt', seconds=60))
+    parsed = demo_arguments(FakeChild.last.command)
+    assert parsed.hardware and parsed.mode == 'monitor' and not parsed.execute and parsed.no_browser and parsed.port == 0
+    assert (parsed.left_url, parsed.right_url, parsed.seconds) == ('ws://left', 'ws://right', 60.)
+    assert not any(getattr(parsed, 'confirm_'+name) for name in ('zero_checked', 'fixed_support', 'estimator_checked'))
+    assert model.activity() == 'compliance' and model.status()['compliance']['phase'] == 'starting'
+    assert json.loads((tmp_path/'panel.json').read_text())['checkpoint'] == 'runs/model_a/best.pt'
+    with pytest.raises(ValueError, match='Compliance is running'):
+        model.submit(TELEOP)
+    model.stop()
+    assert FakeChild.last.sent == ['finish']
+
+
+def test_compliance_command_and_result(model, tmp_path):
+    with pytest.raises(ValueError, match='confirmation'):
+        model.submit(dict(COMPLIANCE, confirmed=False))
+    model.submit(COMPLIANCE)
+    child = FakeChild.last
+    parsed = demo_arguments(child.command)
+    assert parsed.hardware and parsed.execute and (parsed.mode, parsed.arm, parsed.admittance) == ('compliance', 'both', 'joint')
+    assert all(getattr(parsed, 'confirm_'+name) for name in (
+        'zero_checked', 'workspace_clear', 'estop_ready', 'fixed_support', 'estimator_checked'))
+    assert parsed.joint_deadband == COMPLIANCE['joint_deadband'] and parsed.joint_speed_deadband[0] == 5.
+    assert (parsed.contact_damping, parsed.max_excursion, parsed.reference_speed) == (4., .35, .3)
+    assert parsed.rezero_after_arming and parsed.checkpoint == tmp_path/'runs/model_a/best.pt'
+    # Yielding starts only on request, and only once the estimator is ready.
+    child.on_event(dict(event='status', state='hold', ready=False, motion=None))
+    with pytest.raises(ValueError, match='not ready'):
+        model.submit(dict(action='compliance-resume'))
+    child.on_event(dict(event='status', state='hold', ready=True, motion=None))
+    model.submit(dict(action='compliance-resume'))
+    model.submit(dict(action='compliance-hold'))
+    assert child.sent == ['resume', 'hold'] and model.status()['compliance']['phase'] == 'hold'
+
+    def finish(result, asked=None):
+        model.compliance.asked = False
+        if asked:
+            model.submit(dict(action='compliance-'+asked))
+        Path(parsed.output).mkdir(parents=True, exist_ok=True)
+        (Path(parsed.output)/'result.json').write_text(json.dumps(result))
+        child.exit()
+        child.alive = True
+        return model.compliance.status()
+    brake = dict(completed=False, failure='HardwareSafetyError: POSITION stream cancelled by operator', stop_errors=[])
+    assert finish(brake, 'cancel')['phase'] == 'stopped'
+    assert finish(dict(completed=True, failure=None, stop_errors=[]), 'finish')['error'] is None
+    state = finish(dict(completed=False, failure='HardwareSafetyError: left: measured speed outside playback envelope'))
+    assert state['phase'] == 'error' and 'measured speed' in state['error']
+    state = finish(dict(brake, stop_errors=['left: release not confirmed']), 'cancel')
+    assert state['phase'] == 'error' and 'E-stop' in state['error']
+    child.alive = False
+    with pytest.raises(ValueError, match='not running'):
+        model.submit(dict(action='compliance-hold'))
+
+
+def test_compliance_that_dies_without_a_result_is_reported(model):
+    model.submit(COMPLIANCE)
+    FakeChild.last.exit()
+    state = model.compliance.status()
+    assert state['phase'] == 'error' and 'E-stop' in state['error'] and 'last words' in state['error']
+
+
+@pytest.mark.parametrize('name,value', [
+    ('arm', 'elbow'), ('checkpoint', 'runs/other/best.pt'), ('checkpoint', '../best.pt'), ('seconds', 5), ('seconds', 900),
+    ('seconds', 'nan'), ('contact_damping', 20), ('max_excursion', 1.), ('reference_speed', .5),
+    ('joint_stiffness', [30]*6), ('joint_stiffness', [0]*7), ('joint_deadband', [3, 3, 2, 2, .3, .3, -1]),
+    ('joint_speed_deadband', 'x'), ('joint_deadband', [3, 3, 2, 2, .3, .3, None])])
+def test_compliance_settings_outside_the_limits_start_nothing(model, name, value, tmp_path):
+    with pytest.raises(ValueError):
+        model.submit(dict(COMPLIANCE, **{name: value}))
+    assert model.activity() is None and not (tmp_path/'runs/next_compliance').exists()
+
+
+def test_compliance_needs_a_connection(panel, tmp_path):
+    (tmp_path/'runs/model_a').mkdir(parents=True)
+    (tmp_path/'runs/model_a/best.pt').write_bytes(b'model')
+    for body in (COMPLIANCE, dict(action='monitor', checkpoint='runs/model_a/best.pt', seconds=60)):
+        with pytest.raises(ValueError, match='Connection page'):
+            panel.submit(body)
+
+
+def compliance_console(text=''):
+    sys.path.insert(0, str(ROOT/'leader_tools'))
+    import panel_compliance
+    return panel_compliance.ComplianceConsole(io.StringIO(text), io.StringIO(), clock=lambda: 100.)
+
+
+def test_compliance_console_arms_nothing_by_itself_and_reports_the_estimate():
+    console = compliance_console()
+    assert console.poll() == []  # teleoperation's console starts armed; this one waits for the operator
+    console.command('resume')
+    console.command('cancel')
+    assert console.poll() == ['resume'] and console.cancelled()
+    bias = [0.]*7+[1., 1., 1., 1., 0., 0., 0.]
+    console.publish(dict(phase='following', ready=True, mode='compliance', execute=True, reason=None, bias_nm=bias,
+                         dashboard='http://127.0.0.1:5000',
+                         left=dict(residual=None), right=dict(residual=[3., 1., 1., 1., 0., 0., 0.],
+                             filtered_torque_nm=[-2.]*7, deadband_nm=[3.]*7, offset=[.01]*7,
+                             torque_beyond_deadband_nm=[0.]*7, gate_active=True, limited=False)))
+    line = json.loads(console.line(dict(state='follow', reason=None, elapsed_s=4., tracking_error_rad=dict(right=.01),
+                                        limited=[], leashed=['RJ2'])))
+    assert (line['event'], line['state'], line['phase'], line['ready'], line['execute']) == ('status', 'follow', 'following', True, True)
+    # Torque on the robot from outside is minus (measured - predicted - bias).
+    assert line['arms']['right']['external_nm'][:2] == [-2., 0.] and line['arms']['left']['external_nm'] is None
+    assert line['arms']['right']['yielding'] and line['arms']['right']['offset_rad'][0] == .01
+    assert line['leashed'] == ['RJ2'] and line['dashboard'].endswith(':5000') and not line['panel_lost']
+    held = json.loads(console.line(dict(state='hold', reason='operator', elapsed_s=5.)))
+    assert held['hold_reason'] == 'operator' and line['hold_reason'] is None

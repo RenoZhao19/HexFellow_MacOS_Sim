@@ -131,6 +131,9 @@ false responses during untouched motion before progressing to compliance.
 
 ## Demo 2: joint by joint, yield and return
 
+The control panel runs this demo and the passive observation from its Compliance
+page, without the command line: see [CONTROL_PANEL.md](CONTROL_PANEL.md#compliance).
+
 Each joint of the yielding arm follows
 
 ```

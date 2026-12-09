@@ -125,8 +125,13 @@ class Recorder:
             self.state.update(state)
 
     def pose_hold(self):
-        path = self.args.recordings/'position_pose_hold.txt'
-        return path.read_text().strip() if path.is_file() else ''
+        # A hold left in a recordings folder used earlier in this launch still applies
+        # after the Trajectory page switched to another folder.
+        for directory in dict.fromkeys((self.args.recordings, *getattr(self.args, 'hold_directories', ()))):
+            path = directory/'position_pose_hold.txt'
+            if path.is_file() and (reason := path.read_text().strip()):
+                return reason
+        return ''
 
     def prepare(self, index):
         entry = self.entries[index]

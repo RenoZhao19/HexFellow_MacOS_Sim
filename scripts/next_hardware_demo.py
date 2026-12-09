@@ -186,7 +186,10 @@ def replay(args, source, console, report):
                 duration_s=time.monotonic()-started, motion_commands=0)
 
 
-def main(argv=None):
+def main(argv=None, console=None):
+    """Run one session. ``console`` replaces the keyboard, as the control panel does:
+    it needs the keyboard console's methods and may have ``publish(state)``, which
+    receives what the dashboard shows."""
     # Bound CPU pools before Torch/Pinocchio are imported in this or child processes.
     os.environ.setdefault("OMP_NUM_THREADS", "1")
     os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
@@ -222,8 +225,9 @@ def main(argv=None):
         joint_stiffness=args.joint_stiffness, joint_deadband=args.joint_deadband,
         joint_speed_deadband=args.joint_speed_deadband, max_excursion=args.max_excursion,
         contact_damping=args.contact_damping if args.admittance == "joint" else None)
-    console, shared = Console(), Shared()
-    server = None
+    console, shared = console or Console(), Shared()
+    publish = getattr(console, "publish", lambda state: None)
+    server = url = None
     result = dict(completed=False, failure="startup incomplete")
     previous_handlers = {}
     report_at = 0.
@@ -241,7 +245,9 @@ def main(argv=None):
                        environment="physical robot" if args.hardware else "offline replay; no robot commands")
         if status.get("state") == "hold" and current.get("ready"):
             current["phase"] = "holding"
-        shared.publish(plain(current))
+        current = plain(current)
+        shared.publish(current)
+        publish(dict(current, dashboard=url))
 
     try:
         source.start()  # Invalid checkpoint fails before any hardware endpoint opens.
@@ -299,8 +305,10 @@ def main(argv=None):
             recording_purpose="Push/estimation diagnostics; not a free-motion training dataset",
             final_estimator=plain(latest))
         (args.output / "result.json").write_text(json.dumps(plain(result), indent=2, allow_nan=False)+"\n")
-        shared.publish(dict(phase="finished" if result.get("completed") else "fault", mode=args.mode,
-            execute=args.execute, reason=result.get("failure") or "Session ended; see saved recording"))
+        final = dict(phase="finished" if result.get("completed") else "fault", mode=args.mode,
+            execute=args.execute, reason=result.get("failure") or "Session ended; see saved recording")
+        shared.publish(final)
+        publish(dict(final, dashboard=None))
         if server is not None:
             server.shutdown()
             server.server_close()

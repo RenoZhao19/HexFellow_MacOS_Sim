@@ -1,7 +1,8 @@
 # Control panel
 
-One local web page for connecting to the robot, recording planned trajectories and
-teleoperating the arms with the leader. It replaces typing endpoint URLs before launch.
+One local web page for connecting to the robot, recording planned trajectories,
+teleoperating the arms with the leader and running the NEXT compliance demo. It
+replaces typing endpoint URLs before launch.
 
 ```bash
 bash scripts/panel.sh
@@ -22,7 +23,9 @@ command-line options of `preview_next_trajectories.py --serve` override it.
 }
 ```
 
-The panel adds the confirmed `endpoints` and the `leader_port` to this file. The
+The panel adds the confirmed `endpoints`, the `leader_port` and the `checkpoint` last
+used on the Compliance page to this file, and replaces `output` and `recordings` when
+another trajectory folder is chosen on the Trajectory page. The
 confirmation itself is not saved: each launch checks and confirms again. Passing all
 three of `--left-url`, `--right-url` and `--theta-url` skips that step, as before.
 
@@ -68,6 +71,19 @@ and start over. It has run only against a simulated controller so far.
 The recording page described in [NEXT_TRAJECTORY_PREVIEW.md](NEXT_TRAJECTORY_PREVIEW.md).
 Its title is the trajectory directory, which is read again on every load.
 
+**Trajectory folder** lists every completed preview in the repository, in `runs/` and
+beside the folder the panel was launched with. Choosing one shows its trajectories and
+records from it; the next launch opens the same folder. It cannot be changed while
+anything runs or while a recording waits for review, and a start-pose check made in
+one folder does not carry over to another. The page shows where recordings go:
+
+- the folder given at launch keeps the launch's `recordings` directory;
+- any other folder records beside itself, to `<name>_hardware` for a folder called
+  `<name>_preview`.
+
+A `position_pose_hold.txt` in a recordings directory used earlier in the same launch
+keeps blocking motion after the switch.
+
 ## Teleop
 
 - **Return to zero** moves both arms to the chosen pose at no more than 5°/s per joint. The
@@ -100,10 +116,48 @@ is moving faster than the robot may. Only measured speed has a limit that brakes
 report acceleration; it is the derivative of measured speed after a 50 ms low-pass,
 so it is delayed and includes sensor noise.
 
+## Compliance
+
+The joint-space admittance demo of [NEXT_HARDWARE_DEMOS.md](NEXT_HARDWARE_DEMOS.md), run
+by `scripts/panel_compliance.py`, which is `next_hardware_demo.py` with the panel in
+place of the keyboard. It needs both arms confirmed on the Connection page; not the
+lift and not the leader.
+
+- **Model** lists `runs/*/best.pt`. The model's contract is checked before any
+  endpoint opens; a model trained with the tracking-error input cannot estimate a push.
+- **Start monitor** observes only: no arm is taken and nothing is sent, so it asks for
+  no confirmation. The page shows, per joint, the torque the model estimates from
+  outside. Use it first, with the arms still and then moved by hand through the
+  controller's own hold, to see that the estimate stays inside the deadband.
+- **Start compliance** takes both arms and holds them in POSITION (asks for
+  confirmation: zero checked, area clear, fixed support, E-stop, estimator checked in
+  Monitor). Nothing yields yet. Keep the arms still and untouched until the page says
+  *Ready*.
+- **Start yielding** is the terminal's Enter: the selected arm, or both, then follows
+  each joint's virtual spring. With *Retake the bias* ticked, keep the arms untouched
+  for one more second.
+- **Hold** (Space), **Resume**, **Stop** (decelerate, brake, release) and **Brake now**
+  (Esc) are the terminal's Space, Enter, Q and Esc. The session also ends at its time
+  limit (10 to 600 s).
+- The settings are the script's options and limits. They are kept in the browser. The
+  page starts from the values of the sessions on the robot of 2026-12-09 (deadband
+  3 3 2 2 0.3 0.3 0.3 Nm, 5 5 5 5 1.5 1.5 1.5 Nm per rad/s), not from the script's
+  wider defaults; **Restore defaults** returns to them.
+- Each joint shows the estimate against its deadband (white notch), the reference's
+  travel from the goal, and the measured speed against the 0.6 rad/s at which the
+  arms brake. *Yielding* marks a joint beyond its deadband, *pushed ahead of the
+  command* one a hand moves faster than the command follows.
+- **Open the torque display** is the script's read-only dashboard, on a port of its own
+  while the session runs.
+
+Each session is saved in `runs/next_compliance/panel_<time>_<mode>` with the same files
+as a terminal session. Started from the panel it has run only against recorded
+feedback, not on the robot.
+
 ## Stopping
 
 One hardware activity runs at a time, and **Stop** is on every page. The zero
-check and teleoperation also stop when no panel page has been open for 3 s, when the
+check, teleoperation and compliance also stop when no panel page has been open for 3 s, when the
 panel exits, and when it is killed: they run in their own processes and stop the
 robot when the panel goes quiet. Trajectory recording and Return to zero run inside the
 panel process; Ctrl-C or closing the terminal stops them first.
