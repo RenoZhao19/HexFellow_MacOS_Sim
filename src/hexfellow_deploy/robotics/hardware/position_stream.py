@@ -151,6 +151,32 @@ def _brake_and_release(started, command_type, *, clock, sleep):
     return errors
 
 
+# Ceilings for ``config.tracking_error_rad``, the fault limit per joint (J1-J7) a
+# session may ask for in place of 0.050 rad. They are the replay's: the firmware
+# tracks as error = torque/Kp + lag*speed, and the wrist needs no more than 0.050.
+# Here the reference never leaves the measured joint by more than the shaper's
+# leash, so the limit does not set the torque a blocked joint reaches. What it
+# bounds is how far the joint moves between a feedback frame and the reference
+# computed from it: a hand that overpowers the servo drags the reference 0.040 rad
+# behind, and at 0.44-0.46 rad/s the 22 ms or so in between used up the 0.010 rad
+# left (2026-12-09, two sessions ended that way).
+TRACKING_LIMIT_CEILING_RAD = (.090, .090, .075, .075, MAX_FOLLOWING_ERROR_RAD, MAX_FOLLOWING_ERROR_RAD,
+                              MAX_FOLLOWING_ERROR_RAD)
+
+
+def tracking_limits(config):
+    """Tracking-error fault limit of each joint, rad; 0.050 unless the session raises it."""
+    limits = getattr(config, 'tracking_error_rad', None)
+    if limits is None:
+        return np.full(7, MAX_FOLLOWING_ERROR_RAD)
+    limits = np.asarray(limits, dtype=float)
+    if (limits.shape != (7,) or not np.isfinite(limits).all() or np.any(limits < .010)
+            or np.any(limits > np.array(TRACKING_LIMIT_CEILING_RAD)+1e-12)):
+        raise HardwareSafetyError('Tracking-error limits need seven values (J1-J7), each from 0.010 rad up to '
+                                  + ', '.join(f'{c:.3f}' for c in TRACKING_LIMIT_CEILING_RAD)+' rad')
+    return limits
+
+
 def stream(arms, mapping, source, config, command_type, *, clock=time.monotonic, sleep=time.sleep):
     """Follow ``source`` until the operator finishes, then brake and release.
 
@@ -164,11 +190,13 @@ def stream(arms, mapping, source, config, command_type, *, clock=time.monotonic,
     A feedback-driven source may implement ``on_session_start(acquired, mapping)``
     and ``on_feedback(frames, *, now, reference, state)``. These hooks receive
     detached snapshots and must only enqueue work, never block the control loop.
+    ``on_frame(side, row)`` gets every telemetry frame on the SDK receive thread.
     They do not replace any feedback, target, lease or wire validation.
     """
     settings = getattr(config, 'settings', None) or ShaperSettings()
     tolerance = align_tolerance(config)
     measured_speed = max(MEASURED_SPEED_RAD_S, MEASURED_SPEED_FACTOR*settings.max_speed_rad_s)
+    tracking_limit = None
     cancelled = getattr(config, 'cancelled', lambda: False)
     poll = getattr(config, 'poll', lambda: ())
     report = getattr(config, 'report', lambda status: None)
@@ -184,6 +212,8 @@ def stream(arms, mapping, source, config, command_type, *, clock=time.monotonic,
     start = None
     try:
         settings.validate()
+        tracking_limit = tracking_limits(config)
+        stats['tracking_error_limit_rad'] = tracking_limit.tolist()
         if cancelled():
             raise HardwareSafetyError('POSITION stream cancelled by operator')
         if pilot and sides != ['left']:
@@ -238,9 +268,10 @@ def stream(arms, mapping, source, config, command_type, *, clock=time.monotonic,
                     raise HardwareSafetyError(f'{side}: POSITION session lost readiness')
                 _, sent = arm['gate'].check()
                 if sent is not None:
-                    tracking[side] = float(np.max(abs(q-sent)))
+                    error = abs(q-sent)
+                    tracking[side] = float(np.max(error))
                     stats['max_tracking_error_rad'][side] = max(stats['max_tracking_error_rad'][side], tracking[side])
-                    if tracking[side] > MAX_FOLLOWING_ERROR_RAD:
+                    if np.any(error > tracking_limit):
                         raise HardwareSafetyError(f'{side}: excessive POSITION tracking error '
                                                   f'({tracking[side]:.3f} rad)')
                 measured[side], speed[side] = q, v
@@ -455,6 +486,7 @@ def run_stream_hardware(config, source):
     if config.execute and not config.pilot and not mapping.effective_review.get('mapping_checked'):
         raise HardwareSafetyError('Following with whole arms requires a locally verified joint mapping')
     urls = {'left': config.left_url, 'right': config.right_url}
+    on_frame = getattr(source, 'on_frame', None)
     with ExitStack() as stack:
         # Same process-wide policy as the POSITION replay; restored after api.close().
         stack.enter_context(python_scheduling(POSITION_SCHEDULING))
@@ -480,6 +512,8 @@ def run_stream_hardware(config, source):
             until = time.monotonic()+2
             while tap.value is None and time.monotonic() < until:
                 time.sleep(.004)
+            if on_frame is not None:
+                tap.on_update = lambda side=side, tap=tap: on_frame(side, tap.value)
 
             def decode(raw, device=device, side=side):
                 pulse = device.get_motor_pulse_per_rotations()

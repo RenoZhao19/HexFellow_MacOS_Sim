@@ -22,6 +22,13 @@ import webbrowser
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+# Joint admittance lets a hand move the arm. Once the hand overpowers the servo the
+# reference is dragged 0.040 rad behind (the session's leash), and the 0.010 rad left
+# below the usual 0.050 rad tracking limit was used up at 0.44-0.46 rad/s of joint
+# speed (two sessions of 2026-12-09). Joints 1 to 4 get 0.060 rad; the leash, not this
+# limit, bounds the servo torque. Every other route keeps 0.050 rad.
+JOINT_ADMITTANCE_TRACKING_LIMIT_RAD = (.060, .060, .060, .060, .050, .050, .050)
+
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
@@ -31,16 +38,53 @@ def parser():
     route.add_argument("--hardware", action="store_true", help="Connect actual arm endpoints; observe unless --execute")
     p.add_argument("--checkpoint", type=Path, required=True)
     p.add_argument("--mode", choices=("monitor", "compliance"), default="monitor")
-    p.add_argument("--arm", choices=("left", "right"), default="right", help="Arm allowed to yield; both arms are measured and held")
+    p.add_argument("--arm", choices=("left", "right", "both"), default="right",
+                   help="Arm allowed to yield; both arms are measured and held. 'both' needs --admittance joint")
+    p.add_argument("--admittance", choices=("joint", "hand"), default="joint",
+                   help="joint: every joint of the yielding arm has its own virtual spring (no solver). "
+                        "hand: one virtual spring at the hand through the IK solver, 2 cm at first")
+    p.add_argument("--joint-stiffness", type=float, nargs=7, metavar="NM_RAD",
+                   help="Joint admittance: virtual springs of joints 1 to 7, Nm/rad (default 30 30 20 20 3 3 3); "
+                        "travel is (estimated torque - deadband) / stiffness")
+    p.add_argument("--joint-deadband", type=float, nargs=7, metavar="NM",
+                   help="Joint admittance: estimated torque that moves nothing, joints 1 to 7, Nm "
+                        "(default 3 3 1.5 1.5 0.3 0.3 0.3)")
+    p.add_argument("--joint-speed-deadband", type=float, nargs=7, metavar="NM_S_RAD",
+                   help="Joint admittance: how much the deadband widens per rad/s of measured joint speed, "
+                        "joints 1 to 7 (default 15 15 15 10 1.5 1.5 1.5); it must exceed the estimate's "
+                        "error per rad/s on a moving, untouched arm")
+    p.add_argument("--contact-damping", type=float, default=4.,
+                   help="Joint admittance: how many times stronger the damper is on a pushed joint (1-10); "
+                        "raise it if the arm shakes while held, lower it if a push feels sluggish")
+    p.add_argument("--max-excursion", type=float, default=.35,
+                   help="Joint admittance: largest reference travel of a joint from its goal, rad (0.02-0.6)")
     p.add_argument("--execute", action="store_true")
     p.add_argument("--left-url")
     p.add_argument("--right-url")
     p.add_argument("--robot-mapping", type=Path)
-    p.add_argument("--lift-position", type=float, help="Measured, physically fixed lift coordinate in metres; required for compliance")
+    p.add_argument("--lift-position", type=float,
+                   help="Measured, physically fixed lift coordinate in metres; required for --admittance hand")
     for name in ("zero-checked", "workspace-clear", "estop-ready", "fixed-support", "estimator-checked"):
         p.add_argument("--confirm-"+name, action="store_true")
     p.add_argument("--gate-on", type=float, default=1., help="Estimated per-arm joint torque norm activation threshold, Nm")
     p.add_argument("--gate-off", type=float, default=.6)
+    p.add_argument("--stiffness", type=float, default=100., help="Virtual hand spring, N/m (20-2000); lower yields further per newton")
+    p.add_argument("--max-force", type=float, default=8., help="Clip on the estimated hand force, N (8-40)")
+    p.add_argument("--force-deadband", type=float, default=.3,
+                   help="Estimated hand force that moves nothing, N (0 to below --max-force); "
+                        "travel is (force - deadband) / stiffness")
+    p.add_argument("--max-rotation", type=float, default=.05,
+                   help="Largest virtual hand rotation from the goal, rad (0.001-0.05); less leaves the wrist more travel")
+    p.add_argument("--nominal-gain-scale", type=float, default=1.,
+                   help="Scale on the servo gains the solver assumes when it bounds the gap between its "
+                        "reference and a measured joint (0.3-1); 0.4 lets a hand slide a joint 2.5 times further "
+                        "before the session stops. Nothing sent to the robot uses these gains")
+    p.add_argument("--rezero-after-arming", action="store_true",
+                   help="After Enter, wait for 1 s of stationary untouched feedback and retake the bias before yielding")
+    p.add_argument("--max-translation", type=float, default=.02, help="Largest virtual hand travel from the goal, m (0.005-0.10)")
+    p.add_argument("--reference-speed", type=float,
+                   help="Largest joint reference speed, rad/s: 0.05-0.40 and 0.30 by default for joint admittance, "
+                        "0.05-0.135 and 0.135 for hand admittance, whose hand speed scales with it")
     p.add_argument("--seconds", type=float, default=120.)
     p.add_argument("--port", type=int, default=8766)
     p.add_argument("--no-browser", action="store_true")
@@ -57,6 +101,24 @@ def validate(p, args):
         p.error("--port must be in [0,65535]")
     if not all(math.isfinite(x) for x in (args.gate_on, args.gate_off)) or not args.gate_on > args.gate_off > 0:
         p.error("Require gate-on > gate-off > 0")
+    joint = args.admittance == "joint"
+    if args.reference_speed is None:
+        args.reference_speed = .30 if joint else .135
+    if args.arm == "both" and not (joint and args.mode == "compliance"):
+        p.error("--arm both needs --mode compliance with --admittance joint")
+    for name, low in (("joint_stiffness", 1.), ("joint_deadband", 0.), ("joint_speed_deadband", 0.)):
+        values = getattr(args, name)
+        if values is not None and not all(math.isfinite(x) and low <= x <= 500. for x in values):
+            p.error(f"--{name.replace('_', '-')} needs seven values within [{low:g}, 500]")
+    for name, low, high in (("stiffness", 20., 2000.), ("max_translation", .005, .10),
+                            ("reference_speed", .05, .40 if joint else .135),
+                            ("max_force", 8., 40.), ("force_deadband", 0., 39.), ("max_rotation", .001, .05),
+                            ("nominal_gain_scale", .3, 1.), ("max_excursion", .02, .6),
+                            ("contact_damping", 1., 10.)):
+        if not (math.isfinite(getattr(args, name)) and low <= getattr(args, name) <= high):
+            p.error(f"--{name.replace('_', '-')} must be within [{low:g}, {high:g}]")
+    if args.force_deadband >= args.max_force:
+        p.error("--force-deadband must be below --max-force")
     if args.execute and not args.hardware:
         p.error("--execute is only valid with --hardware")
     if args.hardware and not all((args.left_url, args.right_url, args.robot_mapping)):
@@ -64,8 +126,8 @@ def validate(p, args):
     if args.execute and not all((args.confirm_zero_checked, args.confirm_workspace_clear, args.confirm_estop_ready)):
         p.error("--execute requires the existing zero-checked, workspace-clear and estop-ready confirmations")
     if args.mode == "compliance" and not args.check:
-        if args.lift_position is None or not math.isfinite(args.lift_position):
-            p.error("Compliance needs the actual fixed --lift-position in model metres")
+        if not joint and (args.lift_position is None or not math.isfinite(args.lift_position)):
+            p.error("Hand admittance needs the actual fixed --lift-position in model metres")
         if args.execute and not (args.confirm_fixed_support and args.confirm_estimator_checked):
             p.error("Compliance execution requires fixed-support and estimator-checked confirmations after observation tests")
     if args.replay is not None and not args.replay.is_file():
@@ -148,7 +210,14 @@ def main(argv=None):
     (args.output / "invocation.json").write_text(json.dumps({k: str(v) if isinstance(v, Path) else v
         for k, v in vars(args).items()}, indent=2)+"\n")
     source = PositionStreamSource(args.checkpoint, mapping, args.output, mode=args.mode, arm=args.arm,
-        lift_position=args.lift_position, gate_on=args.gate_on, gate_off=args.gate_off)
+        lift_position=args.lift_position, gate_on=args.gate_on, gate_off=args.gate_off,
+        stiffness=args.stiffness, max_translation=args.max_translation, reference_speed=args.reference_speed,
+        max_force=args.max_force, force_deadband=args.force_deadband,
+        rezero_after_arming=args.rezero_after_arming, max_rotation=args.max_rotation,
+        nominal_gain_scale=args.nominal_gain_scale, admittance=args.admittance,
+        joint_stiffness=args.joint_stiffness, joint_deadband=args.joint_deadband,
+        joint_speed_deadband=args.joint_speed_deadband, max_excursion=args.max_excursion,
+        contact_damping=args.contact_damping if args.admittance == "joint" else None)
     console, shared = Console(), Shared()
     server = None
     result = dict(completed=False, failure="startup incomplete")
@@ -201,9 +270,13 @@ def main(argv=None):
                 left_url=args.left_url, right_url=args.right_url, mapping=args.robot_mapping,
                 confirm_zero_checked=args.confirm_zero_checked, confirm_workspace_clear=args.confirm_workspace_clear,
                 confirm_estop_ready=args.confirm_estop_ready, max_seconds=args.seconds,
-                settings=ShaperSettings(max_speed_rad_s=.15, max_accel_rad_s2=.5),
+                # The transport's own limit stays one ninth above the reference generator's.
+                settings=ShaperSettings(max_speed_rad_s=args.reference_speed/.9,
+                                        max_accel_rad_s2=.5*args.reference_speed/.135),
                 poll=poll, cancelled=console.cancelled, report=report,
                 observe_motion=True, shadow_period_s=.01, expected_mapping_sha256=mapping.sha256)
+            if args.mode == "compliance" and args.admittance == "joint":
+                config.tracking_error_rad = JOINT_ADMITTANCE_TRACKING_LIMIT_RAD
             result = run_stream_hardware(config, source)
         else:
             result = replay(args, source, console, report)

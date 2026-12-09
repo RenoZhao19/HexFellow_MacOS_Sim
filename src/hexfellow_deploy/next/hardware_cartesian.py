@@ -30,6 +30,34 @@ _ARM14 = {"left": slice(0, 7), "right": slice(7, 14)}
 _ARM15 = {"left": slice(1, 8), "right": slice(8, 15)}
 _SOURCE_PROFILE = (PROJECT_ROOT / "robot_resources/config/control/motion_profiles"
                    / "x7-gp80-highspeed-fixed-base-v1.yaml")
+REFERENCE_SPEED_RAD_S = .135
+MEASURED_SPEED_RAD_S = 1.
+# Operator-selectable ceilings. The arm trails its reference by about 0.14 s of
+# travel. At 0.27 rad/s that is 0.037 rad, against the 0.041 rad the retained
+# nominal-effort rows allow a wrist joint: both sessions at that speed stopped
+# on their first push (2026-12-07). No speed above the default is offered.
+MAX_REFERENCE_SPEED_RAD_S = REFERENCE_SPEED_RAD_S
+MAX_TRANSLATION_M = .10
+# The source demo's 8 N clip sat below every push that opened the 4 Nm gate on
+# 2026-12-07 (median 15.5 N, 10th percentile 8.9 N), so the hand asked for the
+# whole travel each time. A session may raise the clip and widen the deadband.
+MAX_FORCE_N = 40.
+# Hand rotation costs wrist travel: on 2026-12-08 a sideways push at the 2 cm and
+# 0.05 rad limits put right joint 7 at the 0.15 rad excursion guard and the
+# session stopped; without the rotation the same push needs 0.10 rad.
+MAX_ROTATION_RAD = .05
+# The solver stops when the gap between its reference and a measured joint would
+# ask a nominal MIT servo (250 Nm/rad on joints 1 and 2) for 90% of peak torque:
+# about 0.17 rad. The POSITION transport never sends a command further than its
+# 0.04 rad leash from the measured joint, and on 2026-12-08 the motors gave no
+# more than about 15 Nm at any gap, so a firm hand slides a joint that far at a
+# third of the torque the rule assumes. Three sessions stopped that way. A session
+# may scale the gains the rule assumes; nothing sent to the robot depends on them.
+MIN_NOMINAL_GAIN_SCALE = .3
+# How quickly the solver may change its own reference speed. The source profile
+# allows more; what reaches the arm is still shaped by the POSITION session.
+REFERENCE_ACCELERATION_RAD_S2 = 8.
+REFERENCE_JERK_RAD_S3 = 800.
 
 
 def _vector(value, name):
@@ -54,7 +82,7 @@ def _per_arm(value, name):
     return {side: _scalar(values[side], f"{name}.{side}", positive=True) for side in SIDES}
 
 
-def _write_profile(directory):
+def _write_profile(directory, reference_speed=REFERENCE_SPEED_RAD_S, nominal_gain_scale=1.):
     """Bind the existing owned solver to a reproducible, narrower reference profile."""
     document = yaml.safe_load(_SOURCE_PROFILE.read_text())
     document["profile_id"] = "x7-next-position-reference-v1"
@@ -67,12 +95,31 @@ def _write_profile(directory):
         target_tracking_bandwidth_s_inv=3., target_feedforward_gain=0.,
         target_velocity_feedback_gain=0., low_acceleration_cost=20.,
         settled_low_acceleration_cost=20., settled_arm_damping_cost=20.)
-    document["arm_limits"]["velocity_rad_s"] = [.15] * 14
-    document["arm_limits"]["acceleration_rad_s2"] = [.5] * 14
-    document["arm_limits"]["jerk_rad_s3"] = [5.] * 14
+    # The measured arm may move faster than its reference: after a release a joint
+    # can break free of static friction and snap back. The POSITION session still
+    # brakes at its own, lower measured speed.
+    document["arm_limits"]["velocity_rad_s"] = [MEASURED_SPEED_RAD_S] * 14
+    faster = reference_speed / REFERENCE_SPEED_RAD_S
+    document["reference_velocity_fraction"] = reference_speed / MEASURED_SPEED_RAD_S
+    # A hand that holds or moves a joint leaves the reference ahead of it, and the
+    # retained nominal-effort rows then require the reference to slow at once.
+    # With 0.5 rad/s2 and 5 rad/s3 here that was impossible and the solver had
+    # no solution. Hand motion stays smooth through the virtual mass, the
+    # Cartesian target limits below and the acceleration cost above.
+    limits = document["arm_limits"]
+    limits["acceleration_rad_s2"] = [min(REFERENCE_ACCELERATION_RAD_S2, value)
+                                     for value in limits["acceleration_rad_s2"]]
+    limits["jerk_rad_s3"] = [min(REFERENCE_JERK_RAD_S3, value) for value in limits["jerk_rad_s3"]]
+    # The preview predicts a nominal MIT servo's torque while the measured joint
+    # keeps its speed for the whole braking horizon (4 s at the measured limit
+    # above). A hand moving the arm fails that prediction; no MIT torque is sent.
+    document["mit_effort_preview"] = "none"
+    if nominal_gain_scale != 1.:
+        for name in ("kp", "kd"):
+            document["mit"][name] = [nominal_gain_scale * value for value in document["mit"][name]]
     document["target_limits"].update(
-        linear_velocity_m_s=.05, angular_velocity_rad_s=.15,
-        linear_acceleration_m_s2=.25, angular_acceleration_rad_s2=.6,
+        linear_velocity_m_s=.05 * faster, angular_velocity_rad_s=.15,
+        linear_acceleration_m_s2=.25 * faster, angular_acceleration_rad_s2=.6,
         linear_jerk_m_s3=2., angular_jerk_rad_s3=5.)
     document["qualification"] = {"hardware": "uncommissioned", "simulation": "candidate"}
     document["provenance"]["next_position_reference"] = (
@@ -104,7 +151,9 @@ class FixedGoalAdmittance:
     """
 
     def __init__(self, lift_position, selected_arm="right", *, profile_directory=None,
-                 gate_on=1.0, gate_off=.6, stiffness=100., max_translation=.02):
+                 gate_on=1.0, gate_off=.6, stiffness=100., max_translation=.02,
+                 reference_speed=REFERENCE_SPEED_RAD_S, max_force=8., force_deadband=.3,
+                 max_rotation=MAX_ROTATION_RAD, nominal_gain_scale=1.):
         self.lift_position = _scalar(lift_position, "lift_position")
         if self.lift_position > FIXED_LIFT_MAX_M:
             raise ValueError(f"Fixed lift position must be within [0, {FIXED_LIFT_MAX_M}] m")
@@ -114,13 +163,27 @@ class FixedGoalAdmittance:
         self.inactive_arm = "left" if selected_arm == "right" else "right"
         stiffness = _scalar(stiffness, "stiffness", positive=True)
         max_translation = _scalar(max_translation, "max_translation", positive=True)
-        if max_translation > .02:
-            raise ValueError("Initial hardware reference envelope is limited to 0.02 m")
+        if max_translation > MAX_TRANSLATION_M:
+            raise ValueError(f"Hardware reference envelope is limited to {MAX_TRANSLATION_M} m")
+        reference_speed = _scalar(reference_speed, "reference_speed", positive=True)
+        if reference_speed > MAX_REFERENCE_SPEED_RAD_S:
+            raise ValueError(f"Joint reference speed is limited to {MAX_REFERENCE_SPEED_RAD_S} rad/s")
+        max_force = _scalar(max_force, "max_force", positive=True)
+        force_deadband = _scalar(force_deadband, "force_deadband")
+        if max_force > MAX_FORCE_N or force_deadband >= max_force:
+            raise ValueError(f"Virtual force clip is limited to {MAX_FORCE_N} N and must exceed its deadband")
+        max_rotation = _scalar(max_rotation, "max_rotation", positive=True)
+        if max_rotation > MAX_ROTATION_RAD:
+            raise ValueError(f"Virtual hand rotation is limited to {MAX_ROTATION_RAD} rad")
+        nominal_gain_scale = _scalar(nominal_gain_scale, "nominal_gain_scale", positive=True)
+        if not MIN_NOMINAL_GAIN_SCALE <= nominal_gain_scale <= 1.:
+            raise ValueError(f"Nominal servo gain scale must be within [{MIN_NOMINAL_GAIN_SCALE}, 1]")
+        faster = reference_speed / REFERENCE_SPEED_RAD_S
         self.settings = ComplianceConfig(
             stiffness_position=stiffness, damping_ratio=1.2,
-            max_translation=max_translation, max_rotation=.05,
-            max_linear_speed=.05, max_angular_speed=.15,
-            max_force=8., max_moment=.5)
+            max_translation=max_translation, max_rotation=max_rotation,
+            max_linear_speed=.05 * faster, max_angular_speed=.15,
+            max_force=max_force, force_deadband=force_deadband, max_moment=.5)
         thresholds_on = _per_arm(gate_on, "gate_on")
         thresholds_off = _per_arm(gate_off, "gate_off")
         self.gates = {side: TorqueFeedbackGate(
@@ -130,7 +193,7 @@ class FixedGoalAdmittance:
         if profile_directory is None:
             self._temporary_profile = tempfile.TemporaryDirectory(prefix="next_hardware_")
             profile_directory = self._temporary_profile.name
-        self.profile_path = _write_profile(profile_directory)
+        self.profile_path = _write_profile(profile_directory, reference_speed, nominal_gain_scale)
         load_umi()
         # Preserve the owned runtime's shared-library import ordering.
         import qpsolvers  # noqa: F401
@@ -170,11 +233,45 @@ class FixedGoalAdmittance:
             locked_joints=list(locked), dt_s=self.settings.dt,
             max_translation_m=max_translation, max_rotation_rad=self.settings.max_rotation,
             max_linear_speed_m_s=self.settings.max_linear_speed,
-            max_joint_reference_speed_rad_s=.15,
+            max_joint_reference_speed_rad_s=reference_speed, stiffness_n_m=stiffness,
+            max_force_n=max_force, force_deadband_n=force_deadband,
+            nominal_servo_gain_scale=nominal_gain_scale,
         )
         self._started = False
         self._fault = None
         self.last_result = None
+        self.last_failure = None
+
+    def _describe_rejection(self, result, q14, qdot14):
+        """Name the limits that left the solver no admissible joint speed."""
+        details = result.diagnostics.fault_details or {}
+        arm = _ARM14[self.selected_arm]
+        # After a rejection the core returns its last accepted reference.
+        gap = result.positions[1:][arm] - q14[arm]
+        # Solver order is the lift, then left and right arm joints 1 to 7.
+        label = lambda index: ("lift" if index == 0 else
+                               f"{'left' if index < 8 else 'right'} joint {(index-1) % 7 + 1}")
+        conflicts = [dict(joint=label(item["index"]), lower_limit=item["lower_constraint"],
+                          minimum_speed_rad_s=item["minimum_velocity"],
+                          upper_limit=item["upper_constraint"],
+                          maximum_speed_rad_s=item["maximum_velocity"])
+                     for item in details.get("scalar_conflicts") or ()]
+        worst = int(np.argmax(np.abs(gap)))
+        if conflicts:
+            summary = "; ".join(
+                f"{c['joint']}: {c['lower_limit']} needs at least {c['minimum_speed_rad_s']:+.3f} rad/s "
+                f"but {c['upper_limit']} allows at most {c['maximum_speed_rad_s']:+.3f} rad/s"
+                for c in conflicts[:3])
+        elif result.diagnostics.fault_kind == "qp_no_solution":
+            summary = "no single joint's limits contradict each other"
+        else:
+            summary = ""
+        if summary:
+            summary = (f" [{summary}; {self.selected_arm} joint {worst+1} reference leads the "
+                       f"measured joint by {gap[worst]:+.3f} rad at {qdot14[arm][worst]:+.3f} rad/s]")
+        return dict(summary=summary, fault_kind=result.diagnostics.fault_kind, conflicts=conflicts,
+                    reference_minus_measured_rad=gap.tolist(),
+                    measured_speed_rad_s=qdot14[arm].tolist())
 
     def _q15(self, q14):
         return np.r_[self.lift_position, q14]
@@ -288,7 +385,10 @@ class FixedGoalAdmittance:
                                 feedback_received=None, feedback_policy="strict")
         self.last_result = result
         if not result.executable or result.diagnostics.fault is not None:
-            raise RuntimeError(f"Owned IK rejected reference: {result.diagnostics.fault or result.diagnostics.status}")
+            self.last_failure = self._describe_rejection(result, q14, qdot14)
+            raise RuntimeError(f"Owned IK rejected reference: "
+                               f"{result.diagnostics.fault or result.diagnostics.status}"
+                               f"{self.last_failure['summary']}")
         output = result.positions[1:].copy()
         inactive = _ARM14[self.inactive_arm]
         # Locks preserve command history, not incoming encoder noise or drift.

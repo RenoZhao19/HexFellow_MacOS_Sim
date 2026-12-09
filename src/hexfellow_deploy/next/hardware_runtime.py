@@ -7,17 +7,24 @@ and diagnostic disk writes; the transport retains ownership and stop authority.
 from __future__ import annotations
 
 from collections import deque
+import ctypes
+import gc
 import json
 import math
 import multiprocessing as mp
 from pathlib import Path
 from queue import Empty, Full
+import sys
 import time
 
 import numpy as np
 
 SIDES = ("left", "right")
 PARTS = {"left": slice(0, 7), "right": slice(7, 14)}
+# About 60 ms of 250 Hz telemetry, so a dropped packet does not lose its frames.
+RECENT_FRAMES = 16
+# Stationary 100 Hz grids that retake the bias after arming.
+REZERO_SAMPLES = 100
 
 
 def plain(value):
@@ -57,23 +64,51 @@ class DemoEngine:
 
     def __init__(self, estimator, sampler, *, mode, arm, lift_position=None,
                  profile_directory=None, gate_on=1., gate_off=.6, controller_factory=None,
-                 clock=time.monotonic):
-        if mode not in ("monitor", "compliance") or arm not in SIDES:
+                 clock=time.monotonic, stiffness=None, max_translation=None, reference_speed=None,
+                 max_force=None, force_deadband=None, rezero_after_arming=False,
+                 max_rotation=None, nominal_gain_scale=None, admittance="hand",
+                 joint_stiffness=None, joint_deadband=None, max_excursion=None,
+                 joint_speed_deadband=None, contact_damping=None):
+        if admittance not in ("hand", "joint"):
+            raise ValueError("admittance must be hand or joint")
+        # Both arms may yield only joint by joint; the hand-goal solver moves one.
+        joint = mode == "compliance" and admittance == "joint"
+        if mode not in ("monitor", "compliance") or arm not in (*SIDES, "both") or (arm == "both" and not joint):
             raise ValueError("Invalid demo mode or arm")
+        if not isinstance(rezero_after_arming, bool):
+            raise ValueError("rezero_after_arming must be boolean")
         self.estimator, self.sampler = estimator, sampler
         self.mode, self.arm = mode, arm
         self.lift_position, self.profile_directory = lift_position, profile_directory
         self.gate_on, self.gate_off = gate_on, gate_off
         self.clock = clock
         self.controller = None
+        # Joint travel grows with the hand travel allowed: 0.15 rad per 2 cm.
+        self.excursion = .15*max(1., (.02 if max_translation is None else max_translation)/.02)
         # Model/IK imports and profile construction finish before the parent is
         # allowed to open either physical endpoint.
-        if mode == "compliance":
+        if joint:
+            if controller_factory is None:
+                from .hardware_joint import JointAdmittance
+                controller_factory = JointAdmittance
+            chosen = dict(stiffness=joint_stiffness, deadband=joint_deadband,
+                          speed_deadband=joint_speed_deadband, contact_damping=contact_damping,
+                          max_excursion=max_excursion, reference_speed=reference_speed)
+            self.controller = controller_factory(
+                arm, **{name: value for name, value in chosen.items() if value is not None})
+            # The controller keeps its reference inside its own travel limit.
+            self.excursion = getattr(self.controller, "max_excursion", self.excursion) + 1e-9
+        elif mode == "compliance":
             if controller_factory is None:
                 from .hardware_cartesian import FixedGoalAdmittance
                 controller_factory = FixedGoalAdmittance
+            chosen = dict(stiffness=stiffness, max_translation=max_translation,
+                          reference_speed=reference_speed, max_force=max_force,
+                          force_deadband=force_deadband, max_rotation=max_rotation,
+                          nominal_gain_scale=nominal_gain_scale)
             self.controller = controller_factory(lift_position, selected_arm=arm,
-                profile_directory=profile_directory, gate_on=gate_on, gate_off=gate_off)
+                profile_directory=profile_directory, gate_on=gate_on, gate_off=gate_off,
+                **{name: value for name, value in chosen.items() if value is not None})
         self.controller_started = False
         self.controller_warmed = mode == "monitor"
         self.controller_active = False
@@ -81,19 +116,35 @@ class DemoEngine:
         self.generation = None
         self.bias = None
         self.calibration = deque(maxlen=200)
+        # Arming puts the reference at the measured posture, the arm then sags by
+        # the servo's standing error and the held torque steps (1.3 Nm on right
+        # joint 2, 2026-12-07). When asked, feedback waits while the bias is retaken.
+        self.rezero_after_arming = rezero_after_arming
+        self.settle = None
         self.previous_state = None
         self.was_ready = False
         self.goal_q = None
         self.last_status = None
+        self.packet_started = None
+        # Every grid finished in the current packet, and the one being worked on.
+        self.completed = []
+        self.attempt = None
 
     def process(self, packet):
         now, state = packet["now"], packet["state"]
+        self.packet_started = self.clock()
+        self.completed, self.attempt = [], None
         generation = packet.get("generation", 0)
         if state != "follow" or generation != self.generation:
             self.controller_active = False
             self.goal_q = None
+            self.settle = None
         self.generation = generation
         for side in SIDES:
+            received = self.sampler.frames[side]
+            for value in packet.get("recent", {}).get(side, ()):
+                if not received or value[0] > received[-1][0]:
+                    self.sampler.push(side, value[0], value[1:8], value[8:15], value[15:22])
             row = packet["frames"][side]
             self.sampler.push(side, row["received"], row["q"], row["qdot"], row["tau_motor"])
         last, sample, status = None, None, None
@@ -102,8 +153,10 @@ class DemoEngine:
             if item is None:
                 break
             sample = item
+            self.attempt = (item, None)
             last = self.estimator.append(time_s=item["time_s"], q=item["q"],
                 qdot=item["qdot"], tau_motor=item["tau_motor"])
+            self.attempt = (item, last)
             if not last["ready"]:
                 self.calibration.clear()
                 if self.was_ready and state == "follow":
@@ -136,7 +189,51 @@ class DemoEngine:
                     self.controller_started, self.controller_time = True, item["time_s"]
             # Advance integration once per accepted grid, including catch-up.
             status = self._status_and_target(packet, sample, last)
+            self.completed.append(status)
         return status
+
+    def fault_record(self, packet, error):
+        """The input whose processing failed, laid out like a completed grid.
+
+        A stop is diagnosed from this row: it holds the measurements the failing
+        step received, which no completed row contains.
+        """
+        record = dict(phase="fault", mode=self.mode, reason=f"{type(error).__name__}: {error}",
+            input_time_s=packet["now"], state=packet["state"], generation=packet.get("generation", 0),
+            target=packet["reference"], bias_nm=None if self.bias is None else self.bias.copy())
+        if self.attempt is not None:
+            sample, last = self.attempt
+            residual = None if last is None else last["residual"]
+            prediction = None if last is None else last["prediction"]
+            record.update(time_s=sample["time_s"], q=sample["q"], qdot=sample["qdot"],
+                feedback_times=sample.get("feedback_times"), feedback_ages=sample.get("feedback_ages"))
+            for side, sl in PARTS.items():
+                record[side] = dict(motor=sample["tau_motor"][sl],
+                    free=None if prediction is None else prediction[sl],
+                    residual=None if residual is None else residual[sl])
+        failure = getattr(self.controller, "last_failure", None)
+        if failure is not None:
+            record["ik_failure"] = failure
+        return record
+
+    def _retake_bias(self, sample, residual):
+        """One armed, feedback-off grid; returns its residual against the bias in force.
+
+        The same rule as the startup capture, over one second: every joint of
+        both arms at rest and within 0.005 rad. Motion starts the second again.
+        Feedback is enabled from the grid after the bias is replaced.
+        """
+        if np.max(np.abs(sample["qdot"])) > .01:
+            self.settle.clear()
+        else:
+            self.settle.append((sample["q"].copy(), residual.copy()))
+            if len(self.settle) == REZERO_SAMPLES:
+                if np.max(np.ptp(np.stack([v[0] for v in self.settle]), axis=0)) <= .005:
+                    self.bias = np.median(np.stack([v[1] for v in self.settle]), axis=0)
+                    self.settle = None
+                else:
+                    self.settle.popleft()
+        return residual-self.bias
 
     def _status_and_target(self, packet, sample, last):
         now, state = packet["now"], packet["state"]
@@ -153,19 +250,39 @@ class DemoEngine:
             if not ready:
                 raise ValueError("Compliance requires complete history and stationary calibration")
             if not self.controller_active:
-                target = self.controller.start(sample["q"], sample["qdot"], sample["time_s"],
-                    reacquire=self.controller_started)
-                self.goal_q = sample["q"].copy()
+                if hasattr(self.controller, "set_bounds"):
+                    # Joint admittance returns to the reference being held, not to the
+                    # measured posture, which rests short of it under gravity.
+                    target = self.controller.start(sample["q"], sample["qdot"], sample["time_s"],
+                        reacquire=self.controller_started, reference14=target)
+                    self.goal_q = target.copy()
+                else:
+                    target = self.controller.start(sample["q"], sample["qdot"], sample["time_s"],
+                        reacquire=self.controller_started)
+                    self.goal_q = sample["q"].copy()
                 self.controller_active = self.controller_started = True
+                self.settle = deque(maxlen=REZERO_SAMPLES) if self.rezero_after_arming else None
             else:
+                settling = self.settle is not None
+                if settling:
+                    corrected = self._retake_bias(sample, residual)
+                bounds = packet.get("bounds") or {}
+                if hasattr(self.controller, "set_bounds") and all(side in bounds for side in SIDES):
+                    self.controller.set_bounds(*(np.r_[bounds["left"][edge], bounds["right"][edge]]
+                                                 for edge in ("low", "high")))
                 # Motor-minus-free is reaction torque; negate for on-robot load.
                 target, control_status = self.controller.step(sample["q"], sample["qdot"],
-                    -corrected, sample["time_s"], enabled=True, control_time_s=self.clock())
+                    -corrected, sample["time_s"], enabled=not settling, control_time_s=self.clock())
             self.controller_time = sample["time_s"]
-            if not 0 <= self.clock()-sample["time_s"] <= .04:
-                raise ValueError("Compliance result exceeded the 40 ms feedback completion deadline")
-            if np.max(np.abs(target-self.goal_q)) > .15:
-                raise ValueError("Compliant joint reference exceeds the 0.15 rad demo excursion")
+            finished = self.clock()
+            if not 0 <= finished-sample["time_s"] <= .04:
+                # Say where the time went: the next occurrence must identify its cause.
+                raise ValueError("Compliance result exceeded the 40 ms feedback completion deadline "
+                    f"(sample to packet {1e3*(now-sample['time_s']):.0f} ms, "
+                    f"packet delivery {1e3*(self.packet_started-now):.0f} ms, "
+                    f"worker compute {1e3*(finished-self.packet_started):.0f} ms)")
+            if np.max(np.abs(target-self.goal_q)) > self.excursion:
+                raise ValueError(f"Compliant joint reference exceeds the {self.excursion:.2f} rad demo excursion")
         for side in SIDES:
             bounds = packet.get("bounds", {}).get(side)
             if bounds is not None:
@@ -177,7 +294,10 @@ class DemoEngine:
             generation=packet.get("generation", 0), controller_warmed=self.controller_warmed,
             history_fill=last.get("history_fill", 0), history_required=self.estimator.history,
             estimator_age_s=now-sample["time_s"], calibration_samples=len(self.calibration),
-            reason=None if ready else "Keep both arms stationary and untouched for history + 2 s bias capture",
+            settling_samples=None if self.settle is None else len(self.settle),
+            reason=("Keep both arms stationary and untouched for history + 2 s bias capture" if not ready
+                    else "Armed: keep both arms untouched for 1 s while the bias is retaken"
+                    if self.settle is not None and state == "follow" else None),
             bias_nm=None if self.bias is None else self.bias.copy(),
             sampling="causal host-receive 100 Hz grid; age <=25 ms; inter-arm skew <=10 ms",
             feedback_times=sample.get("feedback_times"), feedback_ages=sample.get("feedback_ages"),
@@ -194,6 +314,50 @@ class DemoEngine:
         return status
 
 
+def prioritise_worker_thread():
+    """Ask for periodic real-time scheduling of the calling thread; report the outcome.
+
+    Inference plus IK take about 8 ms of every 10 ms grid, and two grids can
+    arrive together. Under ordinary scheduling another program's burst delays
+    one step past the 40 ms completion deadline. This changes only this thread,
+    needs no privilege, and a refusal leaves ordinary scheduling in place.
+    """
+    # Loaded modules never become garbage; keep full collections off them.
+    gc.collect()
+    gc.freeze()
+    result = dict(policy="ordinary", realtime_guarantee=False)
+    if sys.platform != "darwin":
+        return result
+    try:
+        lib = ctypes.CDLL(None)
+
+        class Timebase(ctypes.Structure):
+            _fields_ = [("numer", ctypes.c_uint32), ("denom", ctypes.c_uint32)]
+
+        class TimeConstraint(ctypes.Structure):
+            _fields_ = [("period", ctypes.c_uint32), ("computation", ctypes.c_uint32),
+                        ("constraint", ctypes.c_uint32), ("preemptible", ctypes.c_int)]
+
+        base = Timebase()
+        lib.mach_timebase_info(ctypes.byref(base))
+        ticks = lambda seconds: int(seconds*1e9*base.denom/base.numer)
+        policy = TimeConstraint(ticks(.01), ticks(.006), ticks(.01), 1)
+        lib.pthread_self.restype = ctypes.c_void_p
+        lib.pthread_mach_thread_np.argtypes = [ctypes.c_void_p]
+        lib.pthread_mach_thread_np.restype = ctypes.c_uint32
+        lib.thread_policy_set.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_uint32]
+        code = lib.thread_policy_set(lib.pthread_mach_thread_np(lib.pthread_self()), 2,
+                                     ctypes.byref(policy), 4)
+        if code == 0:
+            result.update(policy="macos_time_constraint", period_s=.01, computation_s=.006,
+                          constraint_s=.01)
+        else:
+            result["refused"] = f"thread_policy_set returned {code}"
+    except (OSError, AttributeError) as error:
+        result["refused"] = f"{type(error).__name__}: {error}"
+    return result
+
+
 def _worker(checkpoint, options, incoming, outgoing, stopped):
     try:
         from .live import LiveTorqueEstimator, CausalArmSampler
@@ -202,6 +366,7 @@ def _worker(checkpoint, options, incoming, outgoing, stopped):
         metadata = dict(estimator.metadata)
         if engine.controller is not None:
             metadata["controller"] = engine.controller.metadata
+        metadata["worker_scheduling"] = prioritise_worker_thread()
         outgoing.put(dict(kind="loaded", metadata=metadata))
         with Path(options["trace"]).open("x") as trace:
             while not stopped.is_set():
@@ -209,9 +374,18 @@ def _worker(checkpoint, options, incoming, outgoing, stopped):
                     packet = incoming.get(timeout=.1)
                 except Empty:
                     continue
-                result = engine.process(packet)
+                failure = None
+                try:
+                    result = engine.process(packet)
+                except Exception as error:
+                    failure = error
+                # One packet can complete two grids; a replay needs every one.
+                for status in engine.completed:
+                    trace.write(json.dumps(plain(status), allow_nan=False)+"\n")
+                if failure is not None:
+                    trace.write(json.dumps(plain(engine.fault_record(packet, failure)), allow_nan=False)+"\n")
+                    raise failure
                 if result is not None:
-                    trace.write(json.dumps(plain(result), allow_nan=False)+"\n")
                     replace_latest(outgoing, dict(kind="sample", data=result))
     except BaseException as error:
         replace_latest(outgoing, dict(kind="fault", reason=f"{type(error).__name__}: {error}"))
@@ -225,7 +399,12 @@ class PositionStreamSource:
     """
 
     def __init__(self, checkpoint, mapping, output, *, mode="monitor", arm="right",
-                 lift_position=None, gate_on=1., gate_off=.6, clock=time.monotonic):
+                 lift_position=None, gate_on=1., gate_off=.6, clock=time.monotonic,
+                 stiffness=None, max_translation=None, reference_speed=None,
+                 max_force=None, force_deadband=None, rezero_after_arming=False,
+                 max_rotation=None, nominal_gain_scale=None, admittance="hand",
+                 joint_stiffness=None, joint_deadband=None, max_excursion=None,
+                 joint_speed_deadband=None, contact_damping=None):
         self.mapping, self.clock = mapping, clock
         self.mode, self.arm = mode, arm
         self.context = mp.get_context("spawn")
@@ -233,12 +412,20 @@ class PositionStreamSource:
         self.stopped = self.context.Event()
         options = dict(trace=str(Path(output)/"diagnostic_samples.jsonl"), engine=dict(
             mode=mode, arm=arm, lift_position=lift_position,
-            profile_directory=str(Path(output)/"controller"), gate_on=gate_on, gate_off=gate_off))
+            profile_directory=str(Path(output)/"controller"), gate_on=gate_on, gate_off=gate_off,
+            stiffness=stiffness, max_translation=max_translation, reference_speed=reference_speed,
+            max_force=max_force, force_deadband=force_deadband,
+            rezero_after_arming=rezero_after_arming, max_rotation=max_rotation,
+            nominal_gain_scale=nominal_gain_scale, admittance=admittance,
+            joint_stiffness=joint_stiffness, joint_deadband=joint_deadband, max_excursion=max_excursion,
+            joint_speed_deadband=joint_speed_deadband, contact_damping=contact_damping))
         self.process = self.context.Process(target=_worker,
             args=(str(checkpoint), options, self.incoming, self.outgoing, self.stopped), daemon=True)
         self.last = self.fault = None
         self.state, self.bounds = "hold", {}
         self.generation, self.changed_at, self.reference = 0, None, None
+        self.pending = {side: deque(maxlen=RECENT_FRAMES) for side in SIDES}
+        self.recent = {side: deque(maxlen=RECENT_FRAMES) for side in SIDES}
         self.metadata = {}
         self.started = False
 
@@ -267,6 +454,29 @@ class PositionStreamSource:
             raise ValueError("NEXT demo requires measured feedback from both arms")
         self.bounds = {s: dict(low=acquired[s]["low"].copy(), high=acquired[s]["high"].copy()) for s in SIDES}
 
+    def on_frame(self, side, row):
+        """Keep one telemetry frame. Called from the SDK receive thread; only appends.
+
+        The control loop reads about 100 of the 250 frames a second. With those
+        alone, a grid that falls between the two arms' frames pairs one arm's
+        new frame with the other's previous one, beyond the inter-arm skew limit.
+        """
+        if row is not None:
+            self.pending[side].append(row)
+
+    def _measured(self, side, row, q, qdot):
+        effort = row.get("effort_sdk_nm")
+        if effort is None:
+            raise ValueError(f"{side}: missing measured SDK effort")
+        return dict(received=float(row["received"]), device_time=row.get("timestamp"),
+            q=np.array(q, copy=True), qdot=np.array(qdot, copy=True),
+            tau_motor=self.mapping.arm_effort(side, effort))
+
+    def _remember(self, side, measured):
+        recent = self.recent[side]
+        if not recent or measured["received"] > recent[-1][0]:
+            recent.append(np.r_[measured["received"], measured["q"], measured["qdot"], measured["tau_motor"]])
+
     def on_feedback(self, frames, *, now, reference, state):
         if state != self.state:
             self.generation += 1
@@ -277,14 +487,17 @@ class PositionStreamSource:
             raise ValueError("Both physical arms are required; missing readings are never zero-filled")
         rows = {}
         for side in SIDES:
-            frame, row = frames[side], frames[side]["row"]
-            effort = row.get("effort_sdk_nm")
-            if effort is None:
-                raise ValueError(f"{side}: missing measured SDK effort")
-            rows[side] = dict(received=float(row["received"]), device_time=row.get("timestamp"),
-                q=np.array(frame["q"], copy=True), qdot=np.array(frame["qdot"], copy=True),
-                tau_motor=self.mapping.arm_effort(side, effort))
+            frame, pending = frames[side], self.pending[side]
+            rows[side] = self._measured(side, frame["row"], frame["q"], frame["qdot"])
+            # Frames since the previous tick, up to the one this tick validated.
+            while pending and pending[0]["received"] <= rows[side]["received"]:
+                row = pending.popleft()
+                if row["received"] < rows[side]["received"]:
+                    self._remember(side, self._measured(side, row,
+                        *self.mapping.arm_state(side, row["pos"], row["vel"])))
+            self._remember(side, rows[side])
         replace_latest(self.incoming, dict(now=float(now), state=state, frames=rows,
+            recent={side: np.stack(self.recent[side]) for side in SIDES},
             reference=self.reference, bounds=self.bounds, generation=self.generation))
 
     def drain(self):

@@ -3,6 +3,7 @@
 The existing protobuf-backed fake rig exercises the real lease/wire gates;
 these tests never create an SDK connection or open a device.
 """
+from collections import deque
 import copy
 from queue import Queue
 import threading
@@ -14,7 +15,7 @@ import pytest
 from hexfellow_deploy.robotics.hardware.position_stream import shadow, stream
 from hexfellow_deploy.robotics.hardware import position_stream
 from hexfellow_deploy.robotics.hardware.next_position import PARTS
-from test_position_stream import COMMANDS, Rig, hardware_config
+from test_position_stream import COMMANDS, Rig, hardware_config, offset, sdk_positions
 
 
 class ObservingSource:
@@ -270,6 +271,43 @@ def test_matching_or_omitted_mapping_revision_preserves_dispatch(monkeypatch, ex
     assert result == {'completed': True, 'mapping_sha256': mapping.sha256}
 
 
+@pytest.mark.parametrize('execute', [False, True])
+@pytest.mark.parametrize('listens', [False, True])
+def test_every_telemetry_frame_reaches_a_listening_source(monkeypatch, execute, listens):
+    mapping = SimpleNamespace(sha256='revision', effective_review={'mapping_checked': True},
+                              data=dict(arms={side: dict(sdk_joint_names=[]) for side in PARTS}))
+
+    class Api:
+        def __init__(self, **kwargs):
+            pass
+
+        def close(self):
+            pass
+    monkeypatch.setattr(position_stream, '_load_vendor_sdk', lambda: (None, COMMANDS, 0))
+    monkeypatch.setattr(position_stream.RobotMapping, 'load', lambda _: mapping)
+    monkeypatch.setattr(position_stream, 'immediate_api_type', lambda sdk: None)
+    monkeypatch.setattr(position_stream, 'gated_api_type', lambda sdk, gate: Api)
+    monkeypatch.setattr(position_stream, '_wait_for_x7', lambda *args, **kwargs: SimpleNamespace())
+    monkeypatch.setattr(position_stream, '_device_identity', lambda device: ([], np.zeros(7), np.zeros(7)))
+    monkeypatch.setattr(position_stream, 'install_position_validator', lambda device: None)
+    monkeypatch.setattr(position_stream, 'TelemetryTap',
+                        lambda side, device: SimpleNamespace(value=f'{side} connected', on_update=None))
+    seen = []
+
+    def session(arms, *args):
+        for arm in arms:
+            for frame in ('first', 'second'):
+                arm['tap'].value = frame
+                if arm['tap'].on_update is not None:
+                    arm['tap'].on_update()
+        return {'completed': True}
+    monkeypatch.setattr(position_stream, 'stream', session)
+    monkeypatch.setattr(position_stream, 'shadow', session)
+    source = SimpleNamespace(on_frame=lambda side, row: seen.append((side, row))) if listens else SimpleNamespace()
+    assert position_stream.run_stream_hardware(hardware_config(execute=execute), source)['completed']
+    assert seen == ([(side, frame) for side in ('left', 'right') for frame in ('first', 'second')] if listens else [])
+
+
 def next_source_with_delayed_worker(rig, *, acknowledge=True):
     """Run the real source/stream contract with queued worker generations, no process."""
     from hexfellow_deploy.next.hardware_runtime import PositionStreamSource
@@ -282,6 +320,7 @@ def next_source_with_delayed_worker(rig, *, acknowledge=True):
     source.last = source.fault = None
     source.state, source.bounds, source.metadata = 'hold', {}, {}
     source.generation, source.changed_at, source.reference = 0, None, None
+    source.pending, source.recent = [{side: deque(maxlen=16) for side in PARTS} for _ in range(2)]
     source.started = False
     original_latest = source.latest
     generations, pending = {}, []
@@ -333,3 +372,52 @@ def test_next_missing_follow_acknowledgement_faults_even_with_fresh_old_generati
         np.testing.assert_allclose(rig.wire[side], np.tile(rig.start()[PARTS[side]],
                                                         (len(rig.wire[side]), 1)))
     rig.assert_released()
+
+
+def displaced_right_joint(rig, joint, amount):
+    """For 20 ms the right arm's feedback shows one joint ``amount`` rad from where it is.
+
+    Longer and the leash would drag the reference, and with it the simulated arm, away.
+    """
+    original = rig.read
+
+    def read(side):
+        row = original(side)
+        if 2. < rig.now < 2.02 and side == 'right':
+            shift = np.zeros(7)
+            shift[joint] = amount
+            row['pos'] = sdk_positions(rig.mapping, side, rig.state[side]['q']+shift)
+        return row
+    rig.read = read
+
+
+@pytest.mark.parametrize('joint,amount,limits,brakes', [
+    (0, .055, None, True),  # the usual 0.050 rad
+    (0, .055, (.060, .060, .060, .060, .050, .050, .050), False),
+    (3, .055, (.060, .060, .060, .060, .050, .050, .050), False),
+    (0, .065, (.060, .060, .060, .060, .050, .050, .050), True),
+    (4, .055, (.060, .060, .060, .060, .050, .050, .050), True),  # the wrist keeps 0.050 rad
+])
+def test_session_may_raise_the_tracking_limit_of_joints_one_to_four(monkeypatch, joint, amount, limits, brakes):
+    rig = Rig(monkeypatch)
+    rig.leader = offset(rig, 3.)
+    rig.events = [(.05, 'resume'), (2.5, 'finish')]
+    displaced_right_joint(rig, joint, amount)
+    result = rig.run(**({} if limits is None else dict(tracking_error_rad=limits)))
+    assert result['completed'] == (not brakes), result
+    assert result['tracking_error_limit_rad'] == list(limits or (.050,)*7)
+    if brakes:
+        assert 'right: excessive POSITION tracking error' in result['failure']
+    rig.assert_released()
+
+
+@pytest.mark.parametrize('limits', [
+    (.091, .060, .060, .060, .050, .050, .050), (.060, .060, .076, .060, .050, .050, .050),
+    (.060, .060, .060, .060, .051, .050, .050), (.060, .060, .060, .060, .050, .050),
+    (.060, .060, .060, float('nan'), .050, .050, .050), (.009, .060, .060, .060, .050, .050, .050)])
+def test_tracking_limit_outside_its_ceiling_is_rejected_before_acquisition(monkeypatch, limits):
+    rig = Rig(monkeypatch)
+    rig.events = [(.05, 'resume')]
+    result = rig.run(tracking_error_rad=limits)
+    assert not result['completed'] and 'Tracking-error limits need seven values' in result['failure']
+    assert rig.commands == [] and all(state['started'] == 0 for state in rig.state.values())

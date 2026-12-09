@@ -104,11 +104,26 @@ def test_route_required_and_mutually_exclusive(route, checkpoint):
       "--execute", "--confirm-zero-checked", "--confirm-workspace-clear", "--confirm-estop-ready",
       "--mode", "compliance", "--lift-position", ".4"], "fixed-support and estimator-checked"),
     (["--hardware", "--left-url", "left", "--right-url", "right", "--robot-mapping", "map.json", "--execute"], "existing zero-checked"),
-    (["--replay", "some.npz", "--mode", "compliance"], "actual fixed --lift-position"),
+    (["--replay", "some.npz", "--mode", "compliance", "--admittance", "hand"], "actual fixed --lift-position"),
+    (["--check", "--admittance", "hand", "--reference-speed", "0.2"], "--reference-speed must be within"),
+    (["--check", "--reference-speed", "0.41"], "--reference-speed must be within"),
+    (["--check", "--max-excursion", "0.7"], "--max-excursion must be within"),
+    (["--check", "--contact-damping", "0.5"], "--contact-damping must be within"),
+    (["--check", "--joint-deadband", "1", "1", "1", "1", "1", "1", "-1"], "--joint-deadband needs seven values"),
+    (["--check", "--joint-stiffness", "30", "30", "20", "20", "3", "3", "0"], "--joint-stiffness needs seven values"),
+    (["--check", "--joint-speed-deadband", "15", "15", "15", "10", "1", "1", "nan"], "--joint-speed-deadband needs seven values"),
+    (["--check", "--arm", "both"], "--arm both needs"),
+    (["--check", "--arm", "both", "--mode", "compliance", "--admittance", "hand"], "--arm both needs"),
     (["--check", "--seconds", "nan"], "finite and positive"),
     (["--check", "--seconds", "0"], "finite and positive"),
     (["--check", "--gate-on", ".5", "--gate-off", ".6"], "gate-on > gate-off"),
     (["--check", "--port", "65536"], "port must be"),
+    (["--check", "--stiffness", "2001"], "--stiffness must be within"),
+    (["--check", "--max-force", "41"], "--max-force must be within"),
+    (["--check", "--max-rotation", "0.06"], "--max-rotation must be within"),
+    (["--check", "--nominal-gain-scale", "0.2"], "--nominal-gain-scale must be within"),
+    (["--check", "--max-force", "20", "--force-deadband", "20"], "below --max-force"),
+    (["--check", "--force-deadband", "nan"], "--force-deadband must be within"),
 ])
 def test_invalid_options_reject_before_startup(flags, message, checkpoint, capsys):
     parser = cli.parser()
@@ -198,3 +213,13 @@ def test_real_offline_check_and_spawned_replay(tmp_path, checkpoint):
     guards = [json.loads(row) for row in audit.read_text().splitlines()]
     assert len({row["pid"] for row in guards}) >= 3  # Check, replay, spawned estimator.
     assert all(row["kind"] == "guard_installed" for row in guards)
+
+
+def test_joint_admittance_is_the_default_and_needs_no_lift_coordinate(checkpoint):
+    parser = cli.parser()
+    args = parser.parse_args(["--checkpoint", str(checkpoint), "--check", "--mode", "compliance", "--arm", "both"])
+    cli.validate(parser, args)
+    assert args.admittance == "joint" and args.reference_speed == .30 and args.lift_position is None
+    hand = parser.parse_args(["--checkpoint", str(checkpoint), "--check", "--admittance", "hand"])
+    cli.validate(parser, hand)
+    assert hand.reference_speed == .135
