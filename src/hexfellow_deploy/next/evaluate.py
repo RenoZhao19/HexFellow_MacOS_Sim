@@ -16,7 +16,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .checkpoint import LEGACY_FEATURE_ORDER, load_estimator, make_features
+from .checkpoint import ERROR_FEATURE_ORDER, LEGACY_FEATURE_ORDER, load_estimator, make_features
 
 
 # Retained for callers of the legacy trainer; new callers pass their feature order.
@@ -36,8 +36,10 @@ def read_episode(path, names, dt, feature_order=FEATURE_ORDER):
         t = np.asarray(data["time_s"], dtype=np.float64)
         q, v, torque = [np.asarray(data[k], dtype=np.float32)
                         for k in ("q", "qdot", "tau_motor")]
-        cmd = (np.asarray(data["q_cmd"], dtype=np.float32)
-               if feature_order == FEATURE_ORDER else None)
+        needs_command = feature_order in (LEGACY_FEATURE_ORDER, ERROR_FEATURE_ORDER)
+        if needs_command and "q_cmd" not in data:
+            raise ValueError(f"Tracking-error features require recorded q_cmd: {path}")
+        cmd = np.asarray(data["q_cmd"], dtype=np.float32) if needs_command else None
     if t.ndim != 1 or len(t) < 2:
         raise ValueError(f"Not enough timestamps: {path}")
     if any(a.shape != (len(t), len(names)) for a in (q, v, torque)):
@@ -136,7 +138,7 @@ def dataset_records(checkpoint):
 def resolve_training(checkpoint, override, names, dt, history, validation_override=None):
     """Use a saved suite baseline, or reconstruct our legacy trainer's baseline."""
     schema = checkpoint.get("schema_version", 1)
-    if schema in (2, 3):
+    if schema in (2, 3, 4):
         if override is not None or validation_override is not None:
             raise ValueError("Suite checkpoints already store their baseline and dataset "
                              "identities; omit --train-data and --validation-data.")
@@ -306,7 +308,7 @@ def main():
     baseline, excluded, baseline_info = resolve_training(
         checkpoint, args.train_data, names, dt, history, args.validation_data)
     excluded_hashes = {digest(path) for path in excluded}
-    if checkpoint.get("schema_version", 1) in (2, 3):
+    if checkpoint.get("schema_version", 1) in (2, 3, 4):
         # File hashes still identify used episodes after moving or deleting sources.
         excluded_hashes.update(row["sha256"] for row in dataset_records(checkpoint))
     episodes = []

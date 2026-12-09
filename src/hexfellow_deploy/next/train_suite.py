@@ -3,6 +3,14 @@
 Uses train-only input normalization. Validation chooses the checkpoint; test
 recordings are never loaded here. Both arm models are stored in one best.pt.
 Use --architecture shared to reproduce the legacy tracking-error baseline.
+Use --architecture independent-error to add q-q_cmd to each separate arm model
+(the input of FACTR 2, eq. 3, up to the sign its checkpoint contract fixes).
+
+The loss weights each joint's squared error by 1/variance of its training
+torque, which is the MSE of standardized targets: without it J1-J4 (about 1 Nm)
+leave J5-J7 (about 0.05 Nm) a negligible share. The same measure picks the
+checkpoint. Predictions and stored errors stay in Nm. --loss-weighting none
+restores the unweighted loss and the Nm selection of earlier checkpoints.
 """
 from __future__ import annotations
 
@@ -16,8 +24,8 @@ import numpy as np
 import torch
 from torch.utils.data import ConcatDataset, DataLoader, Dataset
 
-from .checkpoint import (HEXFELLOW_JOINT_NAMES, INDEPENDENT_ARCHITECTURE,
-                         LEGACY_FEATURE_ORDER, STATE_FEATURE_ORDER)
+from .checkpoint import (ERROR_FEATURE_ORDER, HEXFELLOW_JOINT_NAMES, INDEPENDENT_ARCHITECTURE,
+                         INDEPENDENT_ERROR_ARCHITECTURE, LEGACY_FEATURE_ORDER, STATE_FEATURE_ORDER)
 from .evaluate import collect_paths, dataset_records, digest, read_episode
 from .model import IndependentArmTorqueEstimator, TorqueEstimator
 
@@ -48,14 +56,16 @@ def build_dataset(episodes, mean, scale, history, moving_threshold):
 
 
 def fit_statistics(episodes, history):
-    """Call only on training episodes. The torque baseline uses final-row labels."""
+    """Call only on training episodes. The torque baseline and scale use final-row labels."""
     rows = np.concatenate([ep["features"] for ep in episodes]).astype(np.float64)
     mean = rows.mean(axis=0).astype(np.float32)
     scale = rows.std(axis=0).astype(np.float32)
     scale[scale < 1e-6] = 1.0
     labels = np.concatenate([ep["torque"][history-1:] for ep in episodes]).astype(np.float64)
     baseline = labels.mean(axis=0)
-    return mean, scale, baseline
+    target_scale = labels.std(axis=0)
+    target_scale[target_scale < 1e-6] = 1.0
+    return mean, scale, baseline, target_scale
 
 
 def manifest_info(source):
@@ -127,8 +137,8 @@ def resolve_sources(args, parser):
     if args.train is not None or args.val is not None:
         parser.error("Use --reuse-split-checkpoint alone, or explicit --train/--val paths.")
     saved = torch.load(args.reuse_split_checkpoint, map_location="cpu", weights_only=True)
-    if saved.get("schema_version") not in (2, 3):
-        parser.error("Reusing a split requires a schema-2 or schema-3 suite checkpoint.")
+    if saved.get("schema_version") not in (2, 3, 4):
+        parser.error("Reusing a split requires a schema-2, schema-3 or schema-4 suite checkpoint.")
     records = dataset_records(saved)
     for key, destination in (("training_source", "train"), ("validation_source", "val")):
         value = saved.get(key)
@@ -150,30 +160,34 @@ def check_reused_identities(saved_records, train_records, val_records):
             raise ValueError(f"The saved {role} episodes changed; choose explicit sources for a new split.")
 
 
-def train_epoch(model, loader, optimizer):
+def train_epoch(model, loader, optimizer, weight):
+    """`weight` multiplies each joint's squared error in the loss; the returned RMSE is in Nm."""
     model.train()
+    device = weight.device
     total_sse, total_values = 0.0, 0
     for inputs, targets, _ in loader:
         optimizer.zero_grad(set_to_none=True)
-        prediction = model(inputs)
-        loss = torch.nn.functional.mse_loss(prediction, targets)
+        squared = (model(inputs.to(device)) - targets.to(device)).square()
+        loss = (squared * weight).mean()
         if not torch.isfinite(loss):
             raise ValueError("Training loss became nonfinite.")
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0, error_if_nonfinite=True)
         optimizer.step()
-        total_sse += loss.item() * targets.numel()
+        total_sse += squared.detach().sum().item()
         total_values += targets.numel()
     return (total_sse / total_values) ** 0.5
 
 
-def validate(model, loader, baseline):
+def validate(model, loader, baseline, target_scale):
+    """`normalized_rmse` is the RMSE with each joint in units of `target_scale`."""
     model.eval()
     sse, moving_sse, baseline_sse = (torch.zeros(14, dtype=torch.float64) for _ in range(3))
     count = moving_count = 0
+    device = next(model.parameters()).device
     with torch.inference_mode():
         for inputs, targets, moving in loader:
-            prediction = model(inputs)
+            prediction = model(inputs.to(device)).cpu()  # float64 sums; MPS has no float64
             if not torch.isfinite(prediction).all():
                 raise ValueError("Validation prediction became nonfinite.")
             squared = (prediction.double() - targets.double()).square()
@@ -183,6 +197,8 @@ def validate(model, loader, baseline):
             count += len(targets)
             moving_count += int(moving.sum())
     return dict(rmse_nm=float(torch.sqrt(sse.sum() / (count * 14))),
+                normalized_rmse=float(torch.sqrt(
+                    (sse / count / torch.as_tensor(target_scale).square()).mean())),
                 moving_rmse_nm=float(torch.sqrt(moving_sse.sum() / (moving_count * 14)))
                     if moving_count else None,
                 baseline_rmse_nm=float(torch.sqrt(baseline_sse.sum() / (count * 14))),
@@ -196,13 +212,22 @@ def main():
     p.add_argument("--val", type=Path, help="The same for validation; a folder of recordings can serve both")
     p.add_argument("--reuse-split-checkpoint", type=Path,
                    help="Reuse an existing suite checkpoint's exact data split; train fresh weights")
-    p.add_argument("--architecture", choices=("independent", "shared"), default="independent",
-                   help="Independent q/qdot arm models (default), or the legacy shared baseline")
+    p.add_argument("--architecture", choices=("independent", "independent-error", "shared"),
+                   default="independent",
+                   help="Separate q/qdot arm models (default), separate q/qdot/(q-q_cmd) arm models, "
+                        "or the legacy shared baseline")
     p.add_argument("--output", type=Path, required=True, help="New folder for best.pt and learning curves")
     p.add_argument("--epochs", type=int, default=50)
     p.add_argument("--batch-size", type=int, default=128)
     p.add_argument("--learning-rate", type=float, default=1e-3)
     p.add_argument("--patience", type=int, default=10)
+    p.add_argument("--min-delta", type=float, default=0.,
+                   help="A validation MSE (in the selection measure) must fall by more than this to count "
+                        "as an improvement; FACTR 2 uses 1e-5 with --patience 20")
+    p.add_argument("--device", default="cpu", help="cpu (default), mps or cuda; checkpoints are stored on CPU")
+    p.add_argument("--loss-weighting", choices=("variance", "none"), default="variance",
+                   help="Weight each joint's squared error by 1/variance of its training torque (default), "
+                        "or not at all")
     p.add_argument("--threads", type=int, default=4, help="CPU threads; CPU training keeps Mac setup simple")
     p.add_argument("--seed", type=int, default=0, help="Model initialization/shuffle seed, not collection seed")
     args = p.parse_args()
@@ -210,15 +235,22 @@ def main():
         p.error("Epochs, batch size, patience and threads must be positive; seed must be nonnegative.")
     if not np.isfinite(args.learning_rate) or args.learning_rate <= 0:
         p.error("Learning rate must be finite and positive.")
+    if not np.isfinite(args.min_delta) or args.min_delta < 0:
+        p.error("The minimum improvement must be finite and nonnegative.")
+    device = torch.device(args.device)
     if args.output.exists():
         p.error("Output exists; use a new folder to retain previous checkpoints.")
     torch.set_num_threads(args.threads)
     torch.manual_seed(args.seed)
     history, dt, threshold = 50, 0.01, 0.02
     saved_records = resolve_sources(args, p)
-    independent = args.architecture == "independent"
-    feature_order = STATE_FEATURE_ORDER if independent else LEGACY_FEATURE_ORDER
-    architecture = INDEPENDENT_ARCHITECTURE if independent else "shared_lstm"
+    independent = args.architecture != "shared"
+    with_error = args.architecture == "independent-error"
+    feature_order = (ERROR_FEATURE_ORDER if with_error else
+                     STATE_FEATURE_ORDER if independent else LEGACY_FEATURE_ORDER)
+    architecture = (INDEPENDENT_ERROR_ARCHITECTURE if with_error else
+                    INDEPENDENT_ARCHITECTURE if independent else "shared_lstm")
+    schema = 4 if with_error else 3 if independent else 2
     train_episodes, train_records, names, train_audit = load_split(
         args.train, "train", history=history, dt=dt, feature_order=feature_order)
     if independent and names != HEXFELLOW_JOINT_NAMES:
@@ -227,13 +259,18 @@ def main():
         args.val, "validation", names, history, dt, feature_order)
     validate_split_separation(args.train, args.val, train_records, val_records)
     check_reused_identities(saved_records, train_records, val_records)
-    mean, scale, baseline = fit_statistics(train_episodes, history)
+    mean, scale, baseline, target_scale = fit_statistics(train_episodes, history)
+    weighted = args.loss_weighting == "variance"
+    loss_scale = target_scale if weighted else np.ones(14)
+    weight = torch.as_tensor(loss_scale ** -2, dtype=torch.float32, device=device)
+    selection = "normalized_rmse" if weighted else "rmse_nm"
     training = build_dataset(train_episodes, mean, scale, history, threshold)
     validation = build_dataset(val_episodes, mean, scale, history, threshold)
     train_loader = DataLoader(training, batch_size=args.batch_size, shuffle=True, num_workers=0)
     val_loader = DataLoader(validation, batch_size=args.batch_size, shuffle=False, num_workers=0)
     # Fresh weights: no previous checkpoint weights or test results enter training.
-    model = IndependentArmTorqueEstimator() if independent else TorqueEstimator(n_joints=14)
+    model = (IndependentArmTorqueEstimator(features_per_joint=len(feature_order))
+             if independent else TorqueEstimator(n_joints=14)).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=1e-6)
     args.output.mkdir(parents=True, exist_ok=False)
     checkpoint_path = args.output / "best.pt"
@@ -241,55 +278,71 @@ def main():
     print(f"Validation: {len(val_episodes)} episodes, {len(validation)} windows")
     print(f"Architecture: {architecture}; inputs: {', '.join(feature_order)}")
     if independent:
-        print("Two independent LSTMs: each sees only its own arm's seven positions and velocities.")
-    print("Training on CPU; each epoch uses every training window.", flush=True)
+        print(f"Two independent LSTMs: each sees {7*len(feature_order)} inputs "
+              f"from its own arm only ({', '.join(feature_order)}).")
+    print(f"Training on {device}; each epoch uses every training window.")
+    if weighted:
+        print("Loss and checkpoint selection weight each joint by 1/variance of its training torque; "
+              "torque std (Nm): " + " ".join(f"{value:.3f}" for value in target_scale), flush=True)
 
-    initial = validate(model, val_loader, baseline)
+    initial = validate(model, val_loader, baseline, loss_scale)
     print(f"Initial validation RMSE: {initial['rmse_nm']:.4f} Nm; "
           f"mean-torque baseline: {initial['baseline_rmse_nm']:.4f} Nm", flush=True)
-    best, best_epoch, stale = float("inf"), 0, 0
+    best, best_rmse, best_epoch, stale, progress = float("inf"), float("inf"), 0, 0, float("inf")
     records = []
     with (args.output / "history.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=["epoch", "train_rmse_nm", "val_rmse_nm",
-                                                  "val_moving_rmse_nm", "seconds"])
+                                                  "val_moving_rmse_nm", "val_normalized_rmse", "seconds"])
         writer.writeheader()
         for epoch in range(1, args.epochs + 1):
             started = time.perf_counter()
-            train_rmse = train_epoch(model, train_loader, optimizer)
-            val = validate(model, val_loader, baseline)
+            train_rmse = train_epoch(model, train_loader, optimizer, weight)
+            val = validate(model, val_loader, baseline, loss_scale)
             row = dict(epoch=epoch, train_rmse_nm=train_rmse, val_rmse_nm=val["rmse_nm"],
-                       val_moving_rmse_nm=val["moving_rmse_nm"], seconds=time.perf_counter()-started)
+                       val_moving_rmse_nm=val["moving_rmse_nm"],
+                       val_normalized_rmse=val["normalized_rmse"], seconds=time.perf_counter()-started)
             records.append(row)
             writer.writerow(row)
             stream.flush()
-            improved = val["rmse_nm"] < best
+            improved = val[selection] < best
+            # Any improvement is saved; only one larger than --min-delta restarts the patience count.
+            if val[selection]**2 < progress - args.min_delta:
+                progress, stale = val[selection]**2, 0
+            else:
+                stale += 1
             if improved:
-                best, best_epoch, stale = val["rmse_nm"], epoch, 0
+                best, best_epoch, best_rmse = val[selection], epoch, val["rmse_nm"]
                 torch.save(dict(
-                    schema_version=3 if independent else 2, model_architecture=architecture,
-                    model_state_dict=model.state_dict(), n_joints=14,
+                    schema_version=schema, model_architecture=architecture,
+                    model_state_dict={k: v.detach().cpu() for k, v in model.state_dict().items()}, n_joints=14,
                     joint_names=names, input_mean=torch.from_numpy(mean), input_scale=torch.from_numpy(scale),
                     history=history, sample_interval_s=dt, feature_order=feature_order,
-                    target="tau_motor", target_units="Nm", epoch=epoch, val_mse=best**2,
+                    target="tau_motor", target_units="Nm", epoch=epoch, val_mse=best_rmse**2,
+                    loss_weighting=args.loss_weighting, selection_metric=selection,
+                    target_scale_nm=torch.from_numpy(target_scale),
                     baseline_torque_nm=torch.from_numpy(baseline),
                     baseline_source="Mean of training targets, excluding each episode's history warm-up",
                     dataset_splits={"train": train_records, "validation": val_records},
                     training_source=str(args.train.resolve()), validation_source=str(args.val.resolve()),
                     validation_metrics=val, moving_threshold_rad_s=threshold,
                     hyperparameters={"batch_size": args.batch_size, "learning_rate": args.learning_rate,
-                                     "seed": args.seed, "weight_decay": 1e-6},
+                                     "seed": args.seed, "weight_decay": 1e-6, "patience": args.patience,
+                                     "min_delta": args.min_delta, "max_epochs": args.epochs,
+                                     "device": args.device},
                 ), checkpoint_path)
-            else:
-                stale += 1
             moving_text = "n/a" if val["moving_rmse_nm"] is None else f"{val['moving_rmse_nm']:.4f}"
             print(f"Epoch {epoch:03d} | train {train_rmse:.4f} | val {val['rmse_nm']:.4f} | "
-                  f"moving val {moving_text} Nm | {row['seconds']:.1f}s" + (" *best" if improved else ""),
+                  f"moving val {moving_text} Nm | normalized val {val['normalized_rmse']:.4f} | "
+                  f"{row['seconds']:.1f}s" + (" *best" if improved else ""),
                   flush=True)
             if epoch >= 10 and stale >= args.patience:
                 print("Early stopping: validation has not improved.")
                 break
 
-    summary = dict(best_epoch=best_epoch, best_val_rmse_nm=best, epochs_completed=len(records),
+    summary = dict(best_epoch=best_epoch, best_val_rmse_nm=best_rmse, epochs_completed=len(records),
+                   loss_weighting=args.loss_weighting, selection_metric=selection,
+                   best_val_normalized_rmse=records[best_epoch-1]["val_normalized_rmse"],
+                   target_scale_nm=target_scale.tolist(),
                    model_architecture=architecture, feature_order=feature_order,
                    training_episodes=len(train_episodes), validation_episodes=len(val_episodes),
                    training_windows=len(training), validation_windows=len(validation),
@@ -310,7 +363,7 @@ def main():
     ax.legend()
     fig.savefig(args.output / "learning_curve.png", dpi=180)
     plt.close(fig)
-    print(f"Best validation RMSE: {best:.4f} Nm (epoch {best_epoch})")
+    print(f"Best validation RMSE: {best_rmse:.4f} Nm (epoch {best_epoch}, selected by {selection})")
     print("Saved:", checkpoint_path.resolve())
 
 

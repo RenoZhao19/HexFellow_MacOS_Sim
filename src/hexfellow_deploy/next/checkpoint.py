@@ -1,8 +1,9 @@
 """Shared feature/checkpoint contract for training, evaluation and live inference.
 
 Schema 1/2: legacy shared LSTM with [q, qdot, q_cmd-q].
-Schema 3: independent arm LSTMs with [q, qdot]. No command, motor torque,
-contact truth, or external force is supplied to either new predictor.
+Schema 3: independent arm LSTMs with [q, qdot].
+Schema 4: independent arm LSTMs with [q, qdot, q-q_cmd].
+Motor torque, contact truth and external force are never predictor inputs.
 """
 from __future__ import annotations
 
@@ -14,7 +15,9 @@ from .model import IndependentArmTorqueEstimator, TorqueEstimator
 
 LEGACY_FEATURE_ORDER = ["q", "qdot", "q_cmd_minus_q"]
 STATE_FEATURE_ORDER = ["q", "qdot"]
+ERROR_FEATURE_ORDER = ["q", "qdot", "q_minus_q_cmd"]
 INDEPENDENT_ARCHITECTURE = "independent_arms_lstm"
+INDEPENDENT_ERROR_ARCHITECTURE = "independent_arms_error_lstm"
 HEXFELLOW_JOINT_NAMES = [
     f"maver_x4_asm_7_urdf_{body}_joint_{joint}"
     for body in ("SLDASM", "SLDASM2") for joint in range(1, 8)
@@ -23,7 +26,7 @@ HEXFELLOW_JOINT_NAMES = [
 
 def make_features(q, qdot, q_cmd, feature_order):
     """Build one row or aligned rows without adding any unavailable inputs."""
-    if feature_order not in (LEGACY_FEATURE_ORDER, STATE_FEATURE_ORDER):
+    if feature_order not in (LEGACY_FEATURE_ORDER, STATE_FEATURE_ORDER, ERROR_FEATURE_ORDER):
         raise ValueError(f"Unsupported NEXT feature order: {feature_order!r}")
     position = np.asarray(q, dtype=np.float32)
     velocity = np.asarray(qdot, dtype=np.float32)
@@ -36,8 +39,9 @@ def make_features(q, qdot, q_cmd, feature_order):
         return np.concatenate((position, velocity), axis=-1)
     command = np.asarray(q_cmd, dtype=np.float32)
     if command.shape != position.shape or not np.isfinite(command).all():
-        raise ValueError("Legacy NEXT features require finite aligned position commands.")
-    return np.concatenate((position, velocity, command-position), axis=-1)
+        raise ValueError("Tracking-error NEXT features require finite aligned position commands.")
+    error = position-command if feature_order == ERROR_FEATURE_ORDER else command-position
+    return np.concatenate((position, velocity, error), axis=-1)
 
 
 def load_estimator(checkpoint):
@@ -50,7 +54,7 @@ def load_estimator(checkpoint):
     if not isinstance(checkpoint, dict):
         raise ValueError("NEXT checkpoint must be a dictionary.")
     schema = checkpoint.get("schema_version", 1)
-    if isinstance(schema, bool) or not isinstance(schema, int) or schema not in (1, 2, 3):
+    if isinstance(schema, bool) or not isinstance(schema, int) or schema not in (1, 2, 3, 4):
         raise ValueError(f"Unsupported NEXT checkpoint schema_version: {schema!r}")
     names = checkpoint.get("joint_names")
     if (checkpoint.get("n_joints") != 14 or not isinstance(names, list)
@@ -65,11 +69,16 @@ def load_estimator(checkpoint):
     if isinstance(dt, bool) or not isinstance(dt, (int, float)) or not np.isfinite(dt) or dt <= 0:
         raise ValueError("Checkpoint sample interval must be finite and positive.")
     feature_order = checkpoint.get("feature_order")
-    if schema == 3:
-        if (checkpoint.get("model_architecture") != INDEPENDENT_ARCHITECTURE
-                or feature_order != STATE_FEATURE_ORDER or names != HEXFELLOW_JOINT_NAMES):
-            raise ValueError("Schema 3 requires independent_arms_lstm, [q, qdot], and exact left/right joint order.")
-        model, width = IndependentArmTorqueEstimator(), 28
+    if schema in (3, 4):
+        expected_architecture = (INDEPENDENT_ARCHITECTURE if schema == 3
+                                 else INDEPENDENT_ERROR_ARCHITECTURE)
+        expected_features = STATE_FEATURE_ORDER if schema == 3 else ERROR_FEATURE_ORDER
+        if (checkpoint.get("model_architecture") != expected_architecture
+                or feature_order != expected_features or names != HEXFELLOW_JOINT_NAMES):
+            raise ValueError(f"Schema {schema} requires {expected_architecture}, "
+                             f"{expected_features}, and exact left/right joint order.")
+        model = IndependentArmTorqueEstimator(features_per_joint=len(expected_features))
+        width = 14 * len(expected_features)
     else:
         if (feature_order != LEGACY_FEATURE_ORDER
                 or checkpoint.get("model_architecture", "shared_lstm") != "shared_lstm"):
