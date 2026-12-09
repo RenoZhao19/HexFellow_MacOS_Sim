@@ -107,6 +107,36 @@ def test_hold_at_the_highest_speed_stops_within_eight_degrees():
 def test_largest_step_stays_below_the_sdk_validator_limit():
     # SDK 1.4.10, J1-J4: 3.77 rad/s over one 250 Hz send.
     assert ShaperSettings(max_speed_rad_s=1.).max_step_rad <= .8*3.77/250
+    assert ShaperSettings(max_speed_rad_s=1., step_cap_rad=.006).max_step_rad <= .8*3.77/250
+
+
+def pushed_by_a_hand(joint_speed, **settings):
+    """Largest distance between the reference and a joint a hand moves away at ``joint_speed``."""
+    s = shaper(max_speed_rad_s=.30/.9, max_accel_rad_s2=.5*.30/.135, **settings)
+    measured, behind, step = np.zeros(7), 0., 0.
+    for index in range(60):
+        # The hand reaches its speed in 0.2 s; the admittance target is 0.08 rad ahead of the joint.
+        measured = measured+.01*joint_speed*min(index/20, 1.)
+        before = s.q.copy()
+        s.step(measured+.08, measured, .01)
+        behind, step = max(behind, np.max(measured-s.q)), max(step, np.max(abs(s.q-before)))
+    return behind, step
+
+
+def test_raised_step_cap_keeps_the_reference_with_a_joint_a_hand_moves():
+    assert ShaperSettings().step_cap_rad == .0045 and ShaperSettings().max_step_rad == .0045
+    # The fastest pushes of the 2026-12-09 sessions were 0.44, 0.46 and 0.53 rad/s.
+    behind, step = pushed_by_a_hand(.55)
+    assert behind > .060 and step == pytest.approx(.0045)
+    behind, step = pushed_by_a_hand(.55, step_cap_rad=.006)
+    assert behind <= .040+1e-12 and .0055 <= step <= .006+1e-12
+    # Past the cap it falls behind again; the stream brakes at that measured speed.
+    assert pushed_by_a_hand(.70, step_cap_rad=.006)[0] > .060
+    # The cap changes nothing when no hand moves the arm.
+    for cap in (.0045, .006):
+        _, v = run(shaper(max_speed_rad_s=.30/.9, max_accel_rad_s2=.5*.30/.135, step_cap_rad=cap),
+                   lambda t: np.full(7, .5), 300)
+        assert np.max(abs(v)) <= .30/.9+1e-9
 
 
 def test_late_tick_cannot_exceed_the_wire_step():
@@ -129,7 +159,8 @@ def test_selected_joints_only():
 
 
 @pytest.mark.parametrize('settings', [dict(max_speed_rad_s=1.01), dict(max_accel_rad_s2=0.), dict(max_accel_rad_s2=4.1),
-                                      dict(leash_rad=.05), dict(stop_accel_rad_s2=float('nan'))])
+                                      dict(leash_rad=.05), dict(stop_accel_rad_s2=float('nan')),
+                                      dict(step_cap_rad=.0044), dict(step_cap_rad=.0061)])
 def test_settings_outside_the_limits_are_rejected(settings):
     with pytest.raises(ValueError):
         shaper(**settings)

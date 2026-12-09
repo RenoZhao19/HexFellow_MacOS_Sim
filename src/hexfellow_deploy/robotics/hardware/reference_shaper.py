@@ -15,6 +15,11 @@ import numpy as np
 # and brakes.
 MAX_STEP_TIME_S = .012
 MIN_STEP_CAP_RAD = .0045
+# A session whose arm a hand may move can raise the step cap this far: 0.6 rad/s
+# at 100 Hz, the measured speed at which the stream brakes anyway. Below the cap
+# a leashed reference keeps up with the joint; above it the reference falls
+# behind however large the tracking limit is.
+MAX_STEP_CAP_RAD = .006
 # A late tick advances the reference by at most this much time.
 MAX_STEP_DT_S = .02
 
@@ -29,14 +34,17 @@ class ShaperSettings:
     stop_accel_rad_s2: float = 2.
     # The reference never leads or trails the measured joint by more than this.
     leash_rad: float = .040
+    # Least value of the step cap, rad per tick.
+    step_cap_rad: float = MIN_STEP_CAP_RAD
 
     @property
     def max_step_rad(self):
-        return max(MIN_STEP_CAP_RAD, self.max_speed_rad_s*MAX_STEP_TIME_S)
+        return max(self.step_cap_rad, self.max_speed_rad_s*MAX_STEP_TIME_S)
 
     def validate(self):
         checks = (('max_speed_rad_s', .01, 1.), ('max_accel_rad_s2', .05, 4.),
-                  ('stop_accel_rad_s2', .5, 5.), ('leash_rad', .010, .045))
+                  ('stop_accel_rad_s2', .5, 5.), ('leash_rad', .010, .045),
+                  ('step_cap_rad', MIN_STEP_CAP_RAD, MAX_STEP_CAP_RAD))
         for name, low, high in checks:
             value = getattr(self, name)
             if not np.isfinite(value) or not low <= value <= high:

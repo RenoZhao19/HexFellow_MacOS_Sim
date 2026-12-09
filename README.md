@@ -1,5 +1,12 @@
 # HexFellow_MacOS_Sim
 
+## NEXT hardware push demos
+
+See [NEXT hardware demos](docs/NEXT_HARDWARE_DEMOS.md) for the independent-arm
+torque dashboard and fixed-goal admittance through Frank's native POSITION path.
+The checkpoint is replaceable; the new compliance loop is offline-tested and
+still requires physical validation. Hardware connections observe by default.
+
 ## Preview NEXT collection trajectories
 
 Use [the offline trajectory preview](docs/NEXT_TRAJECTORY_PREVIEW.md) to watch
