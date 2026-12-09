@@ -8,6 +8,7 @@ The browser is read-only. Enter arms, Space holds, Q finishes, Esc/Ctrl-C cancel
 from __future__ import annotations
 
 import argparse
+from dataclasses import replace
 from datetime import datetime
 import json
 import math
@@ -28,6 +29,9 @@ sys.path.insert(0, str(ROOT / "src"))
 # speed (two sessions of 2026-12-09). Joints 1 to 4 get 0.060 rad; the leash, not this
 # limit, bounds the servo torque. Every other route keeps 0.050 rad.
 JOINT_ADMITTANCE_TRACKING_LIMIT_RAD = (.060, .060, .060, .060, .050, .050, .050)
+# A hand moves a yielding joint faster than the reference speed. The command may
+# follow it at up to 0.6 rad/s, where the stream's measured-speed brake stops it.
+JOINT_ADMITTANCE_STEP_CAP_RAD = .006
 
 
 def parser():
@@ -277,6 +281,7 @@ def main(argv=None):
                 observe_motion=True, shadow_period_s=.01, expected_mapping_sha256=mapping.sha256)
             if args.mode == "compliance" and args.admittance == "joint":
                 config.tracking_error_rad = JOINT_ADMITTANCE_TRACKING_LIMIT_RAD
+                config.settings = replace(config.settings, step_cap_rad=JOINT_ADMITTANCE_STEP_CAP_RAD)
             result = run_stream_hardware(config, source)
         else:
             result = replay(args, source, console, report)

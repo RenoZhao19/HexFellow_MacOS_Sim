@@ -145,9 +145,12 @@ from its goal after every push.) Nothing else is computed: no hand pose, no solv
 hand that moves the arm faster or further than the reference can follow cannot
 make this step fail, which is what stopped the hand-goal demo below. Speed,
 acceleration, the 0.04 rad leash, the position bounds, the 0.6 rad/s
-measured-speed brake and release are the POSITION session's and unchanged. Its
-tracking check is 0.060 rad on joints 1 to 4 for this demo only (0.050 rad on the
-wrist and on every other route): see the fourth session below. The session
+measured-speed brake and release are the POSITION session's and unchanged. Two
+of its limits are wider for this demo only, after the fast pushes described
+below: the command's step cap is 0.006 rad a tick (0.6 rad/s) instead of 0.0045,
+so that the leashed command keeps up with a joint a hand moves, and the tracking
+check is 0.060 rad on joints 1 to 4 (0.050 rad on the wrist and on every other
+route). The session
 accepts `tracking_error_rad` per joint up to the replay's ceilings (0.090, 0.090,
 0.075, 0.075, then 0.050) and records it as `tracking_error_limit_rad` in
 `result.json`. The leash, not this limit, bounds the servo torque: about 12 Nm on
@@ -236,12 +239,48 @@ hand overpowers the servo (0.04 rad leash times its stiffness), the reference is
 dragged 0.04 rad behind, and about 22 ms of feedback delay times the joint speed
 uses up the 0.01 rad left below the 0.05 rad limit at 0.44 to 0.46 rad/s. The
 reference speed does not change that. The limit of joints 1 to 4 is therefore
-0.060 rad in this demo, which moves that bound to about 0.9 rad/s, above the
-0.6 rad/s brake. Offline tests only.
+0.060 rad in this demo. That gains little: the transport also caps the command's
+step at 0.0045 rad a tick, which is 0.45 rad/s, so the command falls behind any
+joint a hand moves faster than that whatever the limit. The first session with
+both arms (below) stopped that way at 0.53 rad/s.
 
-Not yet run on the robot: a push held longer than 3 s with the contact damper,
-the 0.060 rad tracking limit, `--arm both`, and a push on the held arm with one
-arm selected.
+A fifth session (`runs/next_hw_qv_joint_right_05`, 20 pushes, 120 s, completed) held
+seven pushes for 4.2 to 6.0 s. In the six where the hand held still the reference
+never reversed; after the first 2 s the arm stayed within 1 to 5 mrad in the three
+steadiest and otherwise followed the hand's slowly changing force. The reference
+reached 0.02 rad 0.21 s (median) after a push began, against 0.15 s without the
+contact damper. The arm rested 1 to 5 mrad from its posture before the first push.
+No push was faster than 0.39 rad/s and the tracking error stayed below 0.040 rad,
+so the 0.060 rad limit was in force but never needed.
+
+The first session with `--arm both` (`runs/next_hw_qv_joint_both_01`, 54 s) had 6
+pushes on the right arm, 7 on the left and 13 s with a hand on each. The left arm
+behaved like the right: 0.13 rad of travel (median), no swinging. A pushed arm did
+not move the other: its reference stayed at zero and it moved less than 0.004
+rad/s. The session stopped on `left: excessive POSITION tracking error (0.060
+rad)`: a hand took left joint 2 from rest to 0.53 rad/s in 0.24 s with 21 to 24 Nm.
+Replaying the transport on the recording gives a command 0.048 rad behind at its
+0.45 rad/s step cap; the feedback delay accounts for the rest.
+
+The step cap of this demo is therefore 0.006 rad a tick (`step_cap_rad` in the
+shaper settings, recorded in `result.json`). Replayed on the three sessions that
+stopped, the command then stays within 0.050 to 0.052 rad of the joint, feedback
+delay included, against the 0.060 rad limit. A joint moved faster than 0.6 rad/s
+still ends the session, at the measured-speed brake.
+
+The second session with both arms (`runs/next_hw_qv_joint_both_02`, 53 s, 5 pushes
+on each arm) ran with that cap. Two pushes took left joint 2 to 0.55 and 0.48
+rad/s, above 0.45 rad/s for 0.23 and 0.12 s, and the session went on; its largest
+tracking error was 0.051 rad. The replay puts the first of them at 0.070 rad
+under the old cap. A third push with 22 to 24 Nm reached 0.6 rad/s in 0.27 s and
+ended the session as intended: `left: measured speed outside playback envelope`.
+Again a pushed arm did not move the other.
+
+After a push joint 2 of either arm keeps an estimate of 1.8 to 2.5 Nm at rest,
+against a 3.0 Nm deadband and 0.1 Nm before the first push. It crossed the
+deadband for 0.1 to 0.2 s eight times and moved the reference by 1 to 8 mrad.
+
+Not yet run on the robot: a push on the held arm with one arm selected.
 
 Checked offline:
 
