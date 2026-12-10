@@ -43,6 +43,12 @@ jobs:
           .venv/bin/python -c "import os, platform; assert platform.machine() == os.environ['EXPECTED_ARCH']; import pinocchio, hppfcl, _hexfellow_collision_kernel, mujoco"
       - name: Install optional wire-format, leader and export test dependencies
         run: uv pip install --python .venv/bin/python 'hex-device==1.4.10' 'dynamixel-sdk==4.1.0' 'pyserial==3.5' 'h5py>=3.10,<4'
+      - name: Install NEXT inference dependency on Linux
+        if: runner.os == 'Linux'
+        run: uv pip install --python .venv/bin/python 'torch==2.5.1' --index-url https://download.pytorch.org/whl/cpu
+      - name: Install NEXT inference dependency on macOS
+        if: runner.os == 'macOS'
+        run: uv pip install --python .venv/bin/python 'torch==2.5.1'
       - name: Runtime and controller tests
         run: .venv/bin/python -m pytest tests -q
       - name: Leader mapping and simulation input tests without devices

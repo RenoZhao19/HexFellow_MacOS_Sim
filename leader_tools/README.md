@@ -43,6 +43,12 @@ bash scripts/leader.sh preview --live --reset
 bash scripts/leader.sh simulate --live
 ```
 
+Force feedback (`teleop --feedback`) is the one exception to read-only use: for that
+session the servos are switched to current control and receive a goal current, and
+are restored when it ends. `bash scripts/leader.sh feedback-check` checks the direction
+on one joint; `feedback-replay` shows what a model would push offline. See
+[`docs/LEADER_FORCE_FEEDBACK.md`](../docs/LEADER_FORCE_FEEDBACK.md).
+
 Run one serial client at a time. In a live preview, press **R** with the viewer
 focused to reset the reference without closing the window. `--reset` starts the
 same operation on launch. Place the arm in the intended hanging pose and hold it

@@ -17,6 +17,10 @@ Included: the left arm, the right arm or both (J1–J7 each), and NEXT recording
 Not included: lift, base, grippers, cameras, MIT mode. Absolute
 leader position control in MIT mode remains simulation-only.
 
+Optional, both arms only: force feedback (`--feedback`), which pushes the leader with the
+outside torque NEXT estimates on the robot. The leader servos are then written to as
+well as read. See [LEADER_FORCE_FEEDBACK.md](LEADER_FORCE_FEEDBACK.md).
+
 ## Usage
 
 The [control panel](CONTROL_PANEL.md) runs the same session from a web page. From a terminal:
