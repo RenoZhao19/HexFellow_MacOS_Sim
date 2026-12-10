@@ -13,7 +13,7 @@ import numpy as np
 import feedback_check
 from force_feedback import Controls, FeedbackLaw, FeedbackSettings, FeedbackSource, READY_TIMEOUT_S
 from leader_feedback import (BUS_WATCHDOG, CURRENT_MODE, CurrentWriter, GOAL_CURRENT, MODELS, OPERATING_MODE,
-                             TORQUE_ENABLE, WATCHDOG_UNITS, torque_to_units)
+                             SETTLE_S, TORQUE_ENABLE, WATCHDOG_UNITS, torque_to_units)
 from leader_source import TORQUE_PARTS, serve
 from panel_teleop import PanelConsole, feedback_line
 from run_leader_hardware import build_parser, describe_feedback, main
@@ -123,6 +123,41 @@ class CurrentWriterTests(unittest.TestCase):
         for motor in range(1, 8):
             self.assertEqual(packet.table[motor][TORQUE_ENABLE], 0)
             self.assertEqual(packet.table[motor][OPERATING_MODE], 3)
+
+    def test_the_bus_is_left_quiet_after_every_goal_current_write(self):
+        # On the leader, a request sent right behind the SYNC_WRITE gets no reply.
+        packet, pauses = FakePacket(LEFT), []
+        writer = CurrentWriter(None, packet, range(1, 8), SIGNS, CAPS, sleep=pauses.append)
+        writer.write([.1]*7)
+        writer.write([0.]*7)
+        self.assertEqual(pauses, [SETTLE_S]*2)
+        self.assertEqual(writer.close(), [])
+        self.assertEqual(pauses, [SETTLE_S]*3)  # the zero current of the release, before the torque-off
+
+    def test_a_release_step_whose_reply_is_lost_is_repeated(self):
+        lost = []
+
+        def fail(motor, address, value):
+            # The first torque-off to ID 1 gets no reply, as on the bus before the pause was added.
+            if (motor, address, value) == (1, TORQUE_ENABLE, 0) and not lost:
+                lost.append(motor)
+                return True
+            return False
+        packet = FakePacket(LEFT, fail=fail)
+        writer = CurrentWriter(None, packet, range(1, 8), SIGNS, CAPS, sleep=lambda seconds: None)
+        self.assertEqual(writer.close(), [])
+        self.assertEqual(lost, [1])
+        for motor in range(1, 8):
+            self.assertEqual(packet.table[motor][TORQUE_ENABLE], 0)
+            self.assertEqual(packet.table[motor][OPERATING_MODE], 3)
+
+    def test_a_release_step_that_keeps_failing_is_reported(self):
+        packet = FakePacket(LEFT, fail=lambda motor, address, value: (motor, address, value) == (3, TORQUE_ENABLE, 0))
+        writer = CurrentWriter(None, packet, range(1, 8), SIGNS, CAPS, sleep=lambda seconds: None)
+        problems = writer.close()
+        self.assertEqual(len(problems), 2)  # the torque stays on, so the mode cannot be restored either
+        self.assertIn('ID 3 torque off', problems[0])
+        self.assertIn('ID 3 operating mode', problems[1])
 
     def test_units_helper_ignores_nonfinite_values(self):
         servos = [MODELS[XM]]*2

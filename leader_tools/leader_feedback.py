@@ -23,6 +23,7 @@ torque are only roughly proportional (gear friction, efficiency), so the leader
 torque is approximate; treat the gain as a feel setting, not a calibration.
 """
 from dataclasses import dataclass
+import time
 
 import numpy as np
 
@@ -32,6 +33,13 @@ CURRENT_MODE = 0
 WATCHDOG_FIRMWARE = 38
 # x 20 ms. Longer than a read retried twice (about 130 ms), so only a dead reader trips it.
 WATCHDOG_UNITS = 12
+# Quiet time after each goal-current SYNC_WRITE. The servos do not answer a request that
+# follows it directly: on this leader (2026-12-09) the read right behind the write timed
+# out 100 times in 100, and never with a 1 ms pause. Without the pause every read of a
+# session is retried, and the torque-off that follows the last write is lost.
+SETTLE_S = .002
+# A release step whose reply is lost is repeated before it is reported as failed.
+RELEASE_ATTEMPTS = 3
 
 
 @dataclass(frozen=True)
@@ -64,9 +72,9 @@ class CurrentWriter:
     ``port`` and ``packet`` are the Dynamixel SDK handlers of an open Reader.
     """
 
-    def __init__(self, port, packet, ids, signs, max_nm, *, watchdog=True):
+    def __init__(self, port, packet, ids, signs, max_nm, *, watchdog=True, sleep=time.sleep):
         from dynamixel_sdk import GroupSyncWrite
-        self.port, self.packet = port, packet
+        self.port, self.packet, self.sleep = port, packet, sleep
         self.ids, self.signs = tuple(ids), np.asarray(signs, dtype=float)
         self.max_nm = np.asarray(max_nm, dtype=float)
         if not (len(self.ids) == len(self.signs) == len(self.max_nm)) or np.any(~np.isin(self.signs, (-1, 1))):
@@ -135,6 +143,7 @@ class CurrentWriter:
             value &= 0xffff
             self.group.addParam(motor, [value & 0xff, value >> 8])
         result = self.group.txPacket()
+        self.sleep(SETTLE_S)
         if result != 0:
             raise RuntimeError(f'Leader goal current: {self.packet.getTxRxResult(result)}')
         return units
@@ -144,10 +153,14 @@ class CurrentWriter:
         errors = []
 
         def attempt(step, *args):
-            try:
-                step(*args)
-            except Exception as error:  # every servo is still released
-                errors.append(f'{type(error).__name__}: {error}')
+            for attempts_left in reversed(range(RELEASE_ATTEMPTS)):
+                try:
+                    return step(*args)
+                except Exception as error:  # every servo is still released
+                    if attempts_left == 0:
+                        errors.append(f'{type(error).__name__}: {error}')
+                    else:
+                        self.sleep(SETTLE_S)
         if self.enabled:
             attempt(self.write, np.zeros(len(self.ids)))
         for motor in self.enabled:
