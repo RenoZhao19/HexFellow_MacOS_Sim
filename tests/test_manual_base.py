@@ -15,7 +15,7 @@ def make_executor(monkeypatch, now):
     obj.dt, obj.startup, obj.manual_base_command = .02, None, None
     obj._base_reference = np.zeros(3)
     obj.gripper = {'left':0, 'right':1}
-    obj.ik = SimpleNamespace(hold=lambda: None, core=SimpleNamespace(control_state='HOLD'),
+    obj.ik = SimpleNamespace(joint_targets=None, hold=lambda: None, core=SimpleNamespace(control_state='HOLD'),
         step=lambda _: ({'unchanged':1}, SimpleNamespace(status='HOLD')))
     return obj
 

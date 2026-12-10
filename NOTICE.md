@@ -1,5 +1,11 @@
 # Source attribution
 
+Optional leader teleoperation, backend NEXT recording and H5 export were ported
+from `gong208/hexfellow_FACTR2` commit
+`fa20a88970b5867dfec8693fb34c7e321df7e22f`. The integration retains this
+checkout's spawn-based macOS runtime and physics-clock NEXT recorder. Original
+leader-tool authorship, mechanical-design links and resource notices are preserved.
+
 This macOS adaptation starts from `ZiWang1105/hexfellow-deploy-106` commit
 `9ba8ea5f0aa7115a9d2f9b905c8a456904f92dd9`. Its changes cover portable builds,
 spawn-based process startup, macOS IPC/rendering, tests and setup documentation.

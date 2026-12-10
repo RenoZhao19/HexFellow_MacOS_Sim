@@ -233,6 +233,16 @@ def _run(args):
                                          1. if args.distance is None else args.distance)
     else:
         trajectory = Trajectory(start, args.trajectory, args.speed, args.dual, args.distance)
+    direct = None
+    if args.solver == 'direct':
+        if args.plant != 'mit' or args.preview_s != 0 or args.dynamics:
+            raise ValueError('Direct collection requires MIT, no preview and no dynamics ablation')
+        if not callable(getattr(trajectory, 'joint_sample', None)):
+            raise ValueError('Direct collection requires an explicit joint trajectory')
+        trajectory.joint_sample(0.)  # reject Cartesian-only specs before opening the plant
+        from hexfellow_deploy.next.direct import DirectJointReference
+        direct = DirectJointReference(core.model, profile, core.gravity_model, q,
+            velocity_mode=args.reference_velocity, feedforward=args.feedforward)
     scene_path = scene_for_run(output, q, dt)
     plant = audit = nonlinear = None
     failure = None
@@ -248,9 +258,10 @@ def _run(args):
                     joint_velocities=dict(zip(JOINTS, map(float, velocity))),
                     gripper_state=dict(left='closed', right='closed'))
     policy_start = {s: start[s]*adapter.policy_T_umi[s].inverse() for s in SIDES}
-    adapter.track({s: (p.translation, p.rotation) for s, p in policy_start.items()})
-    adapter.initialize_reference(feedback_packet(q, velocity, 0.))
-    metadata = dict(arguments=vars(args), profile=str(profile_path), profile_sha256=profile.sha256,
+    if direct is None:
+        adapter.track({s: (p.translation, p.rotation) for s, p in policy_start.items()})
+        adapter.initialize_reference(feedback_packet(q, velocity, 0.))
+    metadata = dict(controller_mode='direct_mit' if direct else args.solver, qp_enabled=direct is None, arguments=vars(args), profile=str(profile_path), profile_sha256=profile.sha256,
         git_commit=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=PROJECT_ROOT, text=True).strip(),
         dirty=bool(subprocess.check_output(['git', 'diff', '--name-only'], cwd=PROJECT_ROOT, text=True).strip()),
         clock='deterministic simulation time; compute timing is host wall time',
@@ -277,6 +288,11 @@ def _run(args):
                 plant.mj.mj_setConst(plant.model, plant.mj.MjData(plant.model))
                 plant.mj.mj_forward(plant.model, plant.data)
                 plant.mj.mj_saveModel(plant.model, str(output/'plant/plant.mjb'))
+            plant.next_events.update_metadata(controller_mode=metadata['controller_mode'],
+                qp_enabled=metadata['qp_enabled'], reference_velocity=args.reference_velocity if direct else 'controller',
+                feedforward=args.feedforward if direct else 'controller', profile_sha256=profile.sha256,
+                git_commit=metadata['git_commit'], dirty=metadata['dirty'], trajectory_spec=spec,
+                initial_q=q.tolist(), source='script', run_metadata='../metadata.json')
             plant.physics_audit = audit = ContactAudit(plant.physics_audit, plant.model)
             plant.acquire()
         for step in range(int(np.ceil(trajectory.duration_s/dt))+1):
@@ -308,6 +324,24 @@ def _run(args):
                 row['plant_fk_error_m'] = np.array([np.linalg.norm(actual[s].translation-site_poses[s].translation)
                                                     for s in SIDES])
             started = time.perf_counter()
+            if direct is not None:
+                target_q, target_v, target_a = trajectory.joint_sample(now)
+                mit = direct.command(now, target_q, target_v, target_a, q, velocity)
+                row.update(solve_ms=(time.perf_counter()-started)*1000,
+                           reference_q=target_q.copy(), reference_velocity=target_v.copy())
+                trace.append(row)
+                statuses['direct_mit'] += 1
+                reference_q, reference_v = target_q.copy(), target_v.copy()
+                conditioned = {s: p.copy() for s, p in input_target.items()}
+                command = dict(joint_positions=dict(zip(JOINTS, map(float, target_q))),
+                    base_velocity_body=[0., 0., 0.], gripper_open=dict(left=None, right=None))
+                plant.submit(step, command, mit, q_target=target_q[1:])
+                plant.advance(dt)
+                if plant.acknowledgement(step) is None:
+                    raise RuntimeError('MIT reference was not applied')
+                if audit.steps or audit.saturated_steps or not plant.next_recorder.samples[-1]['valid_mask']:
+                    raise RuntimeError('Contact, saturation or joint limit violation; direct collection stopped')
+                continue
             options = {}
             if args.derivatives:
                 options.update(target_twists=input_twist, target_accelerations=input_acceleration)
@@ -358,6 +392,11 @@ def _run(args):
                 q, velocity = reference_q.copy(), reference_v.copy()
     except Exception as error:
         failure = f'{type(error).__name__}: {error}'
+        if plant is not None:
+            try:
+                plant.next_events.event('fault', time_s=float(plant.data.time), reason=failure)
+            except Exception:
+                pass  # primary failure plus writer metadata remain the evidence
     finally:
         if plant is not None:
             plant.close()
@@ -417,7 +456,9 @@ def parser():
     p.add_argument('--output', required=True)
     p.add_argument('--plant', choices=('kinematic', 'mit'), default='mit')
     p.add_argument('--plant-mass-scale', type=float, default=1., help='Evaluator-only mass/inertia multiplier; nominal IK model unchanged')
-    p.add_argument('--solver', choices=('pink', 'nonlinear'), default='pink')
+    p.add_argument('--solver', choices=('pink', 'nonlinear', 'direct'), default='pink')
+    p.add_argument('--reference-velocity', choices=('zero', 'trajectory'), default='zero')
+    p.add_argument('--feedforward', choices=('zero', 'gravity'), default='gravity')
     p.add_argument('--version', choices=('v1', 'v2', 'v3'), default='v1')
     p.add_argument('--hz', type=float, default=50)
     p.add_argument('--profile', help='Existing immutable experimental profile; overrides profile-generation flags')

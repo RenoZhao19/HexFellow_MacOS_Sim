@@ -11,7 +11,7 @@ import uuid
 
 
 def build(config_path, overrides=(), *, prompt=None, camera=True, execute_authorized=False, respect_policy_limits=False,
-          interactive_ik=False, agent_component=None):
+          interactive_ik=False, agent_component=None, foreground_component=None):
     from hydra.utils import instantiate
     from omegaconf import OmegaConf
     from .manager import InterfaceManager
@@ -102,7 +102,8 @@ def build(config_path, overrides=(), *, prompt=None, camera=True, execute_author
         output=groups['output_components'], loop_time=config.timing.control_period_s,
         affinities=OmegaConf.to_container(config.affinities), shutdown_timeout_s=8.,
         python_scheduling=OmegaConf.to_container(OmegaConf.create(config.get('python_scheduling', {}))),
-        foreground_component='viewer' if interactive_ik and sys.platform == 'darwin' else None)
+        foreground_component=(foreground_component or ('viewer' if interactive_ik else None))
+        if sys.platform == 'darwin' else None)
     return config, topics, manager
 
 

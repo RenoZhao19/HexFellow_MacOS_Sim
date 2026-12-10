@@ -6,6 +6,9 @@ __pycache__/
 runs/
 configs/local/
 
+# Generated trajectory galleries (videos, plans and machine-local paths).
+/next_*_preview_*/
+
 # Locally built native extension and build intermediates.
 *.so
 build/

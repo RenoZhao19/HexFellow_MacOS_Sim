@@ -1,0 +1,17 @@
+<div class="bar" id="gallery-bar">
+  <label>Trajectory folder <select id="gallery">__OPTIONS__</select></label>
+  <span class="tag">Recordings go to __RECORDINGS__</span>
+  <span id="gallery-error" role="alert"></span>
+</div>
+<script>
+document.addEventListener('DOMContentLoaded', () => {
+  const choice = document.getElementById('gallery'), shown = choice.value;
+  choice.onchange = async () => {
+    choice.disabled = true;
+    if (await panel.send('gallery', {path:choice.value})) location.reload();
+    else { document.getElementById('gallery-error').textContent = panel.error; choice.value = shown; }
+  };
+  // Another folder cannot be chosen while the robot is busy with this one.
+  panel.onUpdate(s => { if (s) choice.disabled = !!s.activity; });
+});
+</script>

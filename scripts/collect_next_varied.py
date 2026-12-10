@@ -7,7 +7,7 @@ Ten 60-second episodes; every episode includes separate-arm broad excursions,
 sparse requested-joint pulses, independent per-joint multisine motion, and holds
 at nominal, heldout and randomized local poses. Planned joints generate TCP
 references through FK, then the existing IK/controller and MuJoCo produce the
-MEASURED recordings. Desired individual-joint motion is not guaranteed by IK.
+MEASURED recordings. Joint references bypass IK/QP; actual motion still depends on MIT tracking.
 
 Uses existing simulation dependencies. No patch, extra helper files, or training.
 Headless execution. The original 2-minute comparison set is never read here.
@@ -405,6 +405,9 @@ class ExcitationTrajectory:
         amp = source["amplitude"]
         return anchor+amp*w*signal, amp*(dw*signal+w*first), amp*(ddw*signal+2*dw*first+w*second)
 
+    def joint_sample(self, time_s):
+        return self.joint_state(time_s)
+
     def sample(self, time_s):
         pin = self.pin
         q, velocity, acceleration = self.joint_state(time_s)
@@ -757,7 +760,8 @@ def run_episode(directory, row, joint_names):
         metadata = json.loads((episode / "metadata.json").read_text())
         if (metadata.get("trajectory_spec") != json.loads(spec_path.read_text())
                 or not np.isclose(metadata.get("dt_s", 0.), .01)
-                or metadata.get("arguments", {}).get("plant") != "mit"):
+                or metadata.get("arguments", {}).get("plant") != "mit"
+                or metadata.get("arguments", {}).get("solver") != "direct"):
             reasons.append("Recorded metadata does not match the frozen 100 Hz MuJoCo specification")
     if abs(details.get("duration_s", 0.) - 60.) > 1e-6:
         reasons.append("Recording does not contain exactly 60 seconds")
@@ -847,7 +851,7 @@ def run_simulation(spec_path, output):
 
     try:
         diverse.DiverseTrajectory = trajectory_factory
-        sys.argv = ["next-session-simulation", "--plant", "mit", "--hz", "100",
+        sys.argv = ["next-session-simulation", "--plant", "mit", "--solver", "direct", "--hz", "100",
                     "--derivatives", "--trajectory-spec", str(spec_path), "--output", str(output)]
         benchmark.main()
     finally:
