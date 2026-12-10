@@ -306,11 +306,19 @@ def main():
     if args.serve:
         from next_panel import load_settings, serve
         args.settings = load_settings(args.panel_config)
+        root = Path(__file__).resolve().parents[1]
         for name in ('output', 'recordings', 'mapping'):
             if getattr(args, name) is None and args.settings.get(name):
-                setattr(args, name, Path(__file__).resolve().parents[1]/args.settings[name])
+                setattr(args, name, root/args.settings[name])
+                if name == 'output' and not (args.output/'preview_manifest.json').is_file():
+                    print(f'The saved trajectory folder {args.settings[name]} is missing; starting without one',
+                          flush=True)
+                    args.output = None
         if args.output is None:
-            parser.error('--serve requires --output pointing at the existing gallery')
+            # The control panel without a trajectory folder: Connection, Teleop and Compliance.
+            if not args.mapping:
+                parser.error('--serve requires --output pointing at the existing gallery, or --mapping for the panel')
+            args.recordings = args.recordings or root/'runs/hardware_recordings'
         urls = (args.left_url, args.right_url, args.theta_url)
         if any(urls) and not all(urls):
             parser.error('Supply --left-url, --right-url and --theta-url together, or none to use the Connection page')

@@ -472,6 +472,15 @@ class Home(Recorder):
     def __init__(self, args, plant, poses):
         super().__init__(args, [], None, None)
         self.plant, self.poses = plant, poses
+        self.model = None
+
+    def screening_plant(self):
+        """The trajectory folder's saved model, or without a folder the same robot built from its assets."""
+        if self.plant is not None:
+            return self.plant
+        if self.model is None:
+            self.model = build_screening_model()
+        return self.model
 
     def start(self, pose):
         if pose not in self.poses:
@@ -496,7 +505,7 @@ class Home(Recorder):
         if offset > START_TOLERANCE_RAD:
             t, q = approach(initial, goal)
             self.set_state(phase='screening', seconds=float(t[-1]), offset_deg=math.degrees(offset))
-            screen_poses(self.plant, np.vstack((q[::4], q[-1])), height+np.array([-.003, 0., .003]), self.cancel.is_set)
+            screen_poses(self.screening_plant(), np.vstack((q[::4], q[-1])), height+np.array([-.003, 0., .003]), self.cancel.is_set)
             # The read-only SDK validates the whole path before anything moves.
             self.arms(directory/'check', t, q, {})
             self.set_state(phase='moving', moving_since=time.time())
@@ -813,7 +822,9 @@ class Galleries:
 
     def __init__(self, args):
         self.args = args
-        self.launch = args.output.resolve(), Path(args.recordings).resolve()
+        # Started without a folder, every folder records beside itself.
+        output = getattr(args, 'output', None)
+        self.launch = output.resolve() if output else None, Path(args.recordings).resolve()
         args.hold_directories = [args.recordings]
 
     def recordings(self, directory):
@@ -822,11 +833,13 @@ class Galleries:
         return directory.with_name(directory.name.removesuffix('_preview')+'_hardware')
 
     def choices(self):
-        current, found = self.args.output.resolve(), {}
-        for base in (ROOT.resolve(), ROOT.resolve()/'runs', self.launch[0].parent, current.parent):
+        output = getattr(self.args, 'output', None)
+        current, found = output.resolve() if output else None, {}
+        for base in (ROOT.resolve(), ROOT.resolve()/'runs', *(path.parent for path in (self.launch[0], current) if path)):
             for manifest in base.glob('*/preview_manifest.json'):
                 found[manifest.parent.resolve()] = None
-        found[current] = None
+        if current:
+            found[current] = None
         rows = []
         for directory in sorted(found, key=lambda path: path.name):
             try:
@@ -851,6 +864,23 @@ class Galleries:
         self.args.output, self.args.recordings = directory, self.recordings(directory)
         if self.args.recordings not in self.args.hold_directories:
             self.args.hold_directories.append(self.args.recordings)
+
+
+def build_screening_model():
+    """The simulated robot that collections save as plant.mjb, built from this checkout's assets.
+
+    Screening sets the lift, the arms and the jaws itself; everything else, the base
+    included, is at the origin as in every collection, so contacts are the same.
+    """
+    import tempfile
+    from hexfellow_deploy.benchmark.run import scene_for_run
+    from hexfellow_deploy.robot.joints import JOINTS
+    from hexfellow_deploy.sim.scene import build_scene
+    from hexfellow_deploy.sim.scene_config import load_scene
+
+    with tempfile.TemporaryDirectory() as directory:
+        return build_scene(load_scene(scene_for_run(directory, np.zeros(len(JOINTS)), .01)),
+                           Path(directory)/'plant.xml').model
 
 
 def zero_poses(mapping_path):
@@ -885,7 +915,7 @@ class Panel:
         self.zero = ZeroCheck(self.present, self.connection.update_device)
         self.takes = Takes(ROOT/'runs/next_teleop')
         self.teleop = Teleop(args, self.present, self.takes)
-        self.galleries = Galleries(args) if getattr(args, 'output', None) else None
+        self.galleries = Galleries(args)
         self.compliance = Compliance(args, self.present, self.connection.settings, self.remember)
 
     def remember(self, **values):
@@ -903,8 +933,6 @@ class Panel:
         """Show and record from another trajectory folder. Nothing moves."""
         with self.lock:
             self.require_idle()
-            if self.galleries is None:
-                raise ValueError('The panel was started without a trajectory folder')
             directory, entries = self.galleries.find(path)
             if not self.recorder.reload(entries):
                 raise ValueError('A recording is waiting for review; export it or check a trajectory again first')
@@ -1037,11 +1065,13 @@ def serve(args, gallery, sample, load):
     import qpsolvers  # Load native numerical libraries before MuJoCo/Pinocchio.
     sys.path.insert(0, str(ROOT/'src'))
     os.environ.update(NO_PROXY='*', no_proxy='*')
-    args.output = args.output.resolve()
-    entries = read_gallery(args.output)
+    # Without a trajectory folder only the Trajectory page has nothing to show.
+    args.output = args.output.resolve() if args.output else None
+    entries = read_gallery(args.output) if args.output else []
     panel = Panel(args, entries, sample, load) if args.recordings else None
     token = secrets.token_urlsafe(24)
-    files, served = {'/preview_manifest.json': args.output/'preview_manifest.json'}, args.output
+    files = {'/preview_manifest.json': args.output/'preview_manifest.json'} if args.output else {}
+    served = args.output
     # Read once: a page must match the running server, also while its files are edited.
     texts = {path.name: path.read_text() for path in PAGES.iterdir() if path.suffix in ('.html', '.css', '.js')}
     controls = Path(__file__).with_name('next_preview_recording.html').read_text()
@@ -1052,6 +1082,10 @@ def serve(args, gallery, sample, load):
             f'<option value="{html.escape(row["path"], quote=True)}"{" selected" if row["current"] else ""}>'
             f'{html.escape(row["name"])} · {row["episodes"] if row["episodes"] is not None else "?"} trajectories</option>'
             for row in rows)
+        if args.output is None:
+            return texts['gallery.html'].replace(
+                '__OPTIONS__', '<option value="" selected disabled>None chosen</option>'+options).replace(
+                'Recordings go to __RECORDINGS__', 'Each folder records beside itself')
         return texts['gallery.html'].replace('__OPTIONS__', options).replace(
             '__RECORDINGS__', html.escape(shown(args.recordings)))
 
@@ -1060,6 +1094,15 @@ def serve(args, gallery, sample, load):
         # regenerated gallery shows up.
         nonlocal entries, served
         directory = args.output
+        if directory is None:
+            note = ('Choose the trajectory folder to record from.' if panel.galleries.choices() else
+                    'No completed trajectory folder is in this checkout; make one as in '
+                    'docs/NEXT_TRAJECTORY_PREVIEW.md to record trajectories.')
+            return ('<!doctype html><html lang="en"><meta charset="utf-8">'
+                    '<meta name="viewport" content="width=device-width, initial-scale=1">'
+                    f'<title>HexFellow · Trajectory</title><body>{texts["shell.html"]}'
+                    f'<main class="panel"><h1>Trajectory</h1>{chooser()}<p class="quiet">{note} '
+                    'Connection, Teleop and Compliance need none.</p></main>')
         if directory != served:
             # Chosen on the page: the recorder holds the new folder's trajectories, and
             # the videos of the folder shown before are no longer served.

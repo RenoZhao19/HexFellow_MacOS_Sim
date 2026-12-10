@@ -12,3 +12,7 @@ configs/local/
 # Locally built native extension and build intermediates.
 *.so
 build/
+
+# Site bundles copied into configs/local/ and runs/ by hand (docs/CONTROL_PANEL.md).
+!/deployments/*/configs/local/
+!/deployments/*/runs/

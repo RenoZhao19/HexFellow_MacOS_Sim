@@ -615,6 +615,45 @@ def test_a_folder_is_not_switched_under_a_running_or_unreviewed_recording(folder
     assert folders.args.output == tmp_path/'runs/sweeps_preview'
 
 
+def test_without_a_folder_one_can_be_chosen_and_home_builds_its_model(tmp_path, monkeypatch):
+    monkeypatch.setattr(next_panel, 'Child', FakeChild)
+    monkeypatch.setattr(next_panel, 'ROOT', tmp_path)
+    gallery(tmp_path/'runs/multi_preview', 'c')
+    args = SimpleNamespace(output=None, recordings=tmp_path/'runs/hardware_recordings', mapping=MAPPING,
+                           left_url=None, right_url=None, theta_url=None, settings={},
+                           panel_config=tmp_path/'panel.json')
+    panel = next_panel.Panel(args, [], None, None)
+    built = []
+    monkeypatch.setattr(next_panel, 'build_screening_model', lambda: built.append(1) or 'model')
+    assert panel.home.screening_plant() == panel.home.screening_plant() == 'model' and built == [1]
+    rows = panel.galleries.choices()
+    assert [(row['name'], row['current'], row['recordings']) for row in rows] == [
+        ('multi_preview', False, 'runs/multi_hardware')]
+    panel.submit(dict(action='gallery', path='runs/multi_preview'))
+    assert args.output == (tmp_path/'runs/multi_preview').resolve()
+    assert args.recordings == (tmp_path/'runs/multi_hardware').resolve()
+    # A folder's own saved model replaces the built one.
+    assert panel.home.screening_plant() == tmp_path/'runs/multi_preview/data/plant.mjb'
+
+
+def test_the_built_screening_model_is_the_collection_plant():
+    pytest.importorskip('mujoco')
+    from hexfellow_deploy.robot.joints import JOINTS
+    from next_preview_recording import screen_poses
+    model = next_panel.build_screening_model()
+    names = {model.joint(index).name for index in range(model.njnt)}
+    assert set(JOINTS) | {f'{side}_jaw_{finger}' for side in ('left', 'right') for finger in ('positive', 'negative')} <= names
+    # The base, which screening does not set, stays at the origin as in every collection.
+    initial = model.key_qpos[model.key('initial').id]
+    assert all(initial[model.joint(name).qposadr[0]] == 0 for name in ('mobile_base_x', 'mobile_base_y', 'mobile_base_yaw'))
+    zero = next_panel.zero_poses(MAPPING)['mechanical']
+    screen_poses(model, zero[None], [.2], lambda: False)
+    folded = zero.copy()
+    folded[1] = 2.  # left J2 swung into the body
+    with pytest.raises(ValueError, match='contact'):
+        screen_poses(model, folded[None], [.2], lambda: False)
+
+
 def test_a_pose_hold_survives_switching_folders(folders, tmp_path):
     (tmp_path/'somewhere/else').mkdir(parents=True)
     (tmp_path/'somewhere/else/position_pose_hold.txt').write_text('Verify the left arm pose')

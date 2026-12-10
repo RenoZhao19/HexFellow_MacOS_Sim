@@ -9,8 +9,50 @@ bash scripts/panel.sh
 open http://127.0.0.1:8765/
 ```
 
+## Setup
+
+On a new machine, set up the simulator environment first ([MACOS.md](MACOS.md): Apple
+Command Line Tools, `uv`, a native Apple Silicon terminal), then add the panel's
+dependencies to the same `.venv`, which `panel.sh` runs:
+
+```bash
+bash scripts/setup_sim.sh
+uv pip install --python .venv/bin/python --no-build-isolation -e '.[sim,dev,panel]'
+```
+
+The `panel` extra is `hardware` (`hex-device`, all pages that open the robot), `leader`
+(`dynamixel-sdk`, `pyserial`, Teleop) and `torch==2.14.1` (Compliance). Two more things
+come from the machine, not from Python:
+
+- **Scan** runs macOS's `dns-sd`. Elsewhere, enter the addresses by hand or save
+  `arm_host` and `lift_host`.
+- Teleop needs the leader on USB and its calibration
+  ([leader_tools/README.md](../leader_tools/README.md)).
+
+These inputs are not in git (`configs/local/`, `runs/` and the preview folders are
+ignored):
+
+| Input | Used by |
+| --- | --- |
+| `configs/local/panel.json` (optional, below) | all pages |
+| The position mapping, `configs/local/position_mapping_review.json` by default | Trajectory, Teleop |
+| A completed trajectory preview ([NEXT_TRAJECTORY_PREVIEW.md](NEXT_TRAJECTORY_PREVIEW.md)) | Trajectory only; without one the panel starts with the other pages |
+| A NEXT checkpoint, `runs/*/best.pt` | Compliance |
+
+For the EECS 206A robot all but the preview are kept in
+[deployments/eecs206a](../deployments/eecs206a/README.md), which says how to copy them
+into place. For another robot, make them on it.
+
+The network interface, the controller addresses and the controller names need no
+file: on the Connection page, pick the interface (the list comes from `ifconfig`),
+**Scan**, **Check** and **Confirm**. Confirm saves all three to `panel.json`, and the
+saved names tell the controllers apart on the next scan.
+
 `panel.sh` reads `configs/local/panel.json` (not tracked). Every field is optional;
-command-line options of `preview_next_trajectories.py --serve` override it.
+command-line options of `preview_next_trajectories.py --serve` override it. Without an
+`output` that holds a completed preview the panel still starts, given a `mapping`: the
+Trajectory page then only offers a folder to choose, and recordings of Return to zero go
+to `recordings`, by default `runs/hardware_recordings`.
 
 ```json
 {
@@ -72,7 +114,7 @@ The recording page described in [NEXT_TRAJECTORY_PREVIEW.md](NEXT_TRAJECTORY_PRE
 Its title is the trajectory directory, which is read again on every load.
 
 **Trajectory folder** lists every completed preview in the repository, in `runs/` and
-beside the folder the panel was launched with. Choosing one shows its trajectories and
+beside the folder the panel was launched with, if any. Choosing one shows its trajectories and
 records from it; the next launch opens the same folder. It cannot be changed while
 anything runs or while a recording waits for review, and a start-pose check made in
 one folder does not carry over to another. The page shows where recordings go:
@@ -87,8 +129,9 @@ keeps blocking motion after the switch.
 ## Teleop
 
 - **Return to zero** moves both arms to the chosen pose at no more than 5°/s per joint. The
-  path is a straight blend in joint space. It is screened for collisions in the
-  saved simulation model at the measured lift height and checked against the SDK
+  path is a straight blend in joint space. It is screened for collisions at the measured
+  lift height in the simulation model saved with the trajectory folder, or, without one,
+  the same model built from the robot assets of this checkout, and checked against the SDK
   limits before anything moves; a path with contact is refused, not replanned.
   Two poses: the leader's reference pose (arms hanging), and the mechanical zero
   (all SDK angles 0, which on this robot stretches both arms out to the sides).
