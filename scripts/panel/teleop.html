@@ -137,7 +137,8 @@
     fill.style.left = (value < 0 ? 50 - w : 50) + '%'; fill.style.width = w + '%';
   }
   const feedbackLabels = {starting:'Loading the model', warming:'Keep both arms still and untouched', ready:'Ready: the leader is pushed while following',
-    active:'On', paused:'Switched off', waiting:'Waiting for a fresh estimate', off:'Stopped; teleop continues without it'};
+    active:'On', paused:'Switched off', waiting:'Waiting for a fresh estimate', refilling:'Paused for about 0.5 s',
+    off:'Stopped; teleop continues without it'};
   const plus = (x, digits) => x == null ? '—' : (x > 0 ? '+' : x < 0 ? '−' : '') + Math.abs(x).toFixed(digits);
   function feedback(s, running) {
     const t = s.teleop, used = !!(t.settings && t.settings.feedback), f = running && used && t.status && t.status.feedback;

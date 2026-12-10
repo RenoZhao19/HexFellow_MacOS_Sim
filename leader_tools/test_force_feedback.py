@@ -361,6 +361,38 @@ class SourceTests(unittest.TestCase):
         self.assertEqual(self.estimator.calls[:2], ['session', 'frame'])
         self.assertTrue(self.leader.closed and self.estimator.closed)
 
+    def test_the_estimator_is_always_told_it_only_observes(self):
+        for state in ('hold', 'align', 'follow', 'finishing'):
+            self.tick(state)
+        self.assertEqual(set(self.estimator.calls), {'shadow'})
+
+    def test_a_gap_pauses_feedback_while_the_history_refills_and_keeps_the_bias(self):
+        external = np.zeros(14)
+        external[1] = -8.
+        for _ in range(30):
+            self.estimator.ready(external, lambda: self.clock()+.01)
+            self.tick('follow')
+        self.assertLess(self.leader.commands[-1][1], -.4)
+        for _ in range(20):  # history refilling: warming, bias still there
+            self.estimator.status = dict(ready=False, phase='warming', time_s=self.clock()+.01, bias_nm=np.zeros(14),
+                                         history_fill=10, history_required=50)
+            sample = self.tick('follow')
+        self.assertIsNone(sample.fault)
+        self.assertEqual(self.leader.commands[-1][1], 0.)
+        self.assertEqual((self.source.view['phase'], self.source.view['gaps']), ('refilling', 1))
+        for _ in range(60):
+            self.estimator.ready(external, lambda: self.clock()+.01)
+            self.tick('follow')
+        self.assertAlmostEqual(self.leader.commands[-1][1], -.5, places=2)
+        self.assertEqual((self.source.view['phase'], self.source.view['gaps']), ('active', 1))
+
+    def test_without_the_bias_the_raw_residual_is_passed_on(self):
+        source = FeedbackSource(self.leader, self.estimator, FeedbackSettings(subtract_bias=False), clock=self.clock)
+        self.estimator.ready(np.zeros(14), self.clock)
+        self.estimator.status['bias_nm'] = np.full(14, 2.)
+        np.testing.assert_allclose(source._external(self.estimator.snapshot(), self.clock()), 0.)
+        np.testing.assert_allclose(self.source._external(self.estimator.snapshot(), self.clock()), 2.)
+
 
 class ConsoleTests(unittest.TestCase):
     def test_panel_commands_switch_feedback_and_change_its_gain(self):

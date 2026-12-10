@@ -89,6 +89,9 @@ def main(argv=None):
     parser.add_argument('--deadband', type=float, nargs=7, default=FeedbackSettings.deadband_nm)
     parser.add_argument('--speed-deadband', type=float, nargs=7, default=FeedbackSettings.speed_deadband)
     parser.add_argument('--max-nm', type=float, nargs=7, default=FeedbackSettings.max_nm)
+    parser.add_argument('--no-bias', action='store_true', help='Do not subtract the bias taken at the start')
+    parser.add_argument('--gap-at', type=float, nargs='*', default=[], metavar='S',
+                        help='Recording seconds at which 50 ms of robot feedback goes missing, to check the recovery')
     parser.add_argument('--push-joint', type=int, choices=range(1, 15), metavar='1..14')
     parser.add_argument('--push-nm', type=float, default=8.)
     parser.add_argument('--push-at', type=float, help='Recording second at which the push starts (default: the middle)')
@@ -96,7 +99,7 @@ def main(argv=None):
     parser.add_argument('--output', type=Path, help='New folder (default: runs/leader_arm/feedback_replay_<time>)')
     args = parser.parse_args(argv)
     settings = FeedbackSettings(gain=args.gain, deadband_nm=args.deadband, speed_deadband=args.speed_deadband,
-                                max_nm=args.max_nm)
+                                max_nm=args.max_nm, subtract_bias=not args.no_bias)
     from hexfellow_deploy.next.checkpoint import HEXFELLOW_JOINT_NAMES
     from hexfellow_deploy.next.hardware_runtime import PositionStreamSource
     with np.load(args.recording, allow_pickle=False) as data:
@@ -136,7 +139,8 @@ def main(argv=None):
             frames = {side: dict(q=q[i, sl], qdot=velocity[sl],
                                  row=dict(received=now, timestamp=now, effort_sdk_nm=measured[sl]))
                       for side, sl in SIDES.items()}
-            source.on_feedback(frames, now=now, reference=q[i], state='hold' if at is None else 'follow')
+            if at is None or not any(gap <= at < gap+.05 for gap in args.gap_at):
+                source.on_feedback(frames, now=now, reference=q[i], state='hold' if at is None else 'follow')
             sample = source.latest()
             if sample is not None and sample.fault:
                 raise RuntimeError(sample.fault)
@@ -148,7 +152,10 @@ def main(argv=None):
         source.close()
     result = dict(summary(log, push), recording=str(args.recording.resolve()), checkpoint=str(args.checkpoint.resolve()),
                   settings=dict(gain=settings.gain, deadband_nm=settings.deadband_nm,
-                                speed_deadband=settings.speed_deadband, max_nm=settings.max_nm),
+                                speed_deadband=settings.speed_deadband, max_nm=settings.max_nm,
+                                subtract_bias=settings.subtract_bias),
+                  gaps=source.view.get('gaps'), phases={phase: sum(row['phase'] == phase for row in log)
+                                                       for phase in sorted({row['phase'] for row in log})},
                   ready_after_s=next((k/100 for k, row in enumerate(log) if row['phase'] != 'warming'), None))
     (output/'leader_replay.json').write_text(json.dumps(dict(result, log=log)))
     print(json.dumps(result, indent=2))

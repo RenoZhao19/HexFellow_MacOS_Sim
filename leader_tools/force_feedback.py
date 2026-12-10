@@ -21,8 +21,17 @@ robot Nm; the leader is a 65 % copy whose servos give about 1 Nm (J1-J2) and
 
 Feedback acts only while following and fades in over half a second each time
 following starts. Following itself waits until the estimator is ready (history
-plus 2 s with both arms still, at the start of the session). A later estimator
-fault turns the feedback off and teleoperation continues without it.
+plus 2 s with both arms still, at the start of the session).
+
+The estimator only observes, so it is always told the session is observing
+('shadow'), whatever the session's state. Told 'follow', it stops for good at the
+first gap in the 100 Hz robot feedback, as the compliance demo needs; here a gap
+only costs 0.5 s without feedback while the history refills, with the startup
+bias kept. A real estimator fault turns the feedback off and teleoperation
+continues without it.
+
+``subtract_bias=False`` passes the raw residual on instead of subtracting the
+bias taken at the start (on two replayed recordings the difference was small).
 """
 from dataclasses import asdict, dataclass, field
 import math
@@ -54,6 +63,7 @@ class FeedbackSettings:
     filter_hz: float = 8.
     ramp_s: float = .5
     enabled: bool = True
+    subtract_bias: bool = True
 
     def __post_init__(self):
         if not (math.isfinite(self.gain) and 0 <= self.gain <= GAIN_LIMIT):
@@ -64,6 +74,8 @@ class FeedbackSettings:
             raise ValueError('filter_hz must be within (0, 50]')
         if not (math.isfinite(self.ramp_s) and 0 < self.ramp_s <= 5):
             raise ValueError('ramp_s must be within (0, 5]')
+        if not isinstance(self.subtract_bias, bool) or not isinstance(self.enabled, bool):
+            raise ValueError('enabled and subtract_bias must be true or false')
 
 
 class FeedbackLaw:
@@ -130,6 +142,7 @@ class FeedbackSource:
         self.law = FeedbackLaw(settings)
         self.state, self.started_at, self.last_tick = 'hold', None, None
         self.ready_once, self.off_reason = False, None
+        self.gaps, self.refilling = 0, False
         self.view = dict(phase='starting', reason='Loading the model', enabled=self.controls.enabled,
                          gain=self.controls.gain, max_nm=list(settings.max_nm))
 
@@ -153,7 +166,8 @@ class FeedbackSource:
 
     def on_feedback(self, frames, *, now, reference, state):
         self.state = state
-        self.estimator.on_feedback(frames, now=now, reference=reference, state=state)
+        # The estimator observes; see the module docstring for why it never hears 'follow'.
+        self.estimator.on_feedback(frames, now=now, reference=reference, state='shadow')
 
     def latest(self):
         sample = self.leader.latest()
@@ -182,6 +196,8 @@ class FeedbackSource:
         if not 0 <= now-estimate['time_s'] <= ESTIMATE_TTL_S:
             return None
         residual = np.concatenate([np.asarray(estimate[side]['residual'], dtype=float) for side in SIDES])
+        if not self.settings.subtract_bias:
+            return -residual
         return -(residual-np.asarray(estimate['bias_nm'], dtype=float))
 
     def _send(self, estimate, external, now):
@@ -194,8 +210,16 @@ class FeedbackSource:
         out = self.law.step(external if live else np.zeros(14), np.zeros(14) if qdot is None else qdot,
                             active, controls.gain, dt)
         self.leader.command_torque(out['torque'], now)
+        # After a gap the estimator refills its history; the startup bias is kept.
+        refilling = (self.ready_once and external is None and estimate.get('bias_nm') is not None
+                     and estimate.get('phase') == 'warming')
+        self.gaps += refilling and not self.refilling
+        self.refilling = refilling
         if self.off_reason:
             phase, reason = 'off', f'Feedback stopped: {self.off_reason}. Teleop continues without it'
+        elif refilling:
+            phase, reason = 'refilling', (f'Gap in the robot feedback: the estimator refills its 0.5 s history '
+                                          f'({self.gaps} gap{"s" if self.gaps > 1 else ""} so far)')
         elif not self.ready_once:
             phase, reason = 'warming', 'Keep both arms still and untouched: the estimator needs about 3 s'
         elif not live:
@@ -207,7 +231,8 @@ class FeedbackSource:
         else:
             phase, reason = 'active', None
         self.view = dict(phase=phase, reason=reason, enabled=controls.enabled, gain=controls.gain,
-                         max_nm=list(self.settings.max_nm), level=self.law.level,
+                         max_nm=list(self.settings.max_nm), level=self.law.level, gaps=self.gaps,
+                         subtract_bias=self.settings.subtract_bias,
                          external_nm=None if external is None else external,
                          band_nm=out['band'], leader_nm=out['torque'])
 

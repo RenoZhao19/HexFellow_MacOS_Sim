@@ -28,17 +28,17 @@ class RigLeader:
         return self.rig.latest()
 
     def command_torque(self, torque, now):
-        self.commands.append((now-1., self.rig.state_now, np.array(torque)))
+        self.commands.append((now-1., self.source.state, np.array(torque)))
 
     def close(self):
         pass
 
 
 class Estimator:
-    """Ready after READY_AT; while following, the table pushes left J2 with 10 Nm."""
+    """Ready after READY_AT; while the robot follows, the table pushes left J2 with 10 Nm."""
 
     def __init__(self, rig):
-        self.rig, self.state, self.sessions = rig, 'hold', 0
+        self.rig, self.sessions, self.told = rig, 0, set()
 
     def start(self):
         pass
@@ -52,13 +52,13 @@ class Estimator:
 
     def on_feedback(self, frames, *, now, reference, state):
         assert set(frames) == {'left', 'right'}
-        self.state = self.rig.state_now = state
+        self.told.add(state)
 
     def snapshot(self):
         if self.rig.now-1. < READY_AT:
             return dict(ready=False, phase='warming')
         residual = np.zeros(14)
-        if self.state == 'follow':
+        if self.source.state == 'follow':
             residual[1] = 10.
         return dict(ready=True, phase='following', time_s=self.rig.now, bias_nm=np.zeros(14), qdot=np.zeros(14),
                     left=dict(residual=residual[:7]), right=dict(residual=residual[7:]))
@@ -69,14 +69,15 @@ class Estimator:
 
 def test_following_waits_for_the_estimator_and_the_leader_feels_only_what_follows(monkeypatch):
     rig = Rig(monkeypatch)
-    rig.state_now = 'hold'
     rig.events = [(0., 'resume'), (3., 'finish')]
     leader, estimator = RigLeader(rig), Estimator(rig)
     source = FeedbackSource(leader, estimator, FeedbackSettings(gain=.1, ramp_s=.2), Controls(gain=.1), rig.clock)
+    leader.source = estimator.source = source
     source.start()
     result = stream(rig, source)
     assert result['completed'], result['failure']
     assert estimator.sessions == 1
+    assert estimator.told == {'shadow'}  # the estimator only observes
     follow = next(row['time_s'] for row in result['transitions'] if row['state'] == 'follow')
     # Aligned from the first tick; following waits for the estimator, then the 0.3 s dwell.
     assert READY_AT+.3 <= follow < READY_AT+.4

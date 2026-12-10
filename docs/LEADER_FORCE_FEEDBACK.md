@@ -29,8 +29,15 @@ leader Nm = clip(gain * sign(external) * max(|external| - band, 0), -cap, +cap) 
 - **Startup.** Following waits until the estimator is ready: 0.5 s of history plus 2 s with
   both arms still, at the start of the session. If it is not ready within 30 s, the session
   stops.
+- **Gap in the robot feedback.** The estimator is always told the session is only observing.
+  Told "following", it would stop for good at the first gap in the 100 Hz robot feedback, as
+  the compliance demo requires. Here a gap only pauses feedback for about 0.5 s while the
+  estimator refills its history, keeping the startup bias. The page shows "Paused" and counts
+  the gaps.
 - **Estimator fault mid-session.** Feedback turns off, the leader goes limp, and teleop
   continues without it.
+- **Bias.** The bias taken at the start is subtracted by default, as in Compliance.
+  `--feedback-no-bias` passes the raw residual on instead.
 
 ## Leader servos
 
@@ -88,7 +95,9 @@ The script prints, and writes to `leader_replay.json`:
 - how often the leader would be pushed during free motion, and the largest push per joint;
 - the estimate and the leader torque during the push.
 
-`--gain`, `--deadband`, `--speed-deadband` and `--max-nm` try other settings.
+Other options:
+- `--gain`, `--deadband`, `--speed-deadband`, `--max-nm` and `--no-bias` try other settings.
+- `--gap-at S ...` drops 50 ms of robot feedback at those seconds, to see the recovery.
 
 Result, 2026-12-09, a q/qdot model trained here for 2 epochs on 8 of the real recordings, two
 unseen recordings at the defaults:
@@ -97,6 +106,17 @@ unseen recordings at the defaults:
 |---|---|---|---|---|---|---|---|
 | r009 | 2.5 s | 7.0 % of ticks (0.1 Nm: 2.0 %) | 0.26 Nm, left J2 | +8 Nm, left J2 | −9.0 Nm | −0.59 Nm | 0.001 Nm |
 | r008 | 2.5 s | 2.4 % (0.1 Nm: none) | 0.08 Nm, left J2 | −6 Nm, right J2 | +6.0 Nm | +0.30 Nm | 0 |
+
+- **Without the bias:** above 0.05 Nm in 5.5 % of ticks (r009) and 2.6 % (r008). The startup
+  bias was under 1 Nm on both, so it matters little here; the default keeps it.
+- **Gaps:** r009 with three 50 ms dropouts (one during the push) recovered each time after
+  about 0.5 s; the push still gave −0.58 Nm on the leader.
+- **Along the motion:** on J1–J4 the estimate's error grows with joint speed, with either sign,
+  up to about ±9 Nm per rad/s depending on joint and recording. Where it grows *along* the
+  motion, the leader would be pushed the way it already moves, which feels like the arm pulling
+  ahead. With the default speed deadband (5 Nm per rad/s), 0–21 % of the leader pushes in free
+  motion were along the motion; the rest were against it. Watch for this in stage 3; if the leader
+  seems to pull, raise `--feedback-speed-deadband`.
 
 ### Stage 2: direction, one joint at a time
 
@@ -135,7 +155,7 @@ bash scripts/leader.sh teleop --execute --arms both --left-url <left> --right-ur
 - **Keys:** F switches feedback off and on; + and − change the gain by 0.025.
 - **Status line:** shows the feedback state and the largest leader torque.
 - **Options:** `--feedback-max-nm`, `--feedback-deadband` and `--feedback-speed-deadband` take
-  seven values, J1..J7, for both arms.
+  seven values, J1..J7, for both arms. `--feedback-no-bias` skips the startup bias.
 
 **Model.** Any checkpoint the Compliance monitor accepts: schema 3, independent q/qdot LSTMs at
 100 Hz. Models with the tracking-error input are refused, as there: that input explains a
@@ -157,6 +177,25 @@ push away.
 | `scripts/next_panel.py`, `scripts/panel/teleop.html` | Panel options, live switch and gain, the Force feedback card. |
 | `leader_tools/feedback_check.py`, `feedback_replay.py` | Commissioning tools. |
 | `leader_tools/test_force_feedback.py`, `tests/test_leader_feedback_stream.py` | Tests. |
+
+## Known risks
+
+- **Sign on the robot side.** `feedback-check` checks only the leader half: current to leader
+  angle. The robot half is whether the motor torque and the joint angle share a sign in the robot
+  mapping. Frank's compliance demo yielded the right way on the joints it ran, but stage 4 checks
+  every joint end to end.
+  - A wrong sign makes positive feedback: the leader is pushed further into the contact. The
+    leash, the tracking limit and the leader cap still bound it.
+- **Outside the training region.** Teleop goes further than the excitation trajectories; there
+  the model extrapolates and can push the leader with nothing touching the robot, up to the cap.
+- **Contact delay.** Contact reaches the leader about 100 ms late: the robot lags the reference
+  by about 45 ms, plus the 8 Hz filter, the estimator grid and the leader write. A hard contact
+  may bounce. Start with soft objects.
+- **Faint feel.** The operator already carries the leader's weight, so small pushes may go
+  unnoticed. Gains up to 0.2–0.3 are fine; the caps still apply.
+- **Old firmware.** Servos below firmware 38 have no bus watchdog. If the reader process is
+  killed outright, they keep the last current (at most the cap) until power is cut. Check the
+  firmware in Wizard.
 
 ## Not done
 

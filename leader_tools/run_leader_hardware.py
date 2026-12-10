@@ -216,6 +216,8 @@ def build_parser():
     feedback.add_argument('--feedback-speed-deadband', type=float, nargs=7, metavar='NM_S_RAD',
                           default=FEEDBACK_DEFAULTS.speed_deadband,
                           help='How much the deadband widens per rad/s of robot joint speed (default: %(default)s)')
+    feedback.add_argument('--feedback-no-bias', action='store_true',
+                          help='Pass on the raw residual instead of subtracting the bias taken at the start')
     return parser
 
 
@@ -249,7 +251,8 @@ def main(argv=None, console=None, default_seconds=120.):
             parser.error('--feedback needs --checkpoint, an existing NEXT model file')
         try:
             feedback = FeedbackSettings(gain=args.feedback_gain, deadband_nm=args.feedback_deadband,
-                                        speed_deadband=args.feedback_speed_deadband, max_nm=args.feedback_max_nm)
+                                        speed_deadband=args.feedback_speed_deadband, max_nm=args.feedback_max_nm,
+                                        subtract_bias=not args.feedback_no_bias)
         except ValueError as error:
             parser.error(str(error))
 
