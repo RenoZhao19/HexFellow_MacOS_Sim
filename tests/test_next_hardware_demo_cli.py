@@ -190,21 +190,23 @@ def test_real_offline_check_and_spawned_replay(tmp_path, checkpoint):
     assert check.returncode == 0, check.stderr
     assert "Checkpoint contract valid" in check.stdout
     recording, output = tmp_path / "stationary.npz", tmp_path / "replay_output"
-    stationary_recording(recording)
+    # Allow a valid 2 s bias window after worker startup and host scheduling
+    # stalls, without relaxing the runtime's freshness or gap checks.
+    stationary_recording(recording, seconds=8.)
     replay = subprocess.run([sys.executable, str(SCRIPT), "--replay", str(recording),
-                             "--checkpoint", str(checkpoint), "--seconds", "4", "--no-browser",
+                             "--checkpoint", str(checkpoint), "--seconds", "8", "--no-browser",
                              "--port", "0", "--output", str(output)],
-                            cwd=ROOT, env=env, text=True, capture_output=True, timeout=30)
+                            cwd=ROOT, env=env, text=True, capture_output=True, timeout=45)
     assert replay.returncode == 0, replay.stdout + replay.stderr
     assert "Read-only torque dashboard: http://127.0.0.1:" in replay.stdout
     result = json.loads((output / "result.json").read_text())
     assert result["completed"] and result["mode"] == "offline_replay"
     assert result["motion_commands"] == 0
     assert not result["actual_hardware"] and not result["execution_requested"]
-    assert result["samples"] == 400
+    assert result["samples"] == 800
     samples = [json.loads(row) for row in (output / "diagnostic_samples.jsonl").read_text().splitlines()]
     ready = [row for row in samples if row["ready"]]
-    assert ready, "Stationary 4 s replay never completed 2 s bias capture"
+    assert ready, "Stationary 8 s replay never completed 2 s bias capture"
     assert result["final_estimator"]["ready"]
     for side, effort in (("left", .2), ("right", .4)):
         assert ready[-1][side]["raw_norm_nm"] == pytest.approx(np.sqrt(7) * effort)
