@@ -73,12 +73,16 @@ def test_a_command_that_never_ends_still_gives_its_output():
         next_panel.run_text(['no-such-program'], 1.)
 
 
-def test_endpoints_are_validated_and_scoped():
+def test_endpoints_are_validated_and_scoped(monkeypatch):
     assert next_panel.endpoint(dict(address='fe80::1%en7 ', port='9439'), 'left') == dict(address='fe80::1', port=9439)
     for bad in (dict(address='$(reboot)', port=1), dict(address='fe80::1', port=0), dict(address='fe80::1'), {}):
         with pytest.raises(ValueError, match='left arm'):
             next_panel.endpoint(bad, 'left')
-    interface, index = next_panel.socket.if_nameindex()[0][::-1]
+    interface, index = 'en7', 27
+    def interface_index(name):
+        assert name == interface
+        return index
+    monkeypatch.setattr(next_panel.socket, 'if_nametoindex', interface_index)
     assert next_panel.endpoint_url(dict(address='fe80::1', port=9439), interface) == f'ws://[fe80::1%{index}]:9439'
     assert next_panel.endpoint_url(dict(address='10.0.0.2', port=8439), interface) == 'ws://10.0.0.2:8439'
 
