@@ -10,8 +10,11 @@ unchanged. Each episode starts at the nominal start pose and:
     20-25 s  moves to the target pose
     25-60 s  holds the target pose still: the window for hanging the weight
 
-Suggested use of the still window: 5 s with no weight, hang the weight gently
-and hold about 15 s, remove it, then at least 5 s with no weight.
+Use of the still window, counted from the moment the arms stop after the second
+move: hang the weight gently at 8 s, take it off at 23 s. The scoring script
+leaves out 3 s on each side of both moments, so it scores 1-5 s (no weight),
+11-20 s (weight on) and 26 s to the end (weight off again). Being a second or
+two early or late does not matter.
 
 The targets are the nominal training pose (P0) and three poses with the hands
 out to the side (P1 high, P2 low and back, P3 middle), where a weight at the
@@ -24,9 +27,9 @@ excitation families. Here the excitations are zero (broad, multisine) or
 measurement window. The specs keep type "next_varied_session" for that reason
 and carry a "hold_test" block describing the test.
 
-These recordings contain intended external loading: export them with
---split test and never with --free-motion-reviewed, so they are never admitted
-to NEXT training.
+These recordings contain intended external loading. Do not export them on the
+Trajectory page: that export means "no contact" (export_training refuses these
+plans). scripts/next_weight_test.py score reads the raw recording itself.
 
 Run from the repository root:
     python scripts/collect_next_hold.py --output runs/next_hold_v1
@@ -54,6 +57,7 @@ GENERATOR = "next_hold_v1"
 MIRROR = np.array([-1., 1., -1., 1., -1., 1., -1.])   # right arm = MIRROR * left arm
 APPROACH_RAD = .12                                     # pre-pose offset on J1-J4
 STILL_WINDOW_S = (25., 60.)
+HANG_AFTER_STILL_S, REMOVE_AFTER_STILL_S, GUARD_S = 8., 23., 3.   # next_weight_test.py scores by these
 # Left-arm J1-J4 offsets from the nominal start pose, in rad. J5-J7 stay nominal.
 POSES = {
     "P0_nominal": [0., 0., 0., 0.],
@@ -129,10 +133,12 @@ def make_hold_spec(index, pose, approach, geo):
                               description="Box of 0.08 rad around this episode's poses; fixed lift"),
         hold_test=dict(pose=pose, approach=approach, approach_offset_rad=APPROACHES[approach] * APPROACH_RAD,
                        left_offset_J1_J4_rad=POSES[pose], still_window_s=list(STILL_WINDOW_S),
-                       suggested="5 s no weight, hang gently ~15 s, remove, >=5 s no weight",
+                       hang_after_still_s=HANG_AFTER_STILL_S, remove_after_still_s=REMOVE_AFTER_STILL_S,
+                       guard_s=GUARD_S,
+                       suggested="count from the moment the arms stop: hang gently at 8 s, take off at 23 s",
                        contains_external_load=True),
         purpose="Known-weight NEXT test. Hardware recordings contain intended external load: "
-                "export with --split test, never admit to training.")
+                "never export them as training data; score them with next_weight_test.py.")
 
 
 def write_plan(output, geo):
