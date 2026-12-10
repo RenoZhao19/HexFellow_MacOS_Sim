@@ -1,9 +1,16 @@
 """Known-weight test for NEXT on the real HexFellow: train, score, and a synthetic dry run.
 
-A weight of known mass hangs from one gripper while the robot holds a pose
-(see collect_next_hold.py). The true external joint torque is then known from
-geometry alone: tau_true = -J(q)^T F with F = (0, 0, -m g) at the gripper TCP,
-in the NEXT convention tau_ext = tau_motor - tau_free.
+A weight of known mass hangs from the last wrist joint (J7) of one arm while the
+robot holds a pose (see collect_next_hold.py). The true external joint torque is
+then known from geometry alone: tau_true = -J(q)^T F with F = (0, 0, -m g) at the
+point the weight hangs from, in the NEXT convention tau_ext = tau_motor - tau_free.
+
+Hang point. Only the vertical line through the hanging weight matters; its height
+does not. The default is a point on the J7 axis, which does not depend on the
+gripper that is mounted. --hang-offset-m ALONG RADIAL moves it along the axis
+(towards the gripper) and away from the axis (towards the model's fingertips);
+1 cm sideways changes the truth by about 0.1 Nm per kg. --hang tcp is the
+fingertip centre of the model's gripper instead.
 
 Estimators
     Three small ones are trained here, only on free-motion recordings:
@@ -43,9 +50,9 @@ angles is the pose the robot is in.
 
 The trial log is a CSV with one row per weight recording:
     recording,arm,mass_g,t_on,t_off,notes
-    20261210_101500_000_record,left,775,,,plate + strap
+    20261210_101500_000_record,left,765,,,bag + bottle 1
 `recording` matches the record folder name (or any part of the path), arm is
-left or right, mass_g is everything that hangs (strap included). t_on / t_off
+left or right, mass_g is everything that hangs (bag included). t_on / t_off
 (seconds from the start of the recording) are only needed when the weight did
 not go on and off at the planned times.
 """
@@ -219,7 +226,7 @@ def last_direction(qd):
 # ----------------------------------------------------------------------------- MuJoCo
 
 class Plant:
-    def __init__(self, path, joint_names):
+    def __init__(self, path, joint_names, hang='j7', hang_offset_m=(0., 0.)):
         import mujoco
         self.mj = mujoco
         self.m = mujoco.MjModel.from_binary_path(str(path))
@@ -232,6 +239,10 @@ class Plant:
         self.dadr = np.array([self.m.joint(n).dofadr[0] for n in joint_names])
         self.lift = self.m.joint(LIFT_JOINT).qposadr[0]
         self.sites = {arm: self.m.site(f'{arm}_tcp').id for arm in ARMS}
+        self.j7 = {arm: self.m.joint(joint_names[ARMS[arm].stop - 1]).id for arm in ARMS}
+        if hang not in ('j7', 'tcp') or len(hang_offset_m) != 2 or (hang == 'tcp' and any(hang_offset_m)):
+            raise ValueError('The hang point is j7 (with an optional offset along and away from its axis) or tcp')
+        self.hang, self.hang_offset_m = hang, tuple(float(v) for v in hang_offset_m)
 
     def _set(self, q, lift):
         self.d.qpos[:] = self.base; self.d.qpos[self.lift] = lift; self.d.qpos[self.qadr] = q
@@ -243,11 +254,30 @@ class Plant:
             self._set(q, lift); self.mj.mj_inverse(self.m, self.d); out[k] = self.d.qfrc_inverse[self.dadr]
         return out
 
+    def hang_point(self, arm):
+        """World position of the hang point at the pose last set (kinematics done)."""
+        tcp = self.d.site_xpos[self.sites[arm]]
+        if self.hang == 'tcp':
+            return tcp.copy()
+        anchor, axis = self.d.xanchor[self.j7[arm]], self.d.xaxis[self.j7[arm]]
+        reach = tcp - anchor
+        along = reach @ axis
+        radial = reach - along*axis                       # from the J7 axis towards the model's fingertips
+        return (anchor + self.hang_offset_m[0]*np.sign(along)*axis
+                + self.hang_offset_m[1]*radial/np.linalg.norm(radial))
+
     def jacobian(self, q, lift, arm):
-        """3 x 7 translational Jacobian of the arm's TCP site."""
+        """3 x 7 translational Jacobian of the arm's hang point, which moves with the link after J7."""
         self._set(q, lift); self.mj.mj_kinematics(self.m, self.d); self.mj.mj_comPos(self.m, self.d)
-        jac = np.zeros((3, self.m.nv)); self.mj.mj_jacSite(self.m, self.d, jac, None, self.sites[arm])
+        jac = np.zeros((3, self.m.nv))
+        self.mj.mj_jac(self.m, self.d, jac, None, self.hang_point(arm), self.m.jnt_bodyid[self.j7[arm]])
         return jac[:, self.dadr[ARMS[arm]]]
+
+    def hang_text(self):
+        if self.hang == 'tcp':
+            return "fingertip centre of the model's gripper"
+        along, radial = self.hang_offset_m
+        return 'J7 axis' + (f', {along*100:+.1f} cm along it and {radial*100:+.1f} cm away from it' if along or radial else '')
 
 
 # ----------------------------------------------------------------------------- models
@@ -516,13 +546,17 @@ def score_one(rec, row, plant, estimators, schedule=None, fraction=.5):
     motor_step = rec['tau'][loaded][:, s].mean(0) - rec['tau'][pre][:, s].mean(0)
     motor_after = (rec['tau'][post][:, s].mean(0) - rec['tau'][pre][:, s].mean(0)) if post else None
     measured = ratio(motor_step, formula, LOADED_NM)
-    result = dict(recording=rec['name'], arm=arm, mass_g=float(row['mass_g']), pose=rec['hold'].get('pose', ''),
+    error = np.abs(rec['q_cmd'] - rec['q'])[loaded][:, s].max(0)        # how close the weight came to the tracking limit
+    result = dict(recording=rec['name'], arm=arm, mass_g=float(row['mass_g']), hang_point=plant.hang_text(),
+                  pose=rec['hold'].get('pose', ''),
                   approach=rec['hold'].get('approach', ''), t_on=on/100, t_off=off/100, times_from=source,
                   still_window_s=[a/100, b/100], windows_s={k: ([v[0]/100, v[1]/100] if v else None) for k, v in spans.items()},
                   truth_J1_7=formula.tolist(), motor_step_J1_7=motor_step.tolist(),
                   motor_after_J1_7=None if motor_after is None else motor_after.tolist(),
                   measured_vs_formula_J1_7=measured, measured_vs_formula=mean_of(measured),
                   motor_after_vs_formula=None if motor_after is None else mean_of(ratio(motor_after, formula, LOADED_NM)),
+                  tracking_error_loaded_J1_7=error.tolist(),
+                  largest_tracking_error=dict(rad=float(error.max()), joint=f'J{int(error.argmax()) + 1}'),
                   timing_notes=notes, models={})
     series = {}
     for name, predict in estimators.items():
@@ -580,7 +614,7 @@ def plot_trial(rec, res, truth, series, idx, path, labels):
             ax.set_ylabel('External torque (Nm)')
     axes[0, 0].legend(fontsize=8, frameon=False, loc='best')
     fig.suptitle(f'{res["recording"]} · {res["pose"]} {res["approach"]} · {res["mass_g"]:.0f} g on the {res["arm"]} '
-                 f'gripper · shaded: scored windows before, with and after the weight (times from the {res["times_from"]})',
+                 f'arm · shaded: scored windows before, with and after the weight (times from the {res["times_from"]})',
                  fontsize=10, x=.02, ha='left')
     fig.tight_layout(); fig.savefig(path); plt.close(fig)
 
@@ -633,8 +667,9 @@ def fmt(value, digits=2):
 def write_report(results, skipped, names, labels, out):
     (out/'metrics.json').write_text(json.dumps(dict(trials=results, skipped=skipped), indent=1))
     short = {n: labels[n].split(':')[0] for n in names}
-    lines = ['# Known-weight test', '', f'{len(results)} trials. The weight is a known vertical force at the gripper; '
-             'the true joint torque is -J^T F.', '']
+    where = f' ({results[0]["hang_point"]})' if results else ''
+    lines = ['# Known-weight test', '', f'{len(results)} trials. The weight is a known vertical force at the hang point'
+             f'{where}; the true joint torque is -J^T F.', '']
     if results:
         lines += ['| model | estimated step / true torque | estimated step / motor torque step | estimated / true vertical force '
                   '| estimate before the weight (J1–J4 RMS, Nm) | other arm, step (J1–J4, Nm) |', '|---|---|---|---|---|---|']
@@ -647,8 +682,8 @@ def write_report(results, skipped, names, labels, out):
                   f'on joints the weight loads by at least {LOADED_NM} Nm.',
                   '- Motor torque step / true torque (per trial below) is what any estimator can reach. Static friction '
                   'carries part of the load, so it is often below 1 and depends on the approach direction: average the two '
-                  'approaches of a pose. Above 1 after averaging means the reported motor torque is scaled high, or the '
-                  'weight hung further out than the TCP.',
+                  'approaches of a pose. Away from 1 after averaging means the reported motor torque is scaled, or the '
+                  'weight did not hang where the truth assumes.',
                   '- Estimated step / motor torque step is what the model did with the torque that reached the motor: '
                   '1 keeps all of it as external torque, 0 predicts it away.',
                   '- "after" is what stayed once the weight was off, as a share of the true torque. When the motor torque '
@@ -669,12 +704,15 @@ def write_report(results, skipped, names, labels, out):
                              + f'; mean {fmt(mean_of(list(motor.values())))} | ' + ' | '.join(fmt(v) for v in model) + ' |')
             lines.append('')
         lines += ['Per trial:', '',
-                  '| recording | pose | approach | arm | mass (g) | weight on (s) | motor step / true | motor after / true | '
-                  + ' | '.join(f'{short[n]} step / true' for n in names) + ' | notes |', '|' + '---|'*(9 + len(names))]
+                  '| recording | pose | approach | arm | mass (g) | weight on (s) | largest tracking error with the weight (rad) '
+                  '| motor step / true | motor after / true | '
+                  + ' | '.join(f'{short[n]} step / true' for n in names) + ' | notes |', '|' + '---|'*(10 + len(names))]
         for r in results:
             notes = '; '.join(r['timing_notes'] + ([r['notes']] if r.get('notes') else []))
             lines.append(f'| {r["recording"]} | {r["pose"]} | {r["approach"]} | {r["arm"]} | {r["mass_g"]:.0f} | '
-                         f'{r["t_on"]:.1f}–{r["t_off"]:.1f} ({r["times_from"]}) | {fmt(r["measured_vs_formula"])} | '
+                         f'{r["t_on"]:.1f}–{r["t_off"]:.1f} ({r["times_from"]}) | '
+                         f'{r["largest_tracking_error"]["rad"]:.3f} ({r["largest_tracking_error"]["joint"]}) | '
+                         f'{fmt(r["measured_vs_formula"])} | '
                          f'{fmt(r["motor_after_vs_formula"])} | ' + ' | '.join(fmt(r['models'][n]['gain']) for n in names)
                          + f' | {notes} |')
     if skipped:
@@ -704,7 +742,7 @@ def cmd_score(args):
     recs = weight_recordings(args.recordings, out/'aligned')
     if not recs:
         raise SystemExit(f'No recordings found under {args.recordings}')
-    plant = Plant(plant_path, recs[0]['joint_names'])
+    plant = Plant(plant_path, recs[0]['joint_names'], args.hang, args.hang_offset_m)
     schedule = dict(hang_after_still_s=args.hang_after, remove_after_still_s=args.remove_after, guard_s=args.guard)
     names, results, skipped = list(estimators), [], []
     for row in read_log(args.log):
@@ -718,7 +756,8 @@ def cmd_score(args):
             plot_trial(rec, res, truth, series, idx, out/f'trial_{len(results) + 1:02d}_{rec["name"]}.png', labels)
             results.append(res)
             print(f'{rec["name"]}: {res["arm"]} {res["mass_g"]:.0f} g, weight on {res["t_on"]:.1f}-{res["t_off"]:.1f} s '
-                  f'({res["times_from"]}); motor step / true {fmt(res["measured_vs_formula"])}; '
+                  f'({res["times_from"]}); largest tracking error {res["largest_tracking_error"]["rad"]:.3f} rad '
+                  f'({res["largest_tracking_error"]["joint"]}); motor step / true {fmt(res["measured_vs_formula"])}; '
                   + ', '.join(f'{short} {fmt(res["models"][n]["gain"])}' for n, short in ((n, labels[n].split(":")[0]) for n in names))
                   + ''.join(f'\n  note: {note}' for note in res['timing_notes']), flush=True)
         except Exception as error:
@@ -736,7 +775,7 @@ def cmd_score(args):
 
 def cmd_synth(args):
     rec = load_recording(args.source)
-    plant = Plant(args.plant, rec['joint_names'])
+    plant = Plant(args.plant, rec['joint_names'], args.hang, args.hang_offset_m)
     a, _ = still_window(rec)
     on = int(round(args.t_on*100)) if args.t_on is not None else a + int(round(rec['hold'].get('hang_after_still_s', HANG_AFTER_S)*100))
     off = int(round(args.t_off*100)) if args.t_off is not None else a + int(round(rec['hold'].get('remove_after_still_s', REMOVE_AFTER_S)*100))
@@ -756,8 +795,9 @@ def cmd_synth(args):
         shutil.copyfile(rec['meta_path'], args.out/'metadata.json')
     (args.out/'synthetic.json').write_text(json.dumps(dict(
         source=str(args.source), arm=args.arm, mass_g=args.mass_g, t_on=on/100, t_off=off/100,
-        motor_fraction=args.motor_fraction, after_fraction=args.after_fraction), indent=1))
-    print(f'Wrote {args.out/"episode_0000.npz"}: {args.mass_g:.0f} g on the {args.arm} gripper, {on/100:.1f}-{off/100:.1f} s; '
+        hang_point=plant.hang_text(), motor_fraction=args.motor_fraction, after_fraction=args.after_fraction), indent=1))
+    print(f'Wrote {args.out/"episode_0000.npz"}: {args.mass_g:.0f} g on the {args.arm} arm ({plant.hang_text()}), '
+          f'{on/100:.1f}-{off/100:.1f} s; '
           f'true torque J1-J4 {truth[on:off, :4].mean(0).round(2)} Nm, {args.motor_fraction:.0%} of it added to the motor torque')
 
 
@@ -796,6 +836,12 @@ def main():
                    help='Share that stays in the motor torque after removal (hysteresis)')
     y.add_argument('--plant', type=Path, required=True)
     y.add_argument('--out', type=Path, required=True)
+    for parser in (s, y):
+        parser.add_argument('--hang', choices=('j7', 'tcp'), default='j7',
+                            help="Where the weight hangs: on the J7 axis (default) or at the model gripper's fingertip centre")
+        parser.add_argument('--hang-offset-m', type=float, nargs=2, default=(0., 0.), metavar=('ALONG', 'RADIAL'),
+                            help='With --hang j7: metres along the J7 axis towards the gripper, and away from the axis '
+                                 "towards the model's fingertips")
     args = p.parse_args()
     {'train': cmd_train, 'score': cmd_score, 'synth': cmd_synth}[args.command](args)
 

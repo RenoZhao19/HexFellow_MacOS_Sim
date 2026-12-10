@@ -89,14 +89,64 @@ def test_recorded_joint_coordinates_are_kept_and_checked_against_the_plan(tmp_pa
         wt.load_recording(record / "training" / "episode_0000.npz")
 
 
+def chain_model(path):
+    """Fifteen-joint stand-in: a lift, then two seven-joint arms with a TCP site 17 cm off the last joint's axis."""
+    mujoco = pytest.importorskip("mujoco")
+
+    def arm(side, y):
+        axes = ["0 0 1", "0 1 0", "1 0 0", "0 1 0", "1 0 0", "0 1 0", "0 0 1"]
+        text, end = "", ""
+        for j, axis in enumerate(axes):
+            text += (f'<body name="{side}{j}" pos="{".1 " + str(y) + " 0" if j == 0 else ".12 0 -.03"}">'
+                     f'<joint name="{side}_j{j}" axis="{axis}"/><geom size=".02" mass=".3"/>')
+            end += "</body>"
+        return text + f'<site name="{side}_tcp" pos=".17 0 -.02"/>' + end
+    xml = ('<mujoco><worldbody><body name="lift"><joint name="maver_x4_asm_URDF_joint_1" type="slide" axis="0 0 1"/>'
+           '<geom size=".05" mass="5"/>' + arm("left", .2) + arm("right", -.2) + '</body></worldbody></mujoco>')
+    mujoco.mj_saveModel(mujoco.MjModel.from_xml_string(xml), str(path))
+    return [f"{side}_j{j}" for side in ("left", "right") for j in range(7)]
+
+
+def test_the_truth_is_taken_at_the_hang_point_on_j7(tmp_path):
+    import next_weight_test as wt
+
+    names = chain_model(tmp_path / "plant.mjb")
+    q = np.random.default_rng(1).uniform(-.8, .8, 14)
+    down = np.array([0., 0., -9.81])
+    torque = lambda plant, arm: -(plant.jacobian(q, .3, arm).T @ down)
+    j7 = wt.Plant(tmp_path / "plant.mjb", names)                       # the default
+    assert j7.hang_text() == "J7 axis"
+    for arm in wt.ARMS:
+        on_axis = torque(j7, arm)
+        assert abs(on_axis[6]) < 1e-12 and np.abs(on_axis[:4]).max() > .1      # nothing on J7 itself
+        # Anywhere along the axis J7 still carries nothing; the model's TCP is 2 cm along and 17 cm out.
+        assert abs(torque(wt.Plant(tmp_path / "plant.mjb", names, "j7", (.05, 0.)), arm)[6]) < 1e-12
+        tcp = torque(wt.Plant(tmp_path / "plant.mjb", names, "tcp"), arm)
+        assert np.allclose(torque(wt.Plant(tmp_path / "plant.mjb", names, "j7", (.02, .17)), arm), tcp)
+        assert np.abs(tcp - on_axis).max() > .1
+    # Only the vertical line matters: the same point on a link 20 cm lower gives the same torque.
+    mujoco = j7.mj
+    j7.jacobian(q, .3, "left")
+    point, body = j7.hang_point("left"), j7.m.jnt_bodyid[j7.j7["left"]]
+    jac = np.zeros((2, 3, j7.m.nv))
+    mujoco.mj_jac(j7.m, j7.d, jac[0], None, point, body)
+    mujoco.mj_jac(j7.m, j7.d, jac[1], None, point - [0., 0., .2], body)
+    assert np.allclose(jac[0].T @ down, jac[1].T @ down)
+    with pytest.raises(ValueError, match="hang point"):
+        wt.Plant(tmp_path / "plant.mjb", names, "tcp", (.01, 0.))
+
+
 class FakePlant:
     """Constant Jacobian: 1 kg at the TCP loads J1-J4 by 4, 3, -3.5 and 2.5 Nm."""
     J = np.zeros((3, 7))
     J[2, :4] = np.array([4., 3., -3.5, 2.5]) / 9.81
     J[0, 4:] = .05
 
-    def __init__(self, *_):
+    def __init__(self, *_, **__):
         pass
+
+    def hang_text(self):
+        return 'J7 axis'
 
     def jacobian(self, q, lift, arm):
         return self.J
@@ -161,6 +211,7 @@ def test_score_recovers_the_weight_and_separates_friction_from_the_model():
     assert model["force_N"]["vertical_ratio"] == pytest.approx(1.)
     assert model["false_rms_J1_4"] < 1e-9 and model["other_arm_step_J1_4"] < 1e-9
     assert res["motor_after_vs_formula"] == pytest.approx(0., abs=1e-9) and not res["timing_notes"]
+    assert res["hang_point"] == "J7 axis" and res["largest_tracking_error"] == dict(rad=0., joint="J1")
     assert model["joints"]["J5"]["gain"] is None          # loaded by less than 1.5 Nm: not rated
 
     # Static friction carries 55% of the load: the motor only sees 45%. The model kept all of that.
@@ -254,7 +305,7 @@ def test_score_keeps_going_and_writes_the_report_after_every_trial(tmp_path, mon
     out = tmp_path / "report"
     wt.cmd_score(SimpleNamespace(out=out, models=None, checkpoint=["demo=/models/best.pt"], plant="plant.mjb",
                                  recordings=[tmp_path], log=log, hang_after=None, remove_after=None, guard=None,
-                                 detect_fraction=.5))
+                                 detect_fraction=.5, hang='j7', hang_offset_m=(0., 0.)))
     assert written[:4] == [(1, 0), (1, 1), (1, 2), (2, 2)]
     metrics = json.loads((out / "metrics.json").read_text())
     assert [t["recording"] for t in metrics["trials"]] == ["plus_ok", "minus_sticky"]

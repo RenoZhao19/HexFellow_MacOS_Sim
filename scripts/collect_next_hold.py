@@ -18,7 +18,7 @@ two early or late does not matter.
 
 The targets are the nominal training pose (P0) and three poses with the hands
 out to the side (P1 high, P2 low and back, P3 middle), where a weight at the
-gripper loads the shoulder joints well above their static friction. The right
+wrist loads the shoulder, J2 above all. The weight hangs from J7. The right
 arm mirrors the left. With both arms out, keep about 1.6 m of width clear.
 
 The ExcitationTrajectory format needs three phases that use all three
