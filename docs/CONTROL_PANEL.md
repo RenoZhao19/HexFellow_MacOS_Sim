@@ -107,6 +107,13 @@ keeps blocking motion after the switch.
 - **Confirm no contact and export** turns a take into training data, as train or
   validation, while teleop is stopped. A take that is not exported is never trained on.
   See [Recording takes](LEADER_HARDWARE_TELEOP.md#recording-takes).
+- **Force feedback** (both arms, a model from the Compliance page's list, a gain) pushes
+  the leader with the outside torque the model estimates on the robot
+  ([LEADER_FORCE_FEEDBACK.md](LEADER_FORCE_FEEDBACK.md)). Following waits until the model
+  is ready, about 3 s with both arms still. While teleop runs, the switch and the gain
+  act at once, and a Force feedback card shows, per joint, the estimated outside torque
+  on the robot (the shaded zone is the deadband) and the torque sent to the leader (a
+  full bar is its cap).
 
 Each joint shows measured speed and acceleration. A full bar is the limit set for the
 session, the notch is the commanded value. From 80% the joint is marked near its

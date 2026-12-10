@@ -3,9 +3,11 @@
 
 Read-only shadow by default: the robot is only observed. Motion needs --execute
 and the three on-site confirmations. With --record, R starts and stops NEXT takes.
-The leader servos are only read.
+The leader servos are only read, unless --feedback asks for force feedback: then
+they also receive the outside torque NEXT estimates on the robot (force_feedback.py).
 """
 import argparse
+from dataclasses import asdict
 from datetime import datetime
 import json
 import math
@@ -22,15 +24,31 @@ from types import SimpleNamespace
 import numpy as np
 
 from arms import parse_arms
+from force_feedback import Controls, FeedbackSettings, GAIN_LIMIT
 from paths import DEFAULT_MAPPING, DEFAULT_MAPPINGS, RUNS
 
 KEYS = {' ': 'hold', '\r': 'resume', '\n': 'resume', 'q': 'finish', 'Q': 'finish'}
+FEEDBACK_DEFAULTS = FeedbackSettings()
 ALIGN_DEG = 5.
 # J6 cannot be posed accurately on this leader, so it may start further off.
 ALIGN_J6_DEG = 25.
 
 
-def describe(status):
+def describe_feedback(view):
+    """Force feedback in a few words, for the status line."""
+    if not view:
+        return None
+    text = f'feedback {view["phase"]}, gain {view["gain"]:.3f}'
+    leader = view.get('leader_nm')
+    if view['phase'] == 'active' and leader is not None:
+        k = int(np.argmax(np.nan_to_num(np.abs(np.asarray(leader, dtype=float)))))
+        text += f', leader {leader[k]:+.2f} Nm on {"LR"[k//7]}J{k%7+1}'
+    elif view.get('reason'):
+        text += f' ({view["reason"]})'
+    return text
+
+
+def describe(status, feedback=None):
     """One status line from the control loop's latest report."""
     text = [status['state'].upper()]
     if status.get('reason'):
@@ -59,6 +77,8 @@ def describe(status):
         text.append(f'{recording["phase"]} {recording["take"]}{seconds}')
     elif recording and recording['error']:
         text.append(f'recording failed: {recording["error"]}')
+    if describe_feedback(feedback):
+        text.append(describe_feedback(feedback))
     return ' | '.join(text)
 
 
@@ -71,6 +91,9 @@ class Console:
         self.cancel = threading.Event()
         self.closed = threading.Event()
         self.status = None
+        # Force feedback switch and gain; the source reads them every tick.
+        self.feedback = Controls()
+        self.feedback_view = lambda: None
         self.thread = threading.Thread(target=self._run, name='leader-console', daemon=True)
 
     def poll(self):
@@ -93,6 +116,11 @@ class Console:
         elif key in 'rR':
             recording = (self.status or {}).get('recording') or {}
             self.events.put('record-stop' if recording.get('phase') in ('starting', 'recording') else 'record-start')
+        elif key in 'fF':
+            self.feedback.set(enabled=not self.feedback.enabled)
+        elif key in '+=-_':
+            step = .025 if key in '+=' else -.025
+            self.feedback.set(gain=min(GAIN_LIMIT, max(0., round(self.feedback.gain+step, 3))))
 
     def start(self):
         self.thread.start()
@@ -123,7 +151,7 @@ class Console:
                     time.sleep(.05)
                 status = self.status
                 if status is not None and time.monotonic() >= next_print:
-                    print(describe(status), flush=True)
+                    print(describe(status, self.feedback_view()), flush=True)
                     next_print = time.monotonic()+1.
         finally:
             if saved is not None:
@@ -173,6 +201,21 @@ def build_parser():
     parser.add_argument('--mapping', type=Path, default=DEFAULT_MAPPING, help='Left leader mapping')
     parser.add_argument('--right-mapping', type=Path, default=DEFAULT_MAPPINGS['right'], help='Right leader mapping')
     parser.add_argument('--output', type=Path)
+    feedback = parser.add_argument_group('force feedback (needs --execute and --arms both)')
+    feedback.add_argument('--feedback', action='store_true',
+                          help='Push the leader with the outside torque NEXT estimates on the robot. '
+                               'The leader servos switch to current control for the session')
+    feedback.add_argument('--checkpoint', type=Path, help='NEXT model (best.pt) for --feedback')
+    feedback.add_argument('--feedback-gain', type=float, default=FEEDBACK_DEFAULTS.gain,
+                          help='Leader Nm per robot Nm, at most 0.5 (default: %(default)s); keys + and - change it, F switches feedback off and on')
+    feedback.add_argument('--feedback-max-nm', type=float, nargs=7, metavar='NM', default=FEEDBACK_DEFAULTS.max_nm,
+                          help='Largest leader torque, J1..J7 (default: %(default)s); at most 1.0 on the '
+                               'XM430 joints and 0.35 on the XC330 joints')
+    feedback.add_argument('--feedback-deadband', type=float, nargs=7, metavar='NM', default=FEEDBACK_DEFAULTS.deadband_nm,
+                          help='Estimated robot torque that is not passed on, J1..J7 (default: %(default)s)')
+    feedback.add_argument('--feedback-speed-deadband', type=float, nargs=7, metavar='NM_S_RAD',
+                          default=FEEDBACK_DEFAULTS.speed_deadband,
+                          help='How much the deadband widens per rad/s of robot joint speed (default: %(default)s)')
     return parser
 
 
@@ -198,6 +241,17 @@ def main(argv=None, console=None, default_seconds=120.):
             parser.error(f'--{name.replace("_", "-")} must be within (0, 30]')
     if args.execute and args.seconds is None:
         args.seconds = default_seconds
+    feedback = None
+    if args.feedback:
+        if not (args.execute and len(arms) == 2) or args.pilot:
+            parser.error('--feedback needs --execute and --arms both: the estimator measures both arms')
+        if args.checkpoint is None or not args.checkpoint.is_file():
+            parser.error('--feedback needs --checkpoint, an existing NEXT model file')
+        try:
+            feedback = FeedbackSettings(gain=args.feedback_gain, deadband_nm=args.feedback_deadband,
+                                        speed_deadband=args.feedback_speed_deadband, max_nm=args.feedback_max_nm)
+        except ValueError as error:
+            parser.error(str(error))
 
     from hexfellow_deploy.robotics.hardware.position_stream import run_stream_hardware
     from hexfellow_deploy.robotics.hardware.reference_shaper import ShaperSettings
@@ -219,7 +273,9 @@ def main(argv=None, console=None, default_seconds=120.):
         controller_mode='native_position', robot_mapping=str(args.robot_mapping.resolve()),
         leader_mappings={side: str(mappings[side]) for side in arms}, max_speed_rad_s=args.max_speed,
         max_accel_rad_s2=args.max_accel, align_deg=ALIGN_DEG, align_j6_deg=args.align_j6_deg,
-        align_j7_deg=args.align_j7_deg, seconds=args.seconds), indent=2)+'\n')
+        align_j7_deg=args.align_j7_deg, seconds=args.seconds,
+        force_feedback=None if feedback is None else dict(asdict(feedback), checkpoint=str(args.checkpoint.resolve()),
+                                                          leader_log=str(output/'leader_feedback.csv'))), indent=2)+'\n')
 
     console = console or Console()
     # Ctrl-C must not interrupt the brake and release; it only requests them.
@@ -231,7 +287,21 @@ def main(argv=None, console=None, default_seconds=120.):
         settings=settings, align_tolerance_rad=align_tolerance(args.align_j6_deg, args.align_j7_deg), max_seconds=args.seconds,
         record_dir=args.record.resolve() if args.record else None, poll=console.poll, report=console.report,
         cancelled=console.cancelled)
-    source = LeaderSource(arms, mappings, side_ports(args.port, args.right_port))
+    if feedback is None:
+        source = LeaderSource(arms, mappings, side_ports(args.port, args.right_port))
+    else:
+        from force_feedback import FeedbackSource
+        from hexfellow_deploy.next.hardware_runtime import PositionStreamSource
+        from hexfellow_deploy.robotics.hardware.whole_body import RobotMapping
+        robot_mapping = RobotMapping.load(args.robot_mapping)
+        config.expected_mapping_sha256 = robot_mapping.sha256
+        console.feedback.set(enabled=True, gain=feedback.gain)
+        source = FeedbackSource(
+            LeaderSource(arms, mappings, side_ports(args.port, args.right_port),
+                         feedback=dict(max_nm=feedback.max_nm, log=output/'leader_feedback.csv')),
+            PositionStreamSource(args.checkpoint, robot_mapping, output, mode='monitor', arm='right'),
+            feedback, controls=console.feedback)
+        console.feedback_view = lambda: source.view
     names = ' + '.join(side.upper() for side in arms)
     try:
         source.start()
@@ -241,6 +311,8 @@ def main(argv=None, console=None, default_seconds=120.):
                   f'Enter: arm; following starts once the leader matches the robot within {ALIGN_DEG:g} deg '
                   f'(J6: {args.align_j6_deg:g} deg, J7: {args.align_j7_deg:g} deg)\n'
                   +('R: start or stop recording a take\n' if args.record else '')
+                  +(f'Force feedback, gain {feedback.gain:g}: F switches it off and on, + and - change the gain. '
+                    'Keep both arms still for about 3 s while the estimator starts\n' if feedback else '')
                   +'Space: hold | Q: stop and release | Esc or Ctrl-C: brake now', flush=True)
         else:
             print(f'SHADOW | {names} leader against the measured robot | nothing is sent to the robot\n'
@@ -253,6 +325,8 @@ def main(argv=None, console=None, default_seconds=120.):
         console.close()
         source.close()
         signal.signal(signal.SIGINT, previous_handler)
+    if feedback is not None:
+        result['force_feedback'] = dict(source.metadata(), last=source.view)
     (output/'result.json').write_text(json.dumps(result, indent=2, default=float)+'\n')
     summary = {key: result.get(key) for key in ('completed', 'mode', 'failure', 'stop_errors', 'duration_s',
                                                 'max_tracking_error_rad', 'aligned_samples', 'samples')

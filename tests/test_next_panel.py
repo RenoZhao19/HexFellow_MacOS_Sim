@@ -758,3 +758,36 @@ def test_compliance_console_arms_nothing_by_itself_and_reports_the_estimate():
     assert line['leashed'] == ['RJ2'] and line['dashboard'].endswith(':5000') and not line['panel_lost']
     held = json.loads(console.line(dict(state='hold', reason='operator', elapsed_s=5.)))
     assert held['hold_reason'] == 'operator' and line['hold_reason'] is None
+
+
+# --- teleop with force feedback -------------------------------------------------------
+
+def test_teleop_with_force_feedback_passes_the_model_and_gain(model, tmp_path):
+    model.submit(dict(TELEOP, feedback=True, checkpoint='runs/model_a/best.pt', feedback_gain=.15))
+    child = FakeChild.last
+    sys.path.insert(0, str(ROOT/'leader_tools'))
+    from run_leader_hardware import build_parser
+    parsed = build_parser().parse_args(child.command[2:])
+    assert parsed.feedback and parsed.arms == 'both' and parsed.feedback_gain == .15
+    assert parsed.checkpoint == tmp_path/'runs/model_a/best.pt'
+    assert json.loads((tmp_path/'panel.json').read_text())['checkpoint'] == 'runs/model_a/best.pt'
+    model.submit(dict(action='teleop-feedback', gain=.2))
+    model.submit(dict(action='teleop-feedback', enabled=False))
+    assert child.sent == ['feedback-gain 0.2', 'feedback-off']
+    with pytest.raises(ValueError, match='gain'):
+        model.submit(dict(action='teleop-feedback', gain=.9))
+
+
+@pytest.mark.parametrize('extra,message', [(dict(arms='left'), 'both arms'), (dict(checkpoint='runs/other/best.pt'), 'model'),
+                                           (dict(feedback_gain=.6), 'gain'), (dict(feedback_gain='x'), 'gain')])
+def test_force_feedback_needs_both_arms_a_listed_model_and_a_gain_in_range(model, extra, message):
+    with pytest.raises(ValueError, match=message):
+        model.submit({**TELEOP, 'feedback': True, 'checkpoint': 'runs/model_a/best.pt', 'feedback_gain': .1, **extra})
+    assert model.activity() is None
+
+
+def test_teleop_without_feedback_has_no_feedback_controls(model):
+    model.submit(TELEOP)
+    assert '--feedback' not in FakeChild.last.command
+    with pytest.raises(ValueError, match='force feedback'):
+        model.submit(dict(action='teleop-feedback', enabled=True))
