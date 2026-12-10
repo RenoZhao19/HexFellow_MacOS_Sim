@@ -426,12 +426,12 @@ class RollingEstimator:
         checkpoint = torch.load(self.checkpoint_path, map_location="cpu", weights_only=True)
         self.joint_names = list(joint_names)
         if (len(self.joint_names) != 14 or len(set(self.joint_names)) != 14
-                or checkpoint.get("schema_version") not in (2, 3)
+                or checkpoint.get("schema_version") not in (2, 3, 4)
                 or checkpoint.get("joint_names") != self.joint_names
                 or checkpoint.get("n_joints") != 14
                 or checkpoint.get("target") != "tau_motor"
                 or checkpoint.get("target_units") != "Nm"):
-            raise ValueError("Expected a schema-2 or schema-3 NEXT checkpoint with the exact fourteen recorded arm joints")
+            raise ValueError("Expected a schema-2, schema-3 or schema-4 NEXT checkpoint with the exact fourteen recorded arm joints")
         history = checkpoint.get("history")
         if isinstance(history, bool) or not isinstance(history, int) or not 1 <= history <= 1000:
             raise ValueError("Checkpoint history must be an integer in [1, 1000]")
@@ -451,6 +451,14 @@ class RollingEstimator:
     @property
     def history_fill(self):
         return len(self.rows)
+
+    def append_record(self, row):
+        """Consume measured fields only; recorder diagnostics are not model inputs."""
+        # valid_mask is free-motion TRAINING admission: contact deliberately
+        # makes it false. Push/surface inference must still consume those rows.
+        # append() checks measurement finiteness and continuity independently.
+        return self.append(**{key: row[key] for key in
+            ('time_s', 'q', 'qdot', 'q_cmd', 'tau_motor')})
 
     def append(self, time_s, q, qdot, q_cmd, tau_motor):
         """Predict torque at this row; truth force/torque is never an input."""
@@ -1126,7 +1134,7 @@ def main():
             if len(plant.next_recorder.samples) != count+1:
                 raise RuntimeError("Expected exactly one synchronized 100 Hz recorder row")
             row = dict(plant.next_recorder.samples[-1])
-            inference = estimator.append(**row)
+            inference = estimator.append_record(row)
             inference_ms = inference["inference_ms"]
             prediction = inference["prediction"]
             residual = inference["residual"]

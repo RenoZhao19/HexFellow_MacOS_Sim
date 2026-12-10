@@ -82,11 +82,14 @@ def collect_paths(source):
             raise ValueError('Aligned suite has not passed free-motion admission')
         quality = json.loads((manifest_path.parent/manifest['quality_path']).read_text())
         meta = quality['metadata']
-        if not meta.get('closed') or meta.get('dropped_rows') or meta.get('writer_error'):
+        if (not meta.get('closed') or meta.get('dropped_rows')
+                or meta.get('writer_error') or meta.get('feedback_capture_error')):
             raise ValueError('Incomplete aligned recording')
-        accepted = {row['path'] for row in quality['episodes']}
+        root = manifest_path.parent.resolve()
+        accepted = {(root/row['path']).resolve() for row in quality['episodes']}
         paths = [(manifest_path.parent/row['data_path']).resolve() for row in manifest['episodes'] if row['accepted']]
-        if not paths or len(set(paths)) != len(paths) or any(p.name not in accepted for p in paths):
+        if (not paths or len(set(paths)) != len(paths)
+                or any(p not in accepted or not p.is_relative_to(root) for p in paths)):
             raise ValueError('Invalid aligned episode manifest')
         return paths, dict(accepted_episodes=len(paths), rejected_episodes=[])
     if manifest.get("kind") != "next_free_motion_test_suite" or not manifest.get("completed"):
