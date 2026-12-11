@@ -672,3 +672,51 @@ def test_feedback_recorder_failure_reaches_the_control_loop(tmp_path, failure):
     assert recorder.close()
     if failure == 'overflow':
         log.close()
+
+
+def test_connect_arm_opens_a_new_session_when_no_data_arrives(monkeypatch):
+    """Only the connection is repeated; every failed session is closed first, and other errors are not retried."""
+    from hexfellow_deploy.robotics.hardware import next_position as module
+
+    opened, closed, waits, messages = [], [], [], []
+
+    class API:
+        def __init__(self):
+            self.index = len(opened)
+            opened.append(self)
+
+        def close(self):
+            closed.append(self.index)
+
+    def wait_for(outcomes):
+        def wait(api, robot_type, timeout_s, **_):
+            outcome = outcomes[api.index]
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+        return wait
+
+    def connect(outcomes, **options):
+        opened.clear(); closed.clear(); waits.clear(); messages.clear()
+        monkeypatch.setattr(module, '_wait_for_x7', wait_for(outcomes))
+        return module.connect_arm('left', API, 7, 5., sleep=waits.append,
+                                  report=lambda text, **_: messages.append(text), **options)
+
+    api, device, attempts = connect(['device'])
+    assert (api.index, device, attempts, closed, waits, messages) == (0, 'device', 1, [], [], [])
+
+    api, device, attempts = connect([TimeoutError('timed out waiting for an Archer X7 H1'),
+                                     ConnectionError('vendor API exited'), 'device'])
+    assert (api.index, device, attempts) == (2, 'device', 3)
+    assert closed == [0, 1] and waits == [module.CONNECT_RETRY_WAIT_S]*2
+    assert messages == ['left arm: timed out waiting for an Archer X7 H1; connecting again (2 of 3)',
+                        'left arm: vendor API exited; connecting again (3 of 3)']
+
+    with pytest.raises(TimeoutError, match=r'left arm: no data \(3 connection attempts\)'):
+        connect([TimeoutError('no data')]*4)
+    assert len(opened) == 3 and closed == [0, 1, 2] and len(waits) == 2
+
+    # Anything else, an identity or safety error for example, stops at once.
+    with pytest.raises(module.HardwareSafetyError, match='wrong arm'):
+        connect([module.HardwareSafetyError('wrong arm'), 'device'])
+    assert len(opened) == 1 and closed == [0] and not waits

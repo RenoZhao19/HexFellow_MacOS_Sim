@@ -61,6 +61,14 @@ the final send before braking. SDK send receipts are host transport evidence,
 not hardware execution acknowledgements. Completion does not assert exact
 settling at the final target.
 
+Opening an arm's SDK session sometimes brings no data, most often right after another
+session to the same arm has closed. The page then showed `timed out waiting for an
+Archer X7 H1` and nothing had moved. The connection is now opened up to three times
+per arm, 5 s each with 1 s between, before that error is shown. Only opening the session
+is repeated: it happens before the start check, before the SDK validator is installed
+and before any command. The terminal prints each further attempt, the error names the
+arm, and `result.json` records `connection_attempts` per arm.
+
 The 100 ms send-receipt deadline starts at each arm's actual SDK submission;
 feedback reads and validation do not consume that transport deadline. A command
 is valid for 150 ms from its generation and from the receipt of the feedback it

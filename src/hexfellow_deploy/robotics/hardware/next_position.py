@@ -676,6 +676,32 @@ def wait_for_position_send(arms, sequence, deadline, *, cancelled, clock, sleep)
         sleep(min(.001, remaining))
 
 
+CONNECT_ATTEMPTS, CONNECT_RETRY_WAIT_S = 3, 1.
+
+
+def connect_arm(side, make_api, robot_type, timeout_s, *, attempts=CONNECT_ATTEMPTS, wait_s=CONNECT_RETRY_WAIT_S,
+                clock=time.monotonic, sleep=time.sleep, report=print):
+    """Open one arm's SDK session and wait for its first data; open a new session when none arrives.
+
+    A session opened right after another one closed sometimes never receives data. Only this step is
+    repeated: nothing has been commanded and no validator is installed yet. Returns the open API, the
+    device, and the number of attempts used. A session that failed is closed before the next one opens.
+    """
+    for attempt in range(1, attempts+1):
+        api = make_api()
+        try:
+            return api, _wait_for_x7(api, robot_type, timeout_s, clock=clock, sleep=sleep), attempt
+        except (TimeoutError, ConnectionError) as error:
+            api.close()
+            if attempt == attempts:
+                raise type(error)(f'{side} arm: {error} ({attempts} connection attempts)') from error
+            report(f'{side} arm: {error}; connecting again ({attempt + 1} of {attempts})', flush=True)
+            sleep(wait_s)
+        except BaseException:
+            api.close()
+            raise
+
+
 def run_hardware(config, times, positions, metadata):
     config.timeout_s = 5.
     sdk, command_type, robot_type = _load_vendor_sdk()
@@ -710,7 +736,7 @@ def run_hardware(config, times, positions, metadata):
             # SDK shutdown so no in-flight receipt can arrive after its sentinel.
             stack.callback(log.close)
             recorder = FeedbackRecorder(mapping, log)
-        arms = []
+        arms, connection_attempts = [], {}
         for side, url in endpoints.items():
             gate = PositionGate(side)
             guarded_api = gated_api_type(immediate_api_type(sdk), gate)
@@ -719,9 +745,11 @@ def run_hardware(config, times, positions, metadata):
                     device = self._device_id_map.get(device_id)
                     if not config.probe and getattr(device, 'robot_type', None) == robot_type:
                         return await super()._device_periodic_runner(device_id)
-            api = ArmOnlyApi(ws_url=url, control_hz=250, enable_kcp=False, local_port=0)
+            api, device, attempts = connect_arm(
+                side, lambda: ArmOnlyApi(ws_url=url, control_hz=250, enable_kcp=False, local_port=0),
+                robot_type, config.timeout_s)
             stack.callback(api.close)
-            device = _wait_for_x7(api, robot_type, config.timeout_s, clock=time.monotonic, sleep=time.sleep)
+            connection_attempts[side] = attempts
             names, low, high = _device_identity(device)
             if list(names) != mapping.data['arms'][side]['sdk_joint_names']:
                 raise HardwareSafetyError(f'{side}: SDK joint order disagrees with the supplied mapping')
@@ -754,9 +782,10 @@ def run_hardware(config, times, positions, metadata):
                     session_holder=row['session_holder'], calibrated=row['calibrated'],
                     wire_joint_names=row['joint_names'])
             return dict(completed=True, mode='read_only', arms=report, mapping_sha256=mapping.sha256,
-                        limits=limits.as_dict())
+                        limits=limits.as_dict(), connection_attempts=connection_attempts)
         result = execute(arms, mapping, times, positions, log, config, command_type,
                          record_from_index=metadata.get('record_from_index', 0), recorder=recorder)
+        result['connection_attempts'] = connection_attempts
         admitted = not config.pilot and not metadata.get('setup_only', False)
         until_fault = admitted and bool(result.get('recorded_until_fault'))
         result['recorded_until_fault'] = until_fault
