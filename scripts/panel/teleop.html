@@ -1,0 +1,208 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>HexFellow · Teleop</title>
+<body>__SHELL__
+<main class="panel"><h1>Teleop</h1>
+<section class="card">
+  <div class="row"><button id="home">Return to zero</button><label>Zero pose <select id="pose"></select></label></div>
+  <div class="row"><button id="start" class="go" disabled>Start teleop</button><button id="hold" disabled>Hold (Space)</button><button id="resume" disabled>Resume</button>
+    <button id="finish" class="stop" disabled>Stop teleop</button><button id="cancel" class="brake" disabled>Brake now (Esc)</button></div>
+  <div class="row"><label>Arms <select id="arms"><option value="both">Both</option><option value="left">Left</option><option value="right">Right</option></select></label>
+    <label>Max speed <input id="max_speed" class="num" type="number" min="0.01" max="1" step="0.05" value="0.3"> rad/s</label>
+    <label>Max accel <input id="max_accel" class="num" type="number" min="0.05" max="4" step="0.1" value="0.5"> rad/s²</label>
+    <label>J6 start window <input id="align_j6_deg" class="num" type="number" min="1" max="30" step="1" value="25"> °</label>
+    <label>J7 start window <input id="align_j7_deg" class="num" type="number" min="1" max="30" step="1" value="5"> °</label></div>
+  <p id="state" class="big" role="status" aria-live="polite"></p><p id="detail"></p>
+  <div class="alert" id="error" role="alert"></div>
+  <p class="quiet">A second person must stay at this page and the E-stop. Teleop stops by itself if this panel closes.</p>
+</section>
+<section class="card">
+  <h2>Data collection</h2>
+  <div class="row"><button id="record-start" class="go" disabled>Start recording</button><button id="record-stop" class="stop" disabled>Stop recording</button>
+    <span id="record-state" class="big" role="status" aria-live="polite"></span></div>
+  <p id="record-detail"></p>
+  <div class="alert" id="record-error" role="alert"></div>
+  <p class="quiet">Recording starts and stops on its own while teleop runs; each recording is a separate take. Stop teleop keeps the take being recorded, Brake now or a fault does not.</p>
+  <div class="wide" id="takes" hidden><table><thead><tr><th>Take</th><th>Recorded</th><th>Length</th><th>Training data</th></tr></thead><tbody id="take-rows"></tbody></table>
+    <p class="quiet" id="take-totals"></p></div>
+</section>
+<div class="arms" id="joints"></div>
+<p class="quiet" id="legend"></p></main>
+<script>
+(() => {
+  const {$} = panel, sides = {left:'Left arm', right:'Right arm'}, cells = {left:[], right:[]};
+  const poseNames = {leader:'Leader reference (arms hanging)', mechanical:'Mechanical zero (arms straight out to the sides)'};
+  const labels = {idle:'Not started', starting:'Connecting to the leader and the arms', hold:'Holding', align:'Match the leader to the robot', follow:'Following', finishing:'Stopping', stopped:'Stopped', error:'Stopped by a fault'};
+  const homeLabels = {measuring:'Reading the current pose', screening:'Screening for collisions', moving:'Returning to zero', done:'At zero', stopped:'Return to zero stopped', error:'Return to zero failed'};
+  const fields = ['max_speed', 'max_accel', 'align_j6_deg', 'align_j7_deg'];
+  for (const side of ['left', 'right']) {
+    const card = document.createElement('section'); card.className = 'card wide';
+    card.innerHTML = `<h2>${sides[side]}</h2><table class="motion"><thead><tr><th></th><th colspan="2">Speed rad/s</th><th>Peak</th><th colspan="2">Accel rad/s²</th><th>Peak</th><th>Status</th></tr></thead><tbody></tbody></table>`;
+    for (let i = 0; i < 7; i++) {
+      const tr = card.querySelector('tbody').insertRow();
+      const meter = '<td style="width:20%"><div class="meter"><i></i><b hidden></b></div></td><td class="figure">—</td><td class="figure quiet">—</td>';
+      tr.innerHTML = `<td>J${i+1}</td>${meter}${meter}<td></td>`;
+      const m = tr.querySelectorAll('.meter'), f = tr.querySelectorAll('.figure');
+      cells[side].push({speed:m[0], accel:m[1], v:f[0], vPeak:f[1], a:f[2], aPeak:f[3], chip:tr.lastElementChild});
+    }
+    $('joints').append(card);
+  }
+  const clock = s => `${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2, '0')}`;
+  const fixed = x => x === null || x === undefined ? '—' : Math.abs(x).toFixed(2);
+  const pct = x => Math.min(100, Math.max(0, x*100)) + '%';
+  function meter(el, value, command, limit, level) {
+    el.className = 'meter ' + (level === 'near' || level === 'over' ? level : '');
+    el.querySelector('i').style.width = value == null ? 0 : pct(Math.abs(value)/limit);
+    const notch = el.querySelector('b');
+    notch.hidden = command == null;
+    if (command != null) notch.style.left = pct(Math.abs(command)/limit);
+    el.title = value == null ? '' : `measured ${value.toFixed(3)}, commanded ${command == null ? '—' : command.toFixed(3)}, limit ${limit}`;
+  }
+  // A peak stays visible long enough to be read.
+  const held = {};
+  function latch(key, level) {
+    const rank = {ok:0, near:1, over:2}, now = performance.now(), old = held[key];
+    if (!old || now > old.until || (rank[level] || 0) >= rank[old.level]) held[key] = {level:level || 'ok', until:now + 700};
+    return held[key].level;
+  }
+  function joints(t, live) {
+    const status = t.status, m = status && status.motion;
+    $('joints').className = 'arms' + (live ? '' : ' stale');
+    ['left', 'right'].forEach((side, part) => cells[side].forEach((c, i) => {
+      const k = part*7 + i, tag = (side === 'left' ? 'L' : 'R') + 'J' + (i+1);
+      if (!m || m.peak_speed[k] === null) {
+        meter(c.speed, null); meter(c.accel, null);
+        for (const f of [c.v, c.vPeak, c.a, c.aPeak]) f.textContent = '—';
+        c.chip.replaceChildren();
+        return;
+      }
+      const vl = live ? latch(tag + 'v', m.speed_level[k]) : 'ok', al = live ? latch(tag + 'a', m.accel_level[k]) : 'ok';
+      meter(c.speed, live ? m.speed[k] : null, live ? m.reference_speed[k] : null, m.limits.speed, vl);
+      meter(c.accel, live ? m.accel[k] : null, live ? m.reference_accel[k] : null, m.limits.accel, al);
+      c.v.textContent = live ? fixed(m.speed[k]) : '—'; c.a.textContent = live ? fixed(m.accel[k]) : '—';
+      c.vPeak.textContent = fixed(m.peak_speed[k]); c.aPeak.textContent = fixed(m.peak_accel[k]);
+      const notes = [];
+      if (live) {
+        if (m.brake_near[k]) notes.push(['critical', 'near brake speed']);
+        else if (vl === 'over') notes.push(['critical', 'speed at limit']);
+        else if (vl === 'near') notes.push(['warning', 'speed near limit']);
+        if (al === 'over') notes.push(['critical', 'accel at limit']);
+        else if (al === 'near') notes.push(['warning', 'accel near limit']);
+        if (status.limited.includes(tag)) notes.push(['warning', 'joint limit']);
+        if (status.leashed.includes(tag)) notes.push(['warning', 'robot lagging']);
+        const off = status.offsets_deg && status.offsets_deg[k];
+        if (status.state !== 'follow' && off != null && Math.abs(off) > status.tolerance_deg[k]) notes.push(['warning', 'leader ' + (off > 0 ? '+' : '') + off.toFixed(0) + '°']);
+        if (!notes.length) notes.push(['good', 'OK']);
+      }
+      c.chip.replaceChildren(...notes.map(([kind, text]) => { const s = document.createElement('span'); s.className = 'chip ' + kind; s.textContent = text; return s; }));
+    }));
+    $('legend').textContent = 'Full bar = session limit, white notch = command.'
+      + (m ? ` The arms brake above ${m.limits.brake_speed.toFixed(2)} rad/s measured.` : '');
+  }
+  const recordLabels = {starting:'Starting', recording:'Recording', saving:'Saving'};
+  function recording(s, running) {
+    const st = running && s.teleop.status, r = st && st.recording, live = ['hold', 'align', 'follow'].includes(s.teleop.phase);
+    const both = !running || !s.teleop.settings || s.teleop.settings.arms === 'both';
+    $('record-start').disabled = !r || !live || r.phase !== 'idle';
+    $('record-stop').disabled = !r || !['starting', 'recording'].includes(r.phase);
+    $('record-state').textContent = !running ? 'Start teleop first' : !both ? 'Needs both arms' : !r ? '' : r.phase === 'idle' ? 'Not recording'
+      : recordLabels[r.phase] + (r.seconds == null ? '' : ` ${r.take.replace('_', ' ')} · ${clock(r.seconds)}`);
+    const rate = n => (n/r.seconds).toFixed(0) + ' Hz';
+    $('record-detail').textContent = r && r.seconds > 1 ? `Command ${rate(r.commands)} · feedback left ${rate(r.frames.left)}, right ${rate(r.frames.right)}` : '';
+    $('record-error').textContent = (r && r.error) || s.takes.error || '';
+  }
+  let takesKey = '';
+  function takes(s) {
+    const idle = !s.activity, key = JSON.stringify([s.takes.rows, s.takes.exporting, idle]);
+    if (key === takesKey) return;  // rebuilding would reset an open menu
+    takesKey = key;
+    $('takes').hidden = !s.takes.count;
+    const chosen = Object.fromEntries([...document.querySelectorAll('#take-rows select')].map(e => [e.dataset.take, e.value]));
+    $('take-rows').replaceChildren(...s.takes.rows.map(row => {
+      const tr = document.createElement('tr');
+      for (const text of [row.id, row.started_at.replace('T', ' '), clock(row.duration_s)]) tr.insertCell().textContent = text;
+      const cell = tr.insertCell(), chip = (kind, text) => { const e = document.createElement('span'); e.className = 'chip ' + kind; e.textContent = text; cell.append(e); };
+      if (row.split) chip('good', 'Exported, ' + row.split);
+      else if (s.takes.exporting === row.id) chip('', 'Exporting');
+      else if (!row.eligible) { chip('warning', 'Not usable'); cell.append(' ' + (row.reason || '').replace(/^\w+(Error|Fault): /, '')); }
+      else {
+        const split = document.createElement('select'), button = document.createElement('button');
+        split.dataset.take = row.id; split.setAttribute('aria-label', 'Split for ' + row.id);
+        for (const name of ['train', 'validation']) split.add(new Option(name, name));
+        split.value = chosen[row.id] || 'train';
+        button.textContent = 'Confirm no contact and export'; button.disabled = split.disabled = !idle;
+        button.onclick = () => {
+          if (confirm(`${row.id} as ${split.value} data.\n\nConfirm: nothing touched either arm, and the arms did not touch each other, during this take.`))
+            panel.send('export', {take:row.id, split:split.value, confirmed:true});
+        };
+        cell.className = 'row'; cell.style.margin = 0; cell.append(split, button);
+      }
+      return tr;
+    }));
+    const total = name => `${name} ${s.takes.totals[name].takes} (${clock(s.takes.totals[name].seconds)})`;
+    $('take-totals').textContent = `Exported takes: ${total('train')} · ${total('validation')}. Export is available while teleop is stopped. Saved in ${s.takes.root}`
+      + (s.takes.count > s.takes.rows.length ? ` (showing the newest ${s.takes.rows.length} of ${s.takes.count})` : '');
+  }
+  let poseKey = '';
+  function show(s) {
+    if (!s) return;
+    const t = s.teleop, running = s.activity === 'teleop', idle = !s.activity, ready = idle && s.connection.confirmed;
+    const key = Object.keys(s.poses).join();
+    if (key !== poseKey) {
+      poseKey = key;
+      $('pose').replaceChildren(...Object.keys(s.poses).map(name => { const o = document.createElement('option'); o.value = name; o.textContent = poseNames[name]; return o; }));
+    }
+    $('home').disabled = !ready || !s.connection.urls.lift;
+    $('start').disabled = !ready;
+    $('hold').disabled = !running || !['align', 'follow'].includes(t.phase);
+    $('resume').disabled = !running || t.phase !== 'hold';
+    $('finish').disabled = $('cancel').disabled = !running;
+    for (const id of ['arms', 'pose', ...fields]) $(id).disabled = !idle;
+    const home = s.activity === 'home' || (!running && s.home.phase !== 'idle' && view === 'home');
+    let detail = '', error = '';
+    if (home) {
+      $('state').textContent = homeLabels[s.home.phase] || '';
+      if (s.home.offset_deg != null) detail = 'Largest joint offset ' + s.home.offset_deg.toFixed(1) + '°' + (s.home.phase === 'moving' ? `, about ${s.home.seconds.toFixed(0)} s` : '');
+      error = s.home.error || '';
+    } else {
+      const st = t.status;
+      $('state').textContent = !s.connection.confirmed && t.phase === 'idle' ? 'Confirm the connection on the Connection page first' : labels[t.phase] || t.phase;
+      if (running && st) {
+        const parts = [clock(st.elapsed_s)];
+        if (t.phase === 'hold' && st.reason) parts.push(st.reason);
+        for (const [side, e] of Object.entries(st.tracking_error_rad || {})) parts.push(`${sides[side].toLowerCase()} tracking error ${e.toFixed(3)} rad (brakes at 0.050)`);
+        if (st.panel_lost) parts.push('panel lost, stopping');
+        detail = parts.join(' · ');
+      } else if (t.output) detail = t.output;
+      error = t.error || '';
+    }
+    $('detail').textContent = detail;
+    $('error').textContent = panel.error || error;
+    recording(s, running);
+    takes(s);
+    joints(t, running && !!t.status && panel.online);
+  }
+  let view = 'teleop';
+  panel.onUpdate(show);
+  $('home').onclick = () => {
+    if (confirm(`Both arms move at up to 5°/s to: ${poseNames[$('pose').value]}.\n\nConfirm: whole path clear, grippers empty, base stopped, E-stop within reach. Move now?`)) {
+      view = 'home';
+      panel.send('home', {pose:$('pose').value, confirmed:true});
+    }
+  };
+  $('start').onclick = () => {
+    const body = Object.fromEntries(fields.map(id => [id, Number($(id).value)]));
+    if (confirm(`Following starts as soon as the leader matches the robot for 0.3 s. J6 and J7 then close any remaining offset (up to ${body.align_j6_deg}° and ${body.align_j7_deg}°). Max ${body.max_speed} rad/s, ${body.max_accel} rad/s².\n\nConfirm: zero checked, area clear, someone at this page and the E-stop. Start now?`)) {
+      view = 'teleop';
+      panel.send('teleop', {...body, arms:$('arms').value, confirmed:true});
+    }
+  };
+  for (const id of ['record-start', 'record-stop']) $(id).onclick = () => panel.send(id);
+  for (const id of ['hold', 'resume', 'finish', 'cancel']) $(id).onclick = () => panel.send('teleop-' + id);
+  document.addEventListener('keydown', event => {
+    if (!panel.state || panel.state.activity !== 'teleop') return;
+    if (event.key === 'Escape') { event.preventDefault(); panel.send('teleop-cancel'); }
+    else if (event.key === ' ') { event.preventDefault(); if (!event.repeat) panel.send('teleop-hold'); }
+  }, true);
+  document.addEventListener('keyup', event => { if (event.key === ' ' && panel.state && panel.state.activity === 'teleop') event.preventDefault(); }, true);
+})();
+</script></body></html>

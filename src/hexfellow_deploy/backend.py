@@ -1,5 +1,5 @@
 """One DA actuator owner and IPC protocol for both physical and simulated devices."""
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from collections import deque
 import json
 import math
@@ -164,7 +164,29 @@ class BackendComponent(DABaseInterface):
     def __init__(self, name, frames, feedback, backend_status, control_status, measured,
                  plant_state, workspace, output, deployment_config, scene, backend='simulation',
                  execute=False, period_s=.004, command_timeout_s=.1, feedback_timeout_s=.1,
-                 submit_delay_s=0., time_budget=.003, receipts=None, startup_lift_m=None):
+                 submit_delay_s=0., time_budget=.003, receipts=None, startup_lift_m=None,
+                 sim_leader_position=False, sim_position_gains=None, left_gravity_compensation=True,
+                 record_next=False, sim_leader_arms=('left',)):
+        if type(record_next) is not bool:
+            raise ValueError('record_next must be true or false')
+        # Opt-in NEXT free-motion samples (next_log.py); write-only, never fed back.
+        self.record_next = record_next
+        if sim_leader_position and (backend != 'simulation' or execute):
+            raise ValueError('Absolute leader position targets require the simulation backend')
+        if sim_position_gains is not None and not sim_leader_position:
+            raise ValueError('Position gains require simulation leader position mode')
+        self.sim_position_gains = sim_position_gains
+        if not left_gravity_compensation and not sim_leader_position:
+            raise ValueError('Zero left gravity feedforward requires simulation leader position mode')
+        self.left_gravity_compensation = left_gravity_compensation
+        self.sim_leader_position = sim_leader_position
+        from .robot.joints import leader_arm_joints
+        # Arms driven by absolute leader targets; gains and the (historically
+        # named) left_gravity_compensation flag apply to each of them.
+        self.sim_leader_arms = tuple(sim_leader_arms)
+        leader_arm_joints(self.sim_leader_arms)
+        if self.sim_leader_arms != ('left',) and not sim_leader_position:
+            raise ValueError('Leader arm selection requires simulation leader position mode')
         super().__init__(name, [frames,feedback,backend_status,control_status,measured,plant_state]
                          +([receipts] if receipts is not None else []), time_budget)
         self.receipts = receipts
@@ -190,6 +212,7 @@ class BackendComponent(DABaseInterface):
     def run(self):
         root = activate(self.workspace)
         driver = None
+        next_log = None
         native_diagnostic = None
         feedback_timing = deque(maxlen=512)
         pending = None
@@ -198,16 +221,35 @@ class BackendComponent(DABaseInterface):
         output = Path(self.output)
         try:
             config,mapping,profile,metadata = deployment(root,self.config,execute=self.execute)
-            stream = StreamContract(self.command_timeout,self.feedback_timeout,metadata=metadata)
+            if self.sim_leader_position:
+                metadata['sim_leader_position'] = True
+                metadata['left_gravity_compensation'] = self.left_gravity_compensation
+                metadata['sim_leader_arms'] = list(self.sim_leader_arms)
+                if self.sim_position_gains is not None:
+                    from .control.leader_position import leader_position_servo
+                    servo = leader_position_servo(profile.mit_servo, self.sim_position_gains, self.sim_leader_arms)
+                    profile = replace(profile, mit_servo=servo)
+                    metadata['actuation_limits'].update(kp=list(servo.kp), kd=list(servo.kd))
+            stream = StreamContract(self.command_timeout, self.feedback_timeout, metadata=metadata,
+                                    sim_leader_position=self.sim_leader_position,
+                                    leader_arms=self.sim_leader_arms)
             if self.backend == 'simulation':
                 from .simulation import SimulationPlant
                 driver = SimulationPlant(root/self.scene, output, submit_delay_s=self.submit_delay,
                                          effort_limits=metadata['effort_limits_nm'], profile=profile,
+                                         left_gravity_compensation=self.left_gravity_compensation,
+                                         leader_arms=self.sim_leader_arms,
                                          lift_speed_limit_m_s=metadata['velocity_bounds']['maver_x4_asm_URDF_joint_1'])
             else:
                 from .native import NativeDriver
                 driver = NativeDriver(mapping,profile,config,timeout_s=self.command_timeout,
-                                      startup_lift_m=self.startup_lift_m)
+                                      startup_lift_m=self.startup_lift_m,
+                                      **({'record_directory': output/'next_raw'} if self.record_next else {}))
+            evidence = getattr(driver, 'next_events', None)
+            if evidence is not None:
+                evidence.update_metadata(controller_mode='direct_mit' if self.sim_leader_position else 'ik',
+                    qp_enabled=not self.sim_leader_position, source='teleop_runtime',
+                    profile_sha256=profile.sha256, reference_velocity='zero' if self.sim_leader_position else 'controller')
             state.update(metadata=metadata, phase='prepared')
             self.status.put(state, timeout=.01)
             # Controller construction happens before native acquisition/streaming.
@@ -247,6 +289,10 @@ class BackendComponent(DABaseInterface):
             state.pop('metadata',None)
             state.update(phase='running',reference_seed=seed['measured'])
             self.status.put(state, timeout=.01)
+            if self.record_next:
+                from .next_log import NextSampleLog, active_command
+                next_log = NextSampleLog(output, backend=self.backend)
+            active_mit, active_sequence = None, -1
             self._ready.value = True
             pending = None
             first_until = time.monotonic()+1.
@@ -258,6 +304,10 @@ class BackendComponent(DABaseInterface):
                 snapshot = driver.snapshot
                 driver.check()
                 measured = snapshot['measured']
+                if next_log is not None:
+                    # Recorded before any new frame is accepted below, so the row
+                    # pairs this sample with the command active when it was read.
+                    next_log.record(measured, snapshot.get('effort_nm'), active_mit, active_sequence)
                 feedback_sequence += 1
                 published_s = time.monotonic()
                 published = self.feedback.put(dict(measured=measured, received=snapshot['received'],
@@ -285,7 +335,11 @@ class BackendComponent(DABaseInterface):
                         raise RuntimeError('Controller advanced before actuator acceptance')
                     mit = stream.accept(frame,measured)
                     driver.submit(frame['sequence'],frame['command'],mit,
-                                  created_s=frame['created_s'],received=frame['received'],measured=frame['measured'],reference_velocity=frame['reference_velocity'])
+                                  created_s=frame['created_s'],received=frame['received'],measured=frame['measured'],reference_velocity=frame['reference_velocity'],
+                                  **({'q_target': [frame['command']['joint_positions'][n] for n in mit.joint_names]}
+                                     if self.sim_leader_position else {}))
+                    if next_log is not None:
+                        active_mit, active_sequence = active_command(mit), frame['sequence']
                     pending = frame['sequence']
                     state['latest_sequence'] = pending
                     state.pop('reference_seed',None)
@@ -297,6 +351,12 @@ class BackendComponent(DABaseInterface):
                     next_status = started+.1
                 time.sleep(max(0.,started+self.period-time.monotonic()))
         except BaseException as error:
+            evidence = getattr(driver, 'next_events', None)
+            if evidence is not None:
+                try:
+                    evidence.event('fault', time_s=float(driver.data.time) if self.backend == 'simulation' else time.monotonic(), reason=str(error))
+                except Exception as logging_error:
+                    state['recording_error'] = str(logging_error)
             state.update(phase='fault',fault=f'{type(error).__name__}: {error}')
             if 'frame' in locals() and frame is not None:
                 state['rejected_frame'] = frame
@@ -326,6 +386,11 @@ class BackendComponent(DABaseInterface):
                     driver.close()
                 except Exception as error:
                     state['shutdown_error'] = f'{type(error).__name__}: {error}'
+            if next_log is not None:
+                try:
+                    state['next_samples'] = next_log.close()
+                except Exception as error:
+                    state['next_samples_error'] = f'{type(error).__name__}: {error}'
             if native_diagnostic is not None:
                 try:
                     native_diagnostic['feedback_publications'] = list(feedback_timing)

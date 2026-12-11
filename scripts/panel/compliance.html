@@ -1,0 +1,184 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>HexFellow · Compliance</title>
+<style>#joints .motion td:last-child{white-space:normal;min-width:150px}#joints .motion .chip{margin:1px 4px 1px 0}</style>
+<body>__SHELL__
+<main class="panel"><h1>Compliance</h1>
+<section class="card">
+  <div class="row"><button id="monitor">Start monitor</button><button id="start" class="go" disabled>Start compliance</button>
+    <button id="resume" class="go" disabled>Start yielding</button><button id="hold" disabled>Hold (Space)</button>
+    <button id="finish" class="stop" disabled>Stop</button><button id="cancel" class="brake" disabled>Brake now (Esc)</button></div>
+  <div class="row"><label>Yielding arm <select id="arm"><option value="right">Right</option><option value="left">Left</option><option value="both">Both</option></select></label>
+    <label>Model <select id="checkpoint"></select></label>
+    <label>Time limit <input id="seconds" class="num" type="number" min="10" max="600" step="10" value="120"> s</label></div>
+  <p id="state" class="big" role="status" aria-live="polite"></p><p id="detail"></p>
+  <p id="links" hidden><a id="dashboard" target="_blank" rel="noopener" style="color:#9cc6ff">Open the torque display</a></p>
+  <div class="alert" id="error" role="alert"></div>
+  <p class="quiet">Monitor takes no arm and sends nothing: it shows the torque the model estimates from outside. Compliance holds both arms and lets the selected one yield to a push. A second person must stay at this page and the E-stop; the session stops by itself if this panel closes.</p>
+</section>
+<section class="card wide">
+  <h2>Joint admittance</h2>
+  <table id="vectors"><thead><tr><th></th><th>J1</th><th>J2</th><th>J3</th><th>J4</th><th>J5</th><th>J6</th><th>J7</th></tr></thead><tbody></tbody></table>
+  <div class="row"><label>Damping on a pushed joint <input id="contact_damping" class="num" type="number" min="1" max="10" step="0.5"> ×</label>
+    <label>Largest travel <input id="max_excursion" class="num" type="number" min="0.02" max="0.6" step="0.05"> rad</label>
+    <label>Reference speed <input id="reference_speed" class="num" type="number" min="0.05" max="0.4" step="0.05"> rad/s</label>
+    <label><input id="rezero" type="checkbox"> Retake the bias after Start yielding</label>
+    <button id="defaults">Restore defaults</button></div>
+  <p class="quiet">A joint moves by (estimated torque − deadband) / stiffness. The deadband widens with the joint's measured speed. Raise the damping if a held arm shakes; lower it if a push feels sluggish.</p>
+</section>
+<div class="arms" id="joints"></div>
+<p class="quiet" id="legend"></p></main>
+<script>
+(() => {
+  const {$} = panel, sides = {left:'Left arm', right:'Right arm'}, cells = {left:[], right:[]};
+  // Values of the sessions on the robot of 2026-12-09.
+  const defaults = {joint_stiffness:[30, 30, 20, 20, 3, 3, 3], joint_deadband:[3, 3, 2, 2, 0.3, 0.3, 0.3],
+    joint_speed_deadband:[5, 5, 5, 5, 1.5, 1.5, 1.5], contact_damping:4, max_excursion:0.35, reference_speed:0.3, rezero:true,
+    arm:'right', seconds:120};
+  const vectors = {joint_stiffness:['Stiffness, Nm/rad', 1, 500, 1], joint_deadband:['Deadband, Nm', 0, 500, 0.1],
+    joint_speed_deadband:['Deadband per rad/s of joint speed, Nm', 0, 500, 0.5]};
+  const numbers = ['contact_damping', 'max_excursion', 'reference_speed', 'seconds'];
+  for (const [name, [title, low, high, step]] of Object.entries(vectors)) {
+    const tr = $('vectors').tBodies[0].insertRow();
+    tr.insertCell().textContent = title;
+    for (let i = 0; i < 7; i++) {
+      const input = document.createElement('input');
+      Object.assign(input, {type:'number', className:'num', min:low, max:high, step, id:`${name}_${i}`});
+      input.setAttribute('aria-label', `${title}, joint ${i+1}`);
+      tr.insertCell().append(input);
+    }
+  }
+  const inputs = () => [...document.querySelectorAll('#vectors input'), ...numbers.map($), $('rezero'), $('arm')];
+  function fill(values) {
+    for (const name of Object.keys(vectors)) values[name].forEach((x, i) => $(`${name}_${i}`).value = x);
+    for (const name of numbers) $(name).value = values[name];
+    $('rezero').checked = values.rezero; $('arm').value = values.arm;
+  }
+  function read() {
+    const body = {rezero:$('rezero').checked, arm:$('arm').value};
+    for (const name of Object.keys(vectors)) body[name] = [...Array(7)].map((_, i) => Number($(`${name}_${i}`).value));
+    for (const name of numbers) body[name] = Number($(name).value);
+    return body;
+  }
+  let saved = {};
+  try { saved = JSON.parse(localStorage.getItem('compliance') || '{}'); } catch {}
+  fill({...defaults, ...Object.fromEntries(Object.entries(saved).filter(([k, v]) => k in defaults && (!Array.isArray(defaults[k]) || (Array.isArray(v) && v.length === 7))))});
+  const keep = () => localStorage.setItem('compliance', JSON.stringify(read()));
+  for (const input of inputs()) input.addEventListener('change', keep);
+  $('defaults').onclick = () => { fill(defaults); keep(); };
+
+  for (const side of ['left', 'right']) {
+    const card = document.createElement('section'); card.className = 'card wide';
+    card.innerHTML = `<h2>${sides[side]}</h2><table class="motion"><thead><tr><th></th><th colspan="2">Outside torque Nm</th><th>Deadband</th><th>Travel rad</th><th colspan="2">Speed rad/s</th><th>Status</th></tr></thead><tbody></tbody></table>`;
+    for (let i = 0; i < 7; i++) {
+      const tr = card.querySelector('tbody').insertRow();
+      const meter = '<td style="width:22%"><div class="meter"><i></i><b hidden></b></div></td>';
+      tr.innerHTML = `<td>J${i+1}</td>${meter}<td class="figure">—</td><td class="figure quiet">—</td><td class="figure">—</td>${meter}<td class="figure">—</td><td></td>`;
+      const m = tr.querySelectorAll('.meter'), f = tr.querySelectorAll('.figure');
+      cells[side].push({torque:m[0], speed:m[1], nm:f[0], band:f[1], travel:f[2], v:f[3], chip:tr.lastElementChild});
+    }
+    $('joints').append(card);
+  }
+  const clock = s => `${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2, '0')}`;
+  const pct = x => Math.min(100, Math.max(0, x*100)) + '%';
+  function meter(el, value, mark, limit, level) {
+    el.className = 'meter ' + (level || '');
+    el.querySelector('i').style.width = value == null ? 0 : pct(Math.abs(value)/limit);
+    const notch = el.querySelector('b');
+    notch.hidden = mark == null;
+    if (mark != null) notch.style.left = pct(Math.abs(mark)/limit);
+  }
+  const signed = (x, digits) => x == null ? '—' : (x > 0 ? '+' : x < 0 ? '−' : '') + Math.abs(x).toFixed(digits);
+  function joints(c, live) {
+    const st = c.status, m = st && st.motion, form = read();
+    $('joints').className = 'arms' + (live ? '' : ' stale');
+    ['left', 'right'].forEach((side, part) => cells[side].forEach((cell, i) => {
+      const k = part*7 + i, tag = (side === 'left' ? 'L' : 'R') + 'J' + (i+1), arm = st && st.arms && st.arms[side];
+      const torque = arm && (arm.filtered_nm || arm.external_nm), band = (arm && arm.deadband_nm) ? arm.deadband_nm[i] : form.joint_deadband[i];
+      if (!live || !torque) {
+        meter(cell.torque, null, null, 1); meter(cell.speed, null, null, 1);
+        for (const f of [cell.nm, cell.band, cell.travel, cell.v]) f.textContent = '—';
+        cell.chip.replaceChildren();
+        return;
+      }
+      const beyond = arm.beyond_nm ? arm.beyond_nm[i] !== 0 : false, scale = Math.max(3*band, 1e-6);
+      meter(cell.torque, torque[i], band, scale, beyond ? 'near' : '');
+      cell.torque.title = `estimate ${torque[i].toFixed(2)} Nm, deadband ${band.toFixed(2)} Nm`;
+      cell.nm.textContent = signed(torque[i], 1); cell.band.textContent = band.toFixed(1);
+      cell.travel.textContent = arm.offset_rad ? signed(arm.offset_rad[i], 3) : '—';
+      const speed = m && m.speed[k], brake = m ? m.limits.brake_speed : 0.6, near = !!(m && m.brake_near[k]);
+      meter(cell.speed, speed, null, brake, near ? 'over' : '');
+      cell.v.textContent = speed == null ? '—' : Math.abs(speed).toFixed(2);
+      const notes = [];
+      if (near) notes.push(['critical', 'near brake speed']);
+      if (beyond) notes.push(['warning', 'yielding']);
+      if (st.limited.includes(tag)) notes.push(['warning', 'joint limit']);
+      if (st.leashed.includes(tag)) notes.push(['warning', 'pushed ahead of the command']);
+      if (!notes.length) notes.push(['good', 'OK']);
+      cell.chip.replaceChildren(...notes.map(([kind, text]) => { const s = document.createElement('span'); s.className = 'chip ' + kind; s.textContent = text; return s; }));
+    }));
+    $('legend').textContent = 'Torque: full bar = three deadbands, white notch = deadband. Speed: full bar = the measured speed at which the arms brake'
+      + (m ? ` (${m.limits.brake_speed.toFixed(2)} rad/s).` : '.');
+  }
+  function headline(s, c, running) {
+    const st = c.status;
+    if (!running || !st) return {idle: s.connection.confirmed ? 'Not started' : 'Confirm the connection on the Connection page first',
+      starting:'Loading the model and connecting to the arms', stopped:'Stopped', error:'Stopped by a fault'}[c.phase] || 'Stopping';
+    if (st.phase === 'fault') return 'Estimator fault';
+    if (st.state === 'finishing') return 'Stopping';
+    if (!st.ready) return (st.execute ? 'Holding both arms. ' : '') + 'Keep both arms still and untouched';
+    if (st.state === 'shadow') return 'Monitoring: nothing is sent to the arms';
+    if (st.state === 'hold') return armed ? 'Holding. Resume when nobody touches the arms' : 'Ready. Start yielding when nobody touches the arms';
+    if (st.state === 'follow' && st.reason) return 'Keep both arms untouched: retaking the bias';
+    if (st.state === 'follow') return Object.values(st.arms).some(a => a.yielding) ? 'Yielding' : 'Holding; a push moves the arm';
+    return 'Starting';
+  }
+  let armed = false, listKey = '';
+  function show(s) {
+    if (!s) return;
+    const c = s.compliance, running = s.activity === 'compliance', idle = !s.activity, ready = idle && s.connection.confirmed, st = c.status;
+    const key = c.checkpoints.join('\n');
+    if (key !== listKey) {
+      listKey = key;
+      const chosen = $('checkpoint').value || c.checkpoint;
+      $('checkpoint').replaceChildren(...c.checkpoints.map(path => new Option(path.replace(/^runs\//, '').replace(/\/best\.pt$/, ''), path)));
+      if (c.checkpoints.includes(chosen)) $('checkpoint').value = chosen;
+    }
+    if (!running) armed = false;
+    if (running && st && st.state === 'follow') armed = true;
+    const model = !!$('checkpoint').value;
+    $('monitor').disabled = $('start').disabled = !ready || !model;
+    $('resume').disabled = !running || !st || !st.execute || st.state !== 'hold' || !st.ready;
+    $('resume').textContent = armed ? 'Resume' : 'Start yielding';
+    $('hold').disabled = !running || !st || !['align', 'follow'].includes(st.state);
+    $('finish').disabled = $('cancel').disabled = !running;
+    for (const input of [...inputs(), $('checkpoint'), $('defaults')]) input.disabled = !idle;
+    $('state').textContent = headline(s, c, running);
+    const parts = [];
+    if (running && st) {
+      parts.push(clock(st.elapsed_s || 0));
+      if (st.reason) parts.push(st.reason);
+      for (const [side, e] of Object.entries(st.tracking_error_rad || {})) parts.push(`${sides[side].toLowerCase()} tracking error ${e.toFixed(3)} rad (brakes at 0.060 on J1–J4)`);
+      if (st.panel_lost) parts.push('panel lost, stopping');
+    } else if (c.output) parts.push('Saved in ' + c.output);
+    $('detail').textContent = parts.join(' · ');
+    $('links').hidden = !(running && st && st.dashboard);
+    if (running && st && st.dashboard) $('dashboard').href = st.dashboard;
+    $('error').textContent = panel.error || c.error || '';
+    joints(c, running && !!st && panel.online);
+  }
+  panel.onUpdate(show);
+  const common = () => ({checkpoint:$('checkpoint').value, seconds:Number($('seconds').value)});
+  $('monitor').onclick = () => panel.send('monitor', common());
+  $('start').onclick = () => {
+    const body = read(), arms = body.arm === 'both' ? 'Both arms' : `The ${body.arm} arm`;
+    if (confirm(`Both arms are taken and held in position. ${arms} will yield to a push, by up to ${body.max_excursion} rad a joint, once you press Start yielding.\n\nConfirm: zero checked, area clear, robot on its fixed support, someone at this page and the E-stop, and Monitor showed an estimate near zero with this model. Start now?`))
+      panel.send('compliance', {...body, ...common(), confirmed:true});
+  };
+  for (const id of ['hold', 'resume', 'finish', 'cancel']) $(id).onclick = () => panel.send('compliance-' + id);
+  document.addEventListener('keydown', event => {
+    if (!panel.state || panel.state.activity !== 'compliance') return;
+    if (event.key === 'Escape') { event.preventDefault(); panel.send('compliance-cancel'); }
+    else if (event.key === ' ' && !event.target.matches('button, input, select, a')) { event.preventDefault(); if (!event.repeat) panel.send('compliance-hold'); }
+  }, true);
+})();
+</script></body></html>

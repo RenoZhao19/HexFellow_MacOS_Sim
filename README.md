@@ -1,5 +1,48 @@
 # HexFellow_MacOS_Sim
 
+## NEXT hardware push demos
+
+See [NEXT hardware demos](docs/NEXT_HARDWARE_DEMOS.md) for the independent-arm
+torque dashboard and fixed-goal admittance through Frank's native POSITION path.
+The checkpoint is replaceable; the new compliance loop is offline-tested and
+still requires physical validation. Hardware connections observe by default.
+
+## Preview NEXT collection trajectories
+
+Use [the offline trajectory preview](docs/NEXT_TRAJECTORY_PREVIEW.md) to watch
+the current direct joint plans in two camera views (`--planned`), or saved
+references beside recorded simulation motion. Both provide pause, seeking,
+playback speed and episode selection. The exporter opens no devices and does
+not run the robot controller: `scripts/preview_next_trajectories.py`.
+
+## Optional leader teleoperation
+
+This checkout includes the leader tools from
+[`gong208/hexfellow_FACTR2`](https://github.com/gong208/hexfellow_FACTR2)
+at commit `fa20a88970b5867dfec8693fb34c7e321df7e22f`, integrated with this
+repository's macOS runtime and NEXT simulation recorder.
+
+Install the optional reader and H5 exporter dependencies with
+`uv pip install --python .venv/bin/python '.[leader,next-export]'`.
+See [the leader guide](leader_tools/README.md) for calibration and commands.
+
+- Ordinary simulation and collection keep their existing QP controller and gains.
+- `bash scripts/leader.sh simulate --live --arms both --leader-mode position`
+  explicitly selects direct joint-position MIT targets. This follower is
+  **simulation-only**; `--live` reads the physical leader's encoders.
+- Encoder mapping changes reference angles, not robot geometry or measured state.
+  Position mode bypasses QP trajectory generation and leader-arm predicted-effort
+  admission; the shared MuJoCo actuator still integrates motion and limits torque.
+  Its gain overrides and optional removal of gravity feedforward change the data
+  distribution. Record the chosen mode and gains when comparing NEXT models.
+- The original physics-clock `next_data.npz` recording remains available at
+  100 Hz. `--record-next` additionally creates backend-clock `next_samples.*`
+  logs for H5 export; these have a different command/timing convention and should
+  not be silently mixed into the existing audited simulation suites.
+
+Local calibration under `configs/local/leader_arm/` and experiment data under
+`runs/` remain local. This module does not enable leader following on hardware.
+
 Deployment runtime for the **Hexfellow Maver X4** mobile manipulator (swerve base, lift,
 two 7-DoF arms, GP80 grippers, ZED 2i head camera): robot model, IK, control stack and a
 MuJoCo simulator with mouse-draggable IK targets. The same controller drives the

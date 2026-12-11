@@ -8,7 +8,7 @@ class Recorder:
         self.joint_names = list(joint_names)
         self.samples = []
 
-    def record(self, time_s, q, qdot, q_cmd, tau_motor):
+    def record(self, time_s, q, qdot, q_cmd, tau_motor, **extra):
         """
         I'm storing one synchronized snapshot.
         q: the current position
@@ -39,6 +39,14 @@ class Recorder:
                 raise ValueError(f"{name}: contains invalid numbers")
 
             sample[name] = array
+
+        for name, values in extra.items():
+            array = np.array(values, copy=True)
+            if array.shape not in ((), (len(self.joint_names),)) or not np.isfinite(array).all():
+                raise ValueError(f"Invalid additional NEXT field: {name}")
+            sample[name] = array
+        if self.samples and sample.keys() != self.samples[0].keys():
+            raise ValueError("Recording fields cannot change within an episode")
 
         # Now we have list of dictionary samples
         self.samples.append(sample)

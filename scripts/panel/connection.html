@@ -1,0 +1,145 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>HexFellow · Connection</title>
+<body>__SHELL__
+<main class="panel"><h1>Connection</h1>
+<section class="card" aria-labelledby="t1"><h2 id="t1">Endpoints</h2>
+  <div class="row"><label>Interface <select id="interface"></select></label><span id="link" class="chip"></span>
+    <button id="scan">Scan</button><span id="found" class="quiet"></span></div>
+  <datalist id="addresses"></datalist>
+  <div class="wide"><table><thead><tr><th>Device</th><th>Address</th><th>Port</th><th>Ping</th><th>Port check</th><th>Identity</th></tr></thead><tbody id="endpoints"></tbody></table></div>
+  <div class="row"><button id="check">Check</button><button id="swap">Swap arm ports</button><button id="confirm" class="go" disabled>Confirm</button>
+    <span id="phase" class="quiet" role="status" aria-live="polite"></span></div>
+  <div class="alert" id="connection-error" role="alert"></div>
+  <div class="row"><label>Leader serial port <select id="leader"></select></label><span id="leader-state" class="chip"></span></div>
+</section>
+<section class="card" aria-labelledby="t2"><h2 id="t2">Arm check</h2>
+  <p>Releases one arm so it can be moved by hand. Hold it straight: all seven angles should read near 0. It brakes by itself if this panel closes.</p>
+  <div class="row"><button id="zero-right" disabled>Release right arm</button><button id="zero-left" disabled>Release left arm</button>
+    <button id="zero-stop" class="stop" disabled>Lock</button></div>
+  <p>If an arm reads Not calibrated, calibrate it first. The panel stops if the arm moves or its angles change.</p>
+  <div class="row"><button id="calibrate-right" disabled>Calibrate right arm</button><button id="calibrate-left" disabled>Calibrate left arm</button></div>
+  <p>If Check reads Communication timeout, clear it here. This sends no motor command and resumes nothing. An E-stop or motor fault is not cleared.</p>
+  <div class="row"><button id="clear-right" disabled>Clear right arm timeout</button><button id="clear-left" disabled>Clear left arm timeout</button></div>
+  <p id="zero-state" class="big" role="status" aria-live="assertive"></p>
+  <div class="alert" id="zero-error" role="alert"></div>
+  <div class="wide"><table><thead><tr><th></th><th>J1</th><th>J2</th><th>J3</th><th>J4</th><th>J5</th><th>J6</th><th>J7</th></tr></thead>
+    <tbody><tr id="zero-rad"></tr><tr id="zero-deg"></tr><tr id="zero-chip"></tr></tbody></table></div>
+</section></main>
+<script>
+(() => {
+  const {$, names} = panel;
+  const roles = {right:'Right arm', left:'Left arm', lift:'Lift'}, near = .05;
+  const body = $('endpoints'), cells = {};
+  let filled = false, options = '', leaders = '', scanned = '';
+  for (const [role, label] of Object.entries(roles)) {
+    const tr = body.insertRow();
+    tr.innerHTML = `<td>${label}</td><td><input class="address" list="addresses" spellcheck="false" aria-label="${label} address"></td><td><input class="port" inputmode="numeric" aria-label="${label} port"></td><td></td><td></td><td></td>`;
+    const [address, port] = tr.querySelectorAll('input');
+    cells[role] = {address, port, ping:tr.cells[3], tcp:tr.cells[4], device:tr.cells[5]};
+  }
+  const values = () => Object.fromEntries(Object.entries(cells).map(([role, c]) => [role, {address:c.address.value.trim(), port:c.port.value.trim()}]));
+  const same = saved => Object.entries(values()).every(([role, v]) => v.address === (saved[role].address || '') && v.port === String(saved[role].port));
+  function fill(saved) { for (const [role, v] of Object.entries(saved)) { cells[role].address.value = v.address; cells[role].port.value = v.port; } }
+  function chip(td, kind, text, title = '') {
+    const span = document.createElement('span'); span.className = 'chip ' + kind; span.textContent = text; span.title = title; td.replaceChildren(span);
+  }
+  const timedOut = row => !!(row && row.parking_stop && row.parking_stop.category === 5);
+  function device(td, row) {
+    if (!row) return td.replaceChildren();
+    if (!row.ok) return chip(td, 'critical', 'Not identified', row.error);
+    if (row.parking_stop) return chip(td, 'critical', timedOut(row) ? 'Communication timeout' : 'E-stop active', JSON.stringify(row.parking_stop));
+    if (!row.calibrated) return chip(td, 'warning', 'Not calibrated');
+    if (row.session_holder) return chip(td, 'warning', 'In use by another program');
+    chip(td, 'good', row.position_m === undefined ? 'Archer X7' : 'Lift · ' + (row.position_m*1000).toFixed(0) + ' mm',
+      row.position_rad ? 'J1–J7: ' + row.position_rad.map(x => x.toFixed(3)).join(', ') + ' rad' : '');
+  }
+  function selectOptions(select, list, value, text = x => x) {
+    select.replaceChildren(...list.map(x => { const o = document.createElement('option'); o.value = x; o.textContent = text(x); return o; }));
+    select.value = value;
+  }
+  function show(s) {
+    if (!s) return;
+    const c = s.connection, busy = !!s.activity;
+    const key = JSON.stringify(c.interfaces);
+    if (key !== options) {
+      const keep = $('interface').value || c.interface, all = Object.keys(c.interfaces);
+      const active = all.find(x => x === keep) || all.find(x => c.interfaces[x].active && c.interfaces[x].ipv6) || all[0];
+      selectOptions($('interface'), all, active);
+      options = key;
+    }
+    const link = c.interfaces[$('interface').value];
+    $('link').className = 'chip ' + (link && link.active ? 'good' : 'critical');
+    $('link').textContent = link && link.active ? 'Link up' : 'No link';
+    const leaderKey = JSON.stringify([c.leader_ports, c.leader_port]);
+    if (leaderKey !== leaders) { selectOptions($('leader'), [...new Set([...c.leader_ports, c.leader_port])], c.leader_port); leaders = leaderKey; }
+    const plugged = c.leader_ports.includes(c.leader_port);
+    $('leader-state').className = 'chip ' + (plugged ? 'good' : 'warning');
+    $('leader-state').textContent = plugged ? 'Plugged in' : 'Not found';
+    if (!filled) { fill(c.endpoints); filled = true; }
+    const found = JSON.stringify(c.devices);
+    if (found !== scanned) {
+      scanned = found;
+      $('addresses').replaceChildren(...c.devices.filter(d => d.address).map(d => { const o = document.createElement('option'); o.value = d.address; o.label = d.name; return o; }));
+      if (c.devices.length) fill(c.endpoints);
+    }
+    const role = {arms:'arms', lift:'lift'};
+    $('found').textContent = c.devices.map(d => d.name.replace('hexfellow-', '') + ' (' + (role[d.role] || 'other') + (d.address ? '' : ', no address') + ')').join('  ');
+    for (const [name, cell] of Object.entries(cells)) {
+      const row = c.checks[name];
+      if (!row) { cell.ping.replaceChildren(); cell.tcp.replaceChildren(); cell.device.replaceChildren(); continue; }
+      chip(cell.ping, row.ping.ok ? 'good' : 'warning', row.ping.ok ? row.ping.ms.toFixed(1) + ' ms' : 'No reply');
+      chip(cell.tcp, row.port.ok ? 'good' : 'critical', row.port.ok ? 'Open' : 'Closed', row.port.error || '');
+      device(cell.device, row.device);
+    }
+    $('scan').disabled = $('check').disabled = $('swap').disabled = busy;
+    $('confirm').disabled = busy || !c.checked || c.confirmed || !same(c.endpoints);
+    $('phase').textContent = {scanning:'Scanning', checking:'Checking'}[c.phase] || (c.confirmed ? 'Confirmed' : c.checked ? (same(c.endpoints) ? 'Check passed: verify the arm ports, then confirm' : 'Endpoints changed: check again') : '');
+    $('connection-error').textContent = panel.error || c.error || c.warning || '';
+    zero(s, busy);
+  }
+  function zero(s, busy) {
+    const z = s.zero, running = s.activity === 'zero', ready = s.connection.confirmed && !busy;
+    for (const id of ['zero-right', 'zero-left', 'calibrate-right', 'calibrate-left']) $(id).disabled = !ready;
+    for (const side of ['right', 'left']) {
+      const check = s.connection.checks[side], row = check && check.device;
+      $('clear-' + side).disabled = !(ready && timedOut(row) && row.parking_stop.is_remotely_clearable);
+    }
+    const clearing = z.task === 'clear-stop';
+    $('zero-stop').disabled = !running || clearing;
+    const side = roles[z.side] || '', calibrating = z.task === 'calibrate', calibrated = z.max_change_rad !== undefined && !z.error;
+    $('zero-state').textContent = {
+      connecting:`${side}: connecting, support it`, initializing:`${side}: taking control, support it`, active:calibrating ? `${side}: calibrating, support it` : `${side} released: keep supporting it`,
+      stopping:`${side}: locking, do not let go`, stopped:`${side} ${calibrating ? (calibrated ? `calibrated (angles changed by at most ${(z.max_change_rad*180/Math.PI).toFixed(2)}°) and ` : "NOT calibrated, ") : ""}locked: safe to let go`, refused:`${side} was not ${clearing ? "cleared: nothing was sent" : calibrating ? "calibrated" : "released"}`,
+      clearing:`${side}: clearing the timeout, support it`, cleared:`${side} timeout cleared: run Check before using it`,
+      not_cleared:`${side}: clearing NOT confirmed, keep supporting it and run Check`,
+      unconfirmed:`${side} brake NOT confirmed: do not let go, press the E-stop`, lost:`${side} check process died: do not let go, press the E-stop`
+    }[z.phase] || '';
+    $('zero-error').textContent = (z.error || '') + ((z.error || '').includes('calibrated=False (') ? '. Calibrate this arm first' : '')
+      + (!clearing && (z.error || '').includes("'category': 5") ? '. Run Check, then clear this arm\'s timeout' : '');
+    const q = z.position_rad || Array(7).fill(null), num = (x, d, k = 1) => x === null ? '—' : (x*k).toFixed(d);
+    $('zero-rad').innerHTML = '<td>rad</td>' + q.map(x => `<td>${num(x, 3)}</td>`).join('');
+    $('zero-deg').innerHTML = '<td>deg</td>' + q.map(x => `<td>${num(x, 1, 180/Math.PI)}</td>`).join('');
+    $('zero-chip').innerHTML = '<td></td>' + q.map(x => x === null ? '<td></td>' : `<td><span class="chip ${Math.abs(x) <= near ? 'good">near 0' : 'warning">off'}</span></td>`).join('');
+  }
+  panel.onUpdate(show);
+  $('interface').onchange = () => show(panel.state);
+  $('scan').onclick = () => panel.send('scan', {interface:$('interface').value});
+  $('check').onclick = () => panel.send('check', {interface:$('interface').value, endpoints:values()});
+  $('swap').onclick = () => { const a = cells.left.port, b = cells.right.port; [a.value, b.value] = [b.value, a.value]; show(panel.state); };
+  $('confirm').onclick = () => panel.send('confirm');
+  $('leader').onchange = () => panel.send('leader-port', {port:$('leader').value});
+  for (const side of ['right', 'left']) $('calibrate-' + side).onclick = () => {
+    if (confirm(`The ${roles[side].toLowerCase()} will be told to calibrate. What that does is not documented: it could move or go limp.\n\nConfirm: someone is supporting it, space around it clear, gripper empty, other control programs closed, E-stop within reach. Calibrate now?`))
+      panel.send('calibrate', {side, confirmed:true});
+  };
+  for (const side of ['right', 'left']) $('clear-' + side).onclick = () => {
+    if (confirm(`The ${roles[side].toLowerCase()}'s communication timeout will be cleared. It should not move.\n\nConfirm: someone is supporting it, space around it clear, other control programs closed, E-stop within reach. Clear now?`))
+      panel.send('clear-stop', {side, confirmed:true});
+  };
+  for (const side of ['right', 'left']) $('zero-' + side).onclick = () => {
+    if (confirm(`The ${roles[side].toLowerCase()} will go limp and may fall.\n\nConfirm: someone is supporting it, gripper empty, other control programs closed, E-stop within reach. Release now?`))
+      panel.send('zero', {side, confirmed:true});
+  };
+  $('zero-stop').onclick = () => panel.send('stop');
+})();
+</script></body></html>

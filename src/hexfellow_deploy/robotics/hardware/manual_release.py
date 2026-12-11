@@ -36,13 +36,16 @@ class ZeroTorqueGate:
         with self.lock:
             self.phase = "stopping"
 
+    def watch(self):
+        now = self.clock()
+        if self.phase in {"initializing", "active"}:
+            if self.stopped() or not 0 <= now - self.heartbeat() <= .25 or now > self.deadline:
+                self.fault = self.fault or "release stopped or watchdog expired"
+                self.phase = "stopping"
+
     def filter(self, message):
         with self.lock:
-            now = self.clock()
-            if self.phase in {"initializing", "active"}:
-                if self.stopped() or not 0 <= now - self.heartbeat() <= .25 or now > self.deadline:
-                    self.fault = self.fault or "release stopped or watchdog expired"
-                    self.phase = "stopping"
+            self.watch()
             kind = message.WhichOneof("down")
             if kind in {"set_report_frequency", "placeholder_message"}:
                 return message
@@ -109,7 +112,7 @@ def release_api_type(base, gate):
     return ReleaseApi
 
 
-def checked_row(tap, now, *, health=True):
+def checked_row(tap, now, *, health=True, calibrated=True):
     row = tap.read()
     if not 0 <= now - row["received"] <= .1:
         raise HardwareSafetyError("selected arm feedback older than 100 ms")
@@ -121,7 +124,7 @@ def checked_row(tap, now, *, health=True):
             reasons.append(f"parking_stop={row['parking_stop']}")
         if row["motor_states"] != ["normal"] * 7:
             reasons.append(f"motor_states={row['motor_states']}")
-        if not row["calibrated"]:
+        if calibrated and not row["calibrated"]:
             reasons.append("calibrated=False (automatic calibration disabled)")
         if reasons:
             error = HardwareSafetyError("release precheck: " + "; ".join(reasons))
@@ -160,52 +163,112 @@ def release_preflight(device, tap, stopped, heartbeat, record, *, clock, sleep):
         sleep(.02)
 
 
+def check_start(device, row):
+    """The arm is the expected one, at rest within its limits and free to acquire."""
+    names, lower, upper = _device_identity(device)
+    if names != tuple(f"joint_{i}" for i in range(1, 8)):
+        raise HardwareSafetyError("unexpected SDK joint order")
+    if row["session_holder"] != 0 or np.max(np.abs(row["vel"])) > .05:
+        raise HardwareSafetyError("arm must be stationary and have no control owner")
+    if np.any(np.asarray(row["pos"]) < lower) or np.any(np.asarray(row["pos"]) > upper):
+        raise HardwareSafetyError("initial SDK positions outside limits")
+
+
+def acquire(device, tap, gate, stopped, heartbeat, record, initial, *, clock, sleep, calibrated=True):
+    """Take control and open the gate. An uncalibrated arm need not report initialized."""
+    device.command_timeout_check(True)
+    with gate.lock:
+        if stopped() or not 0 <= clock() - heartbeat() <= .25:
+            raise HardwareSafetyError("viewer stopped before acquisition")
+        gate.phase = "initializing"
+        gate.deadline = clock() + .1
+    record("initializing")
+    device.start()
+    until = clock() + 5.
+    while True:
+        row = checked_row(tap, clock(), calibrated=calibrated)
+        if stopped() or gate.fault or clock() > gate.deadline or not 0 <= clock() - heartbeat() <= .25:
+            raise HardwareSafetyError(gate.fault or "stopped during acquisition")
+        if row["session_holder"] not in (0, row["mine"]):
+            raise HardwareSafetyError("control owner changed during acquisition")
+        if np.max(np.abs(np.asarray(row["pos"]) - initial)) > .01 or np.max(np.abs(row["vel"])) > .05:
+            raise HardwareSafetyError("arm moved during acquisition")
+        with gate.lock:
+            gate.deadline = min(clock() + .1, row["received"] + .1)
+            gate.owned = row["mine"] != 0 and row["session_holder"] == row["mine"]
+        if gate.owned and (row["initialized"] or not calibrated):
+            break
+        if clock() >= until:
+            raise HardwareSafetyError("control acquisition exceeded 5 seconds")
+        sleep(.02)
+    with gate.lock:
+        if gate.phase != "initializing" or gate.fault or stopped():
+            raise HardwareSafetyError("release cancelled before activation")
+        gate.phase = "active"
+    record("active")
+
+
+def confirm_stop(device, tap, gate, command_type, record, error, *, clock, sleep):
+    """Brake and release the arm. Returns once both are confirmed, or if it was never acquired."""
+    attempted = gate.phase != "readonly"
+    gate.stop()
+    if not attempted:
+        return
+    # Keep the brake sender alive if stopping cannot be confirmed.
+    record("stopping")
+    requested = clock()
+    last_received = requested
+    stable = None
+    released = False
+    warned = False
+    while True:
+        now = clock()
+        try:
+            row = checked_row(tap, now, health=False)
+            own = row["mine"] != 0 and row["session_holder"] == row["mine"]
+            with gate.lock:
+                gate.owned = own
+            quiet = row["received"] > max(requested, last_received) and np.max(np.abs(row["vel"])) <= .01
+            last_received = max(last_received, row["received"])
+            if own and not released:
+                device.motor_command(command_type.BRAKE, [True] * 7)
+            stable = (now if stable is None else stable) if quiet else None
+            if stable is not None and now - stable >= .1:
+                if own and not released:
+                    device.stop()
+                    released = True
+                    requested = now
+                    stable = None
+                elif row["session_holder"] == 0 and (released or not gate.init_sent):
+                    record("stopped", stop_confirmed=True, error=error)
+                    break
+                elif row["session_holder"] == 0 and not released:
+                    # Cancel a potentially pending initialize on this connection.
+                    device.stop()
+                    released = True
+                    requested = now
+                    stable = None
+        except Exception:
+            stable = None
+            if gate.owned and not released:
+                try:
+                    device.motor_command(command_type.BRAKE, [True] * 7)
+                except Exception:
+                    pass
+        if not warned and now - requested > 2.:
+            warned = True
+            record("unconfirmed", error="STOP NOT CONFIRMED; use physical E-stop; brake worker retained")
+        sleep(.02)
+
+
 def release_session(device, tap, gate, command_type, stopped, heartbeat, record,
                     *, clock=time.monotonic, sleep=time.sleep):
     """Returns only after confirmed stop, or before any control request was made."""
-    attempted = False
     error = None
     try:
-        names, lower, upper = _device_identity(device)
-        if names != tuple(f"joint_{i}" for i in range(1, 8)):
-            raise HardwareSafetyError("unexpected SDK joint order")
         row = release_preflight(device, tap, stopped, heartbeat, record, clock=clock, sleep=sleep)
-        if row["session_holder"] != 0 or np.max(np.abs(row["vel"])) > .05:
-            raise HardwareSafetyError("arm must be stationary and have no control owner")
-        if np.any(np.asarray(row["pos"]) < lower) or np.any(np.asarray(row["pos"]) > upper):
-            raise HardwareSafetyError("initial SDK positions outside limits")
-        initial = np.asarray(row["pos"])
-        device.command_timeout_check(True)
-        with gate.lock:
-            if stopped() or not 0 <= clock() - heartbeat() <= .25:
-                raise HardwareSafetyError("viewer stopped before acquisition")
-            gate.phase = "initializing"
-            gate.deadline = clock() + .1
-        attempted = True
-        record("initializing")
-        device.start()
-        until = clock() + 5.
-        while True:
-            row = checked_row(tap, clock())
-            if stopped() or gate.fault or clock() > gate.deadline or not 0 <= clock() - heartbeat() <= .25:
-                raise HardwareSafetyError(gate.fault or "stopped during acquisition")
-            if row["session_holder"] not in (0, row["mine"]):
-                raise HardwareSafetyError("control owner changed during acquisition")
-            if np.max(np.abs(np.asarray(row["pos"]) - initial)) > .01 or np.max(np.abs(row["vel"])) > .05:
-                raise HardwareSafetyError("arm moved during acquisition")
-            with gate.lock:
-                gate.deadline = min(clock() + .1, row["received"] + .1)
-                gate.owned = row["mine"] != 0 and row["session_holder"] == row["mine"]
-            if gate.owned and row["initialized"]:
-                break
-            if clock() >= until:
-                raise HardwareSafetyError("control acquisition exceeded 5 seconds")
-            sleep(.02)
-        with gate.lock:
-            if gate.phase != "initializing" or gate.fault or stopped():
-                raise HardwareSafetyError("release cancelled before activation")
-            gate.phase = "active"
-        record("active")
+        check_start(device, row)
+        acquire(device, tap, gate, stopped, heartbeat, record, np.asarray(row["pos"]), clock=clock, sleep=sleep)
         while not stopped():
             now = clock()
             row = checked_row(tap, now)
@@ -224,53 +287,7 @@ def release_session(device, tap, gate, command_type, stopped, heartbeat, record,
         error = str(exc)
         record("fault", error=error, feedback_snapshot=getattr(exc, "feedback_snapshot", None))
     finally:
-        gate.stop()
-        if attempted:
-            # Keep the brake sender alive if stopping cannot be confirmed.
-            record("stopping")
-            requested = clock()
-            last_received = requested
-            stable = None
-            released = False
-            warned = False
-            while True:
-                now = clock()
-                try:
-                    row = checked_row(tap, now, health=False)
-                    own = row["mine"] != 0 and row["session_holder"] == row["mine"]
-                    with gate.lock:
-                        gate.owned = own
-                    quiet = row["received"] > max(requested, last_received) and np.max(np.abs(row["vel"])) <= .01
-                    last_received = max(last_received, row["received"])
-                    if own and not released:
-                        device.motor_command(command_type.BRAKE, [True] * 7)
-                    stable = (now if stable is None else stable) if quiet else None
-                    if stable is not None and now - stable >= .1:
-                        if own and not released:
-                            device.stop()
-                            released = True
-                            requested = now
-                            stable = None
-                        elif row["session_holder"] == 0 and (released or not gate.init_sent):
-                            record("stopped", stop_confirmed=True, error=error)
-                            break
-                        elif row["session_holder"] == 0 and not released:
-                            # Cancel a potentially pending initialize on this connection.
-                            device.stop()
-                            released = True
-                            requested = now
-                            stable = None
-                except Exception:
-                    stable = None
-                    if gate.owned and not released:
-                        try:
-                            device.motor_command(command_type.BRAKE, [True] * 7)
-                        except Exception:
-                            pass
-                if not warned and now - requested > 2.:
-                    warned = True
-                    record("unconfirmed", error="STOP NOT CONFIRMED; use physical E-stop; brake worker retained")
-                sleep(.02)
+        confirm_stop(device, tap, gate, command_type, record, error, clock=clock, sleep=sleep)
     return error
 
 
