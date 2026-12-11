@@ -1,0 +1,66 @@
+{
+  "best_epoch": 1,
+  "best_val_rmse_nm": 0.47595268252999273,
+  "epochs_completed": 21,
+  "loss_weighting": "variance",
+  "selection_metric": "normalized_rmse",
+  "best_val_normalized_rmse": 0.43580700810216977,
+  "target_scale_nm": [
+    2.370631144235543,
+    1.9178408756718535,
+    1.4071325966372406,
+    0.8909041036968701,
+    0.07308577922587553,
+    0.15682704816623919,
+    0.071542489294058,
+    2.3666214834893013,
+    1.8838783457476713,
+    1.4408264758022253,
+    0.9134864121934245,
+    0.07522824280700377,
+    0.19190118570392892,
+    0.09770717952972612
+  ],
+  "model_architecture": "independent_arms_lstm",
+  "feature_order": [
+    "q",
+    "qdot"
+  ],
+  "training_episodes": 42,
+  "validation_episodes": 18,
+  "training_windows": 202066,
+  "validation_windows": 75671,
+  "train_audit": {
+    "accepted_episodes": 42,
+    "rejected_episodes": []
+  },
+  "validation_audit": {
+    "accepted_episodes": 18,
+    "rejected_episodes": []
+  },
+  "initial_validation": {
+    "rmse_nm": 3.613158315322392,
+    "normalized_rmse": 2.328090212416408,
+    "moving_rmse_nm": 3.576264251149715,
+    "baseline_rmse_nm": 1.3663585640578118,
+    "per_joint_rmse_nm": [
+      5.428454505175391,
+      6.928670123346105,
+      2.99261487430121,
+      2.180489463499499,
+      0.1154467526260262,
+      0.3295051447452515,
+      0.08843394998158727,
+      5.271600920722662,
+      7.1341043811473615,
+      2.9791225122169136,
+      1.9223649137458754,
+      0.16789622790205816,
+      0.39609841518284233,
+      0.1150279774664177
+    ],
+    "windows": 75671,
+    "moving_windows": 49172
+  },
+  "checkpoint": "/Users/gong208/Documents/HexFellow_MacOS_Sim_teleop/runs/next_hw_20261208_qv/best.pt"
+}

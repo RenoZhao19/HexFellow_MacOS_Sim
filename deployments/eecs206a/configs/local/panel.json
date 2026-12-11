@@ -1,0 +1,20 @@
+{
+  "mapping": "configs/local/position_mapping_review.json",
+  "arm_host": "hexfellow-14ed72e8740b3715",
+  "lift_host": "hexfellow-ed657740a4e1442b",
+  "endpoints": {
+    "right": {
+      "address": "fe80::a8f6:6aff:fe1e:9bae",
+      "port": 8439
+    },
+    "left": {
+      "address": "fe80::a8f6:6aff:fe1e:9bae",
+      "port": 9439
+    },
+    "lift": {
+      "address": "fe80::5477:51ff:fe11:31f4",
+      "port": 8439
+    }
+  },
+  "checkpoint": "runs/next_hw_20261208_qv/best.pt"
+}

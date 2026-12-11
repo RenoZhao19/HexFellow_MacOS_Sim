@@ -36,11 +36,12 @@ def recording_plan(start, times, q):
             np.concatenate((setup_q, q)), len(setup_t), entry_s)
 
 
-def screen_poses(path, positions, heights, cancelled):
+def screen_poses(plant, positions, heights, cancelled):
+    """Refuse joint positions with contact or near a joint limit; plant is a model or its .mjb path."""
     import mujoco
     from hexfellow_deploy.robot.joints import JOINTS
 
-    model = mujoco.MjModel.from_binary_path(str(path))
+    model = plant if isinstance(plant, mujoco.MjModel) else mujoco.MjModel.from_binary_path(str(plant))
     data = mujoco.MjData(model)
     mujoco.mj_resetDataKeyframe(model, data, model.key('initial').id)
     ids = [model.joint(name).id for name in JOINTS[1:]]

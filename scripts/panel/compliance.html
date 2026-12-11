@@ -135,7 +135,8 @@
   let armed = false, listKey = '';
   function show(s) {
     if (!s) return;
-    const c = s.compliance, running = s.activity === 'compliance', idle = !s.activity, ready = idle && s.connection.confirmed, st = c.status;
+    const c = s.compliance, running = s.activity === 'compliance', idle = !s.activity,
+      ready = idle && s.connection.confirmed && !(s.setup && s.setup.mapping_error), st = c.status;
     const key = c.checkpoints.join('\n');
     if (key !== listKey) {
       listKey = key;

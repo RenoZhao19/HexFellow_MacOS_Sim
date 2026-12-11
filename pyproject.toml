@@ -34,6 +34,8 @@ sim = [
 ]
 dev = ["pytest>=8"]
 hardware = ["hex-device==1.4.10"]
+# Every page of the control panel (scripts/panel.sh): robot SDK, leader reader, NEXT inference.
+panel = ["hexfellow-deploy[hardware,leader]", "torch==2.14.1"]
 validation = ["matplotlib>=3.8,<3.10"]
 benchmark = ["casadi==3.6.7"]
 calibration-video = ["av>=16,<17"]
