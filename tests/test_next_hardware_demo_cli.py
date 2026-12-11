@@ -231,11 +231,26 @@ def test_real_offline_check_and_spawned_replay(tmp_path, checkpoint):
     samples = [json.loads(row) for row in (output / "diagnostic_samples.jsonl").read_text().splitlines()]
     ready = [row for row in samples if row["ready"]]
     assert ready, "Stationary 8 s replay never completed 2 s bias capture:\n" + replay_diagnostics(result, samples)
-    assert result["final_estimator"]["ready"], "Replay ended without fresh readiness:\n" + replay_diagnostics(result, samples)
+    # Readiness must have occurred during replay. Once input stops, a queued
+    # snapshot may age out before finalization on a shared CI host; that must
+    # remain visibly stale rather than pretending the last estimate is fresh.
+    final = result["final_estimator"]
+    if final["phase"] == "stale":
+        assert final["ready"] is False
+        assert not 0 <= final["estimator_age_s"] <= .075
+        assert final["reason"] == "Waiting for fresh model feedback"
+    else:
+        assert final["ready"], "Replay ended without ready or correctly stale evidence:\n" + replay_diagnostics(result, samples)
+        assert final["phase"] == "ready"
+        assert 0 <= final["estimator_age_s"] <= .075
+    expected_bias = np.r_[np.full(7, .2), np.full(7, .4)]
+    np.testing.assert_allclose(ready[-1]["bias_nm"], expected_bias, rtol=0, atol=1e-12)
+    np.testing.assert_allclose(final["bias_nm"], expected_bias, rtol=0, atol=1e-12)
     for side, effort in (("left", .2), ("right", .4)):
         assert ready[-1][side]["raw_norm_nm"] == pytest.approx(np.sqrt(7) * effort)
         assert ready[-1][side]["corrected_norm_nm"] == pytest.approx(0., abs=1e-12)
         np.testing.assert_array_equal(ready[-1][side]["free"], np.zeros(7))
+        np.testing.assert_allclose(ready[-1][side]["residual"], np.full(7, effort), rtol=0, atol=1e-12)
     guards = [json.loads(row) for row in audit.read_text().splitlines()]
     assert len({row["pid"] for row in guards}) >= 3  # Check, replay, spawned estimator.
     assert all(row["kind"] == "guard_installed" for row in guards)
