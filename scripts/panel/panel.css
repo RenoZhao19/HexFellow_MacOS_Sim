@@ -2,7 +2,7 @@
   --good:#0aac23;--warning:#fbb315;--critical:#dc3c3d;color-scheme:dark}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px system-ui,sans-serif}
 #panel-bar{position:sticky;top:0;z-index:5;display:flex;align-items:center;gap:16px;flex-wrap:wrap;padding:10px 28px;background:#0e1829;border-bottom:1px solid var(--line)}
-#panel-bar nav{display:flex;gap:4px}
+#panel-bar nav{display:flex;gap:4px;flex-wrap:wrap}
 #panel-bar nav a{color:var(--soft);text-decoration:none;padding:8px 14px;border-radius:8px}
 #panel-bar nav a[aria-current]{background:#1d3557;color:#fff}
 #panel-activity{flex:1;color:var(--soft);font-size:14px}

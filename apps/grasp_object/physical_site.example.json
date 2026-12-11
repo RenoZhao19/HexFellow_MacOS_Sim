@@ -1,0 +1,35 @@
+{
+  "deployment_root": "../..",
+  "checkpoint": "runs/next_hw_20261208_qv/best.pt",
+  "arm": {
+    "side": "right",
+    "tcp_offset_m": null,
+    "workspace_min_m": null,
+    "workspace_max_m": null,
+    "admittance_m_per_ns": null,
+    "max_yield_speed_m_s": null,
+    "max_yield_travel_m": null
+  },
+  "pick": {
+    "label": "bottle",
+    "grasp_offset": null,
+    "pregrasp_offset": null,
+    "approach_pitch_deg": 0.0,
+    "speed_m_s": null,
+    "lift_height_m": null,
+    "push_on_n": null,
+    "push_off_n": null,
+    "target_tol_m": null
+  },
+  "force_limits": {
+    "min_singular_m": null,
+    "max_unexplained_torque_nm": null,
+    "max_force_n": null
+  },
+  "umi": {
+    "state_dir": null,
+    "open_deg": null,
+    "grasp_deg": null
+  },
+  "camera": {"port": 8769}
+}

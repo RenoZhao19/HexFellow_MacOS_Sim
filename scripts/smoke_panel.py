@@ -26,6 +26,7 @@ PAGES = {
     'teleop': ('home', 'start', 'hold', 'resume', 'finish', 'cancel',
                'record-start', 'record-stop'),
     'compliance': ('monitor', 'start', 'resume', 'hold', 'finish', 'cancel'),
+    'grasp': ('confirm-target', 'plan', 'start-pickup', 'stop-pickup', 'supported'),
 }
 
 
@@ -96,7 +97,8 @@ def check_scenario(browser, expect, name, settings, output):
                     if response is None or response.status != 200:
                         raise AssertionError(f'{section} did not load successfully')
                     page.wait_for_function('window.panel && panel.online && panel.state !== null')
-                    expect(page.get_by_role('heading', name=section.title(), exact=True)).to_be_visible()
+                    heading = 'Grasp Object' if section == 'grasp' else section.title()
+                    expect(page.get_by_role('heading', name=heading, exact=True)).to_be_visible()
                     expect(page.locator('#panel-link')).to_have_text('Not connected')
                     expect(page.locator('#panel-stop')).to_be_disabled()
                     notice = page.locator('#panel-setup')

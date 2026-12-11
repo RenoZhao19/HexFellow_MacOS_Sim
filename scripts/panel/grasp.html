@@ -1,0 +1,421 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>HexFellow · Grasp Object</title>
+<style>
+  #grasp-layout{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;align-items:start}
+  @media(max-width:820px){#grasp-layout{grid-template-columns:minmax(0,1fr)}}
+  #grasp-layout .card{min-width:0}
+  #camera-header{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;margin-bottom:12px}
+  #camera-header h2{margin:0}
+  #camera-view{aspect-ratio:16/9;position:relative;display:grid;place-items:center;background:var(--bg);border-radius:8px;overflow:hidden}
+  #live-frame{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+  #camera-state{margin:10px;position:relative;text-align:center}
+  #live-frame:not([hidden])+#camera-state{position:absolute;top:0;left:0;background:var(--bg);color:var(--ink);border-radius:4px;padding:1px 8px;font-size:13px}
+  #object-label{width:14em;max-width:70vw}
+  #annotated{display:block;max-width:100%;max-height:360px;object-fit:contain;border-radius:8px}
+  #detection-figure{margin:12px 0}
+  #detection-figure figcaption{margin:5px 0}
+  #plots{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,155px),1fr));gap:8px}
+  #plots figure{margin:8px 0}
+  #plots canvas{display:block;width:100%;height:auto;background:var(--bg);border-radius:6px}
+  #checks{margin:12px 0;padding:10px 14px;border:1px solid var(--line);border-radius:8px}
+  #checks label{display:flex;align-items:baseline;padding:4px 0}
+  #checks legend{padding:0 4px}
+  #grasp-layout input[type=checkbox]{accent-color:var(--accent)}
+  #grasp-layout [hidden]{display:none}
+</style>
+<body>__SHELL__
+<main class="panel"><h1>Grasp Object</h1>
+<div class="row"><span id="grasp-phase" class="chip">Connecting</span><span id="grasp-status" role="status" aria-live="polite"></span></div>
+<div id="grasp-error" class="alert" role="alert"></div>
+<div id="grasp-layout">
+  <section class="card" aria-labelledby="camera-title">
+    <div id="camera-header"><h2 id="camera-title">Live camera</h2>
+      <div class="row">
+        <label><input id="live-yolo" type="checkbox" aria-controls="camera-view" checked> Live YOLO boxes</label>
+        <button id="camera-toggle" type="button" aria-controls="camera-view" disabled>Start camera</button>
+      </div></div>
+    <div id="camera-view"><img id="live-frame" alt="Current left camera view" hidden>
+      <p id="camera-state" role="status">Connecting…</p></div>
+  </section>
+  <section class="card" aria-labelledby="target-title"><h2 id="target-title">Target</h2>
+    <form id="target-form" class="row">
+      <label>Object <input id="object-label" value="bottle" maxlength="100" autocomplete="off" required></label>
+      <button id="detect" type="submit" disabled>Detect with YOLO</button>
+    </form>
+    <p id="image-empty" class="quiet">Detect an object to see the YOLO snapshot.</p>
+    <figure id="detection-figure" hidden><img id="annotated" alt="Camera frame with the detected object outlined">
+      <figcaption id="image-caption" class="quiet"></figcaption></figure>
+    <div class="wide"><table aria-label="Target measurement"><thead>
+      <tr><th>Lens distance (m)</th><th>Optical depth (m)</th><th>Base X (m)</th><th>Base Y (m)</th><th>Base Z (m)</th></tr>
+      </thead><tbody><tr><td id="lens-range">—</td><td id="depth">—</td><td id="target-x">—</td><td id="target-y">—</td><td id="target-z">—</td></tr></tbody></table></div>
+    <p id="depth-note" class="quiet" hidden></p>
+    <div class="row"><button id="confirm-target" disabled>Confirm target</button></div>
+  </section>
+  <section class="card" aria-labelledby="path-title"><h2 id="path-title">Trajectory</h2>
+    <div class="row"><button id="plan" disabled>Plan trajectory</button>
+      <button id="find-setup" hidden>Find reachable setup</button></div>
+    <p id="setup-result" role="status" hidden></p>
+    <p id="plan-empty" class="quiet">Confirm the detection and plan to see the arm waypoints.</p>
+    <div id="waypoint-preview" hidden>
+      <p id="model-result" role="status" hidden></p>
+      <div id="plots">
+        <figure><figcaption class="quiet">Top view · X / Y</figcaption><canvas width="300" height="170" id="plot-xy" aria-label="Top view of the numbered waypoints"></canvas></figure>
+        <figure><figcaption class="quiet">Side view · X / Z</figcaption><canvas width="300" height="170" id="plot-xz" aria-label="Side view of the numbered waypoints"></canvas></figure>
+      </div>
+      <div class="wide"><table aria-label="Planned waypoints in the robot base frame"><thead><tr>
+        <th>Waypoint</th><th>X (m)</th><th>Y (m)</th><th>Z (m)</th>
+      </tr></thead><tbody id="waypoints"></tbody></table></div>
+    </div>
+    <div class="row"><label><input type="checkbox" id="compliance" disabled> Enable compliance</label></div>
+    <p id="compliance-detail" class="quiet"></p>
+  </section>
+  <section class="card" aria-labelledby="execute-title"><h2 id="execute-title">Physical pickup</h2>
+    <fieldset id="checks" disabled><legend>Before starting</legend>
+      <label><input type="checkbox" name="zero_checked"> Arm zero and calibration checked</label>
+      <label><input type="checkbox" name="workspace_clear"> Arm workspace and path clear</label>
+      <label><input type="checkbox" name="estop_ready"> Physical E-stop within reach</label>
+      <label><input type="checkbox" name="jaws_empty"> Gripper jaws empty</label>
+      <label><input type="checkbox" name="base_parked"> Base parked at the table</label>
+    </fieldset>
+    <div class="row"><button id="start-pickup" aria-describedby="start-note" class="go" disabled>Start pickup</button>
+      <button id="stop-pickup" class="stop" disabled>Stop pickup</button></div>
+    <p id="start-note" class="quiet" hidden></p>
+    <p id="support-note" class="quiet" hidden>Support the object by hand or on a surface before authorizing release.</p>
+    <button id="supported" disabled>Object supported</button>
+  </section>
+</div></main>
+<script>
+(() => {
+  const {$} = panel;
+  const headers = {'Content-Type':'application/json', 'X-NEXT-Token':window.PANEL_TOKEN};
+  const checks = [...$('checks').querySelectorAll('input')];
+  const locked = new Set(['detecting','planning','running','holding']);
+  const working = {detect:'Detecting the target…', confirm:'Confirming the target…', plan:'Planning the trajectory…', 'find-setup':'Checking parked lift heights and wrist angles…',
+    configure:'Updating compliance…', start:'Starting the physical pickup…', supported:'Confirming object support…'};
+  let status = null, pending = '', stopping = false, online = false;
+  let epoch = 0, actionError = '', pollError = '', previewKey = '', acceptedImage = '';
+  let labelEdited = false;
+  let frameTimer = 0, frameRequest = null, frameURL = '';
+  let frameLabel = '';
+
+  function cameraState(text) {
+    if ($('camera-state').textContent !== text) $('camera-state').textContent = text;
+  }
+  function clearFrame() {
+    if (!frameURL) return;
+    $('live-frame').hidden = true;
+    $('live-frame').removeAttribute('src');
+    URL.revokeObjectURL(frameURL);
+    frameURL = '';
+  }
+  function pauseFrames() {
+    clearTimeout(frameTimer);
+    frameTimer = 0;
+    if (frameRequest) frameRequest.abort();
+    frameRequest = null;
+    clearFrame();
+  }
+  function syncCamera() {
+    const enabled = !!(status?.camera_enabled || status?.camera_starting);
+    const reachable = online && panel.online !== false;
+    const label = $('live-yolo').checked ? $('object-label').value.trim() : '';
+    const labelChanged = label !== frameLabel;
+    if (labelChanged) {
+      pauseFrames();
+      frameLabel = label;
+    }
+    $('camera-toggle').textContent = enabled ? 'Stop camera' : 'Start camera';
+    $('camera-toggle').disabled = !reachable || !!pending || stopping;
+    let standby = '';
+    if (!reachable) standby = status ? 'Panel disconnected' : 'Connecting…';
+    else if (pending === 'camera-stop') standby = 'Stopping camera…';
+    else if (pending === 'camera-start' || status?.camera_starting) standby = 'Starting camera…';
+    else if (!enabled) standby = status?.camera_error || 'Camera off';
+    else if (document.hidden) standby = 'Live view paused';
+    else if (pending === 'detect' || status.phase === 'detecting') standby = 'Preview paused for target detection';
+    else if (pending === 'plan' || status.phase === 'planning') standby = 'Preview paused for trajectory planning';
+    else if (pending === 'start' || pending === 'supported' || stopping || ['running','holding'].includes(status.phase)) standby = 'Preview paused during pickup';
+    if (standby) {
+      pauseFrames();
+      cameraState(standby);
+    } else if (!frameRequest && !frameTimer) {
+      cameraState(status?.camera_error || 'Waiting for a frame…');
+      frameTimer = setTimeout(fetchFrame, labelChanged ? 250 : 0);
+    }
+  }
+  async function fetchFrame() {
+    frameTimer = 0;
+    const label = frameLabel;
+    const path = '/api/grasp/frame' + (label ? '?'+new URLSearchParams({label}) : '');
+    const request = new AbortController();
+    frameRequest = request;
+    const timeout = setTimeout(() => request.abort(), 1800);
+    let candidateURL = '', delay = label ? 350 : 180;
+    try {
+      const response = await fetch(path, {headers,cache:'no-store',signal:request.signal});
+      if (response.status === 204) {
+        if (frameRequest === request) {
+          clearFrame();
+          cameraState(status?.camera_error || 'Waiting for a fresh frame…');
+        }
+        delay = 350;
+        return;
+      }
+      if (!response.ok) {
+        const info = await response.json().catch(() => ({}));
+        throw Error(info.error || 'Camera unavailable (HTTP '+response.status+')');
+      }
+      const blob = await response.blob();
+      if (blob.type !== 'image/jpeg' || !blob.size) throw Error('Invalid camera frame');
+      candidateURL = URL.createObjectURL(blob);
+      const image = new Image();
+      image.src = candidateURL;
+      await image.decode();
+      if (request.signal.aborted) throw Error('Camera frame timed out');
+      if (frameRequest !== request) return;
+      const previousURL = frameURL;
+      frameURL = candidateURL;
+      candidateURL = '';
+      $('live-frame').src = frameURL;
+      $('live-frame').hidden = false;
+      if (previousURL) URL.revokeObjectURL(previousURL);
+      cameraState(label ? 'Live YOLO · '+label : 'Live · left camera');
+    } catch (error) {
+      if (frameRequest === request) {
+        clearFrame();
+        cameraState(request.signal.aborted ? 'Camera frame timed out' : error.message);
+      }
+      delay = 750;
+    } finally {
+      if (candidateURL) URL.revokeObjectURL(candidateURL);
+      clearTimeout(timeout);
+      if (frameRequest === request) {
+        frameRequest = null;
+        frameTimer = setTimeout(fetchFrame, delay);
+      }
+    }
+  }
+  document.addEventListener('visibilitychange', syncCamera);
+  window.addEventListener('pagehide', pauseFrames);
+  window.addEventListener('pageshow', syncCamera);
+
+  const xyz = value => Array.isArray(value) && value.length === 3 && value.every(Number.isFinite);
+  const metric = value => Number.isFinite(value) ? value.toFixed(3) : '—';
+  const clearChecks = () => checks.forEach(box => { box.checked = false; });
+  function renderControls() {
+    syncCamera();
+    const phase = status?.phase || '';
+    const otherOwner = panel.state?.activity && panel.state.activity !== 'grasp';
+    const editable = online && !pending && !stopping && !locked.has(phase) && !otherOwner;
+    const label = $('object-label').value.trim();
+    const sameLabel = label === (status?.label || status?.observation?.label);
+    $('object-label').disabled = !editable;
+    $('detect').disabled = !editable || !label;
+    $('confirm-target').textContent = status?.plan_mode === 'urdf_preview' ? 'Confirm and plan' : 'Confirm target';
+    $('confirm-target').disabled = !editable || !sameLabel || !status?.can_confirm;
+    $('plan').disabled = !editable || !sameLabel || !status?.can_plan;
+    $('compliance').disabled = !editable;
+    const canFindSetup = ['unreachable','previewed'].includes(phase) && status.plan?.verification?.passed === false;
+    $('find-setup').hidden = !canFindSetup;
+    $('find-setup').disabled = !editable || !sameLabel || !canFindSetup;
+    const ready = editable && sameLabel && status?.can_start;
+    $('checks').disabled = !ready;
+    $('start-pickup').disabled = !ready || !checks.every(box => box.checked);
+    const nominalPreview = status?.plan_mode === 'urdf_preview';
+    $('start-note').hidden = !nominalPreview;
+    $('start-note').textContent = nominalPreview
+      ? 'Factory stereo gives a model preview. For physical pickup, load the measured camera-to-base calibration and the pickup site settings for the mounted arm and gripper, then detect the object again.'
+      : '';
+    $('stop-pickup').disabled = stopping || !(phase === 'running' || phase === 'holding' || pending === 'start');
+    $('supported').disabled = !online || !!pending || stopping || !status?.can_support;
+    $('support-note').hidden = !status?.can_support;
+    const stateText = typeof status?.state === 'string' ? status.state : '';
+    $('grasp-status').textContent = stopping ? 'Stopping pickup…' : working[pending] || [stateText, status?.message].filter(Boolean).join(' · ');
+    $('grasp-error').textContent = [actionError, pollError, status?.error].filter(Boolean).join(' · ');
+  }
+
+  function drawPath(canvas, points, vertical, trace) {
+    const g = canvas.getContext('2d'), w = canvas.width, h = canvas.height, pad = 24;
+    const coords = [...points.map(p => p.xyz), ...trace];
+    const xs = coords.map(p => p[0]), ys = coords.map(p => p[vertical]);
+    const x0 = Math.min(...xs), x1 = Math.max(...xs), y0 = Math.min(...ys), y1 = Math.max(...ys);
+    const scale = Math.min((w-2*pad)/Math.max(.001,x1-x0), (h-2*pad)/Math.max(.001,y1-y0));
+    const map = (x,y) => [w/2+(x-(x0+x1)/2)*scale, h/2-(y-(y0+y1)/2)*scale];
+    const pixels = points.map(p => map(p.xyz[0],p.xyz[vertical]));
+    g.clearRect(0,0,w,h);
+    g.lineWidth = 2; g.strokeStyle = '#69adff'; g.beginPath();
+    pixels.forEach(([x,y],i) => i ? g.lineTo(x,y) : g.moveTo(x,y)); g.stroke();
+    if (trace.length) {
+      g.strokeStyle = '#f7b45f'; g.beginPath();
+      trace.forEach((p,i) => { const [x,y] = map(p[0],p[vertical]); i ? g.lineTo(x,y) : g.moveTo(x,y); });
+      g.stroke();
+      const end = trace[trace.length-1], [x,y] = map(end[0],end[vertical]);
+      g.fillStyle = '#f7b45f'; g.fillRect(x-3,y-3,6,6);
+    }
+    const groups = [];
+    pixels.forEach(([x,y],i) => {
+      let group = groups.find(p => Math.hypot(p.x-x,p.y-y)<8);
+      if (!group) { group = {x,y,numbers:[]}; groups.push(group); }
+      group.numbers.push(i+1);
+    });
+    g.font = '14px system-ui'; g.fillStyle = '#e4edf9';
+    for (const {x,y,numbers} of groups) {
+      g.beginPath(); g.arc(x,y,4,0,2*Math.PI); g.fill();
+      const text = numbers.join(','); g.fillText(text,Math.min(x+6,w-g.measureText(text).width-4),y-7);
+    }
+  }
+
+  function render(data) {
+    if (!data || typeof data.phase !== 'string') throw Error('Invalid pickup status');
+    if (data.phase !== status?.phase && ['running','holding','error','done','stopped'].includes(data.phase)) clearChecks();
+    status = data;
+    if (!labelEdited && data.label) $('object-label').value = data.label;
+    $('grasp-phase').textContent = data.phase.charAt(0).toUpperCase()+data.phase.slice(1);
+    const observation = data.observation || {};
+    const image = typeof data.preview_image === 'string' && /^data:image\/(?:png|jpeg|webp);base64,/i.test(data.preview_image) ? data.preview_image : '';
+    if (image !== acceptedImage) {
+      acceptedImage = image;
+      if (image) $('annotated').src = image;
+      else $('annotated').removeAttribute('src');
+    }
+    $('detection-figure').hidden = !image; $('image-empty').hidden = !!image;
+    const confidence = Number.isFinite(observation.confidence) ? Math.round(observation.confidence*100)+'% confidence' : '';
+    const matches = observation.match_count > 1 ? observation.match_count+' matches' : '';
+    $('image-caption').textContent = ['YOLO snapshot', matches, observation.label, confidence].filter(Boolean).join(' · ');
+    $('lens-range').textContent = metric(observation.range_m);
+    $('depth').textContent = metric(observation.depth_m);
+    const nominal = data.plan?.kind === 'urdf_preview';
+    const modeledTarget = nominal ? data.plan.target_base_xyz_m : observation.nominal_base_xyz_m;
+    const target = xyz(observation.position) ? observation.position : modeledTarget;
+    ['target-x','target-y','target-z'].forEach((id,i) => { $(id).textContent = metric(target?.[i]); });
+    $('depth-note').hidden = !data.observation || xyz(observation.position);
+    $('depth-note').textContent = xyz(modeledTarget)
+      ? 'Base XYZ uses the 40° URDF camera mount and the lift encoder.'
+      : (xyz(observation.raw_left_xyz_m)
+        ? (observation.nominal_position_error || 'Stereo point captured. Base XYZ needs a stationary lift reading.')
+        : 'Detect again with a clear stereo view of the object to get its surface point.');
+    const points = (data.plan?.waypoints || []).filter(p => xyz(p.xyz));
+    const trace = (data.plan?.model_trace_m || []).filter(xyz);
+    const search = data.plan?.setup_search;
+    const option = search?.candidate;
+    $('setup-result').hidden = !search;
+    if (search) {
+      const tool = data.plan.selected_tool || 'configured pinch point';
+      $('setup-result').textContent = option
+        ? 'Reachable in the model at a parked lift height of '+(option.lift_m*100).toFixed(1)+
+          ' cm and a wrist pitch of '+option.approach_pitch_deg.toFixed(0)+'° about base +Y, using the '+tool+
+          '. All three waypoints passed. Check the lift travel, tool and table clearance. Verify camera calibration and detect again at the chosen height.'
+        : 'None of the checked parked lift heights and wrist angles reached all three waypoints.';
+      if (search.raised_target) {
+        $('setup-result').textContent += ' With the current lift height and the same wrist pitch, raising the bottle '+
+          (100*search.raised_target.raise_m).toFixed(1)+' cm at the same X/Y also passed the kinematic check. Use a stable support and detect again.';
+      }
+    }
+    const check = data.plan?.verification;
+    $('model-result').hidden = !check;
+    if (check) {
+      const stage = check.stopped_at || 'the start';
+      let outcome = 'Model reached the requested waypoints.';
+      if (!check.passed) {
+        outcome = Number.isFinite(check.distance_to_failed_waypoint_m)
+          ? 'Model stopped '+(100*check.distance_to_failed_waypoint_m).toFixed(1)+' cm from '+stage+'.'
+          : 'Model stopped at '+stage+'.';
+        const bound = data.plan.reach_bound;
+        const required = bound?.required_shoulder_to_wrist_by_goal_m?.grasp;
+        const limit = bound?.max_shoulder_to_wrist_m;
+        if (Number.isFinite(required) && Number.isFinite(limit) && required > limit) {
+          outcome += ' At the planned wrist angle, the grasp needs at least '+(100*(required-limit)).toFixed(1)+
+            ' cm more reach from the '+data.plan.side+' arm.';
+        }
+      }
+      $('model-result').textContent = outcome+' Blue shows the requested path. Orange shows the modeled tool path.';
+    }
+    const key = JSON.stringify([points, trace]);
+    if (key !== previewKey) {
+      previewKey = key; clearChecks(); $('waypoints').replaceChildren();
+      points.forEach((p,i) => {
+        const row = $('waypoints').insertRow();
+        for (const v of [(i+1)+'. '+p.name,...p.xyz.map(metric)]) row.insertCell().textContent = v;
+      });
+      if (points.length) { drawPath($('plot-xy'),points,1,trace); drawPath($('plot-xz'),points,2,trace); }
+    }
+    $('plan-empty').hidden = points.length > 0; $('waypoint-preview').hidden = !points.length;
+    $('compliance').checked = data.compliance === true;
+    $('compliance-detail').textContent = data.compliance ? 'Yield to a push during approach, return to the paused point, then resume.' : 'Stop the pickup if contact is detected during approach.';
+    renderControls();
+  }
+
+  async function request(path, options) {
+    const res = await fetch('/api/grasp/'+path,{headers,cache:'no-store',...options});
+    let data;
+    try { data = await res.json(); } catch { throw Error('Pickup service returned HTTP '+res.status); }
+    if (!res.ok) throw Error(data.error || data.message || 'Pickup request failed (HTTP '+res.status+')');
+    return data;
+  }
+  async function refresh() {
+    const generation = epoch;
+    try {
+      const data = await request('status',{signal:AbortSignal.timeout(4000)});
+      if (generation !== epoch) return;
+      online = true; pollError = ''; render(data);
+    } catch (e) {
+      if (generation !== epoch) return;
+      online = false; pollError = 'Pickup status unavailable. '+e.message; clearChecks(); renderControls();
+    }
+  }
+  async function act(name, payload={}) {
+    const isStop = name === 'stop';
+    if (isStop ? stopping : (pending || stopping)) return;
+    if (isStop) stopping = true; else pending = name;
+    const generation = ++epoch;
+    actionError = ''; renderControls();
+    try {
+      const data = await request(name,{method:'POST',body:JSON.stringify(payload)});
+      if (generation === epoch && data?.phase) render(data);
+    } catch (e) {
+      if (generation === epoch) actionError = e.message;
+    } finally {
+      if (isStop) stopping = false; else pending = '';
+      if (generation === epoch) await refresh();
+      renderControls();
+    }
+  }
+
+  $('object-label').oninput = () => { labelEdited = true; clearChecks(); renderControls(); };
+  $('live-yolo').onchange = syncCamera;
+  $('camera-toggle').onclick = () => act(status?.camera_enabled || status?.camera_starting ? 'camera-stop' : 'camera-start');
+  $('target-form').onsubmit = e => {
+    e.preventDefault();
+    if ($('detect').disabled) return;
+    labelEdited = false; clearChecks(); act('detect',{label:$('object-label').value.trim()});
+  };
+  $('confirm-target').onclick = () => {
+    const payload = status?.plan_mode === 'urdf_preview'
+      ? {plan_preview:true,capture_monotonic_s:status.observation.capture_monotonic_s} : {};
+    act('confirm', payload);
+  };
+  $('plan').onclick = () => { clearChecks(); act('plan'); };
+  $('find-setup').onclick = () => {
+    clearChecks();
+    act('find-setup', {plan_stamp:status.plan.encoder_monotonic_s ?? status.plan.measured_at});
+  };
+  $('compliance').onchange = () => {
+    const compliance = $('compliance').checked;
+    $('compliance').checked = status.compliance;
+    clearChecks(); act('configure',{compliance});
+  };
+  checks.forEach(box => { box.onchange = renderControls; });
+  $('start-pickup').onclick = () => {
+    const preflight = Object.fromEntries(checks.map(box => [box.name,box.checked]));
+    clearChecks(); act('start',preflight);
+  };
+  $('stop-pickup').onclick = () => act('stop');
+  $('supported').onclick = () => act('supported');
+  panel.onUpdate(renderControls);
+  async function poll() {
+    if (!pending && !stopping) await refresh();
+    setTimeout(poll, status?.phase === 'running' || status?.phase === 'holding' ? 300 : 900);
+  }
+  poll();
+})();
+</script></body></html>

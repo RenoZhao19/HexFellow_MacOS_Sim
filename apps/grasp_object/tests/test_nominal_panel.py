@@ -1,0 +1,67 @@
+from dataclasses import asdict
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+import unittest
+from unittest.mock import patch
+
+from hexfellow_demo.nominal_panel import build_panel_preview, nominal_snapshot_position, preview_settings
+
+
+class FrozenPreviewTests(unittest.TestCase):
+    def test_saved_point_is_preserved_and_legacy_snapshot_cannot_plan(self):
+        stop = Event()
+        with patch("hexfellow_demo.nominal_panel._stationary_snapshot") as encoders:
+            with self.assertRaisesRegex(ValueError, "Detect again"):
+                build_panel_preview(Path("."), dict(label="bottle", range_m=.8, depth_m=.75), stop)
+            encoders.assert_not_called()
+            obs = dict(label="bottle", raw_left_xyz_m=[.15,.28,.71],
+                       pixel_rectified_uv=[733,420], capture_monotonic_s=1.)
+            with TemporaryDirectory() as tmp, patch("hexfellow_demo.nominal_preview.build_preview", return_value={}) as solve:
+                root = Path(tmp)
+                (root/"configs/local").mkdir(parents=True)
+                (root/"configs/local/panel.json").write_text("{}")
+                encoders.return_value = list(range(14)), .42, 2.
+                plan = build_panel_preview(root, obs, stop)
+                inputs = solve.call_args.kwargs
+                self.assertEqual(inputs["raw_left_xyz_m"], obs["raw_left_xyz_m"])
+                self.assertEqual(inputs["config"].speed_m_s, .025)
+                self.assertEqual(inputs["left_q_rad"] + inputs["right_q_rad"], list(range(14)))
+                self.assertEqual(plan["start_q_rad"], list(range(14)))
+                self.assertEqual(plan["pick_config"], asdict(inputs["config"]))
+                self.assertIsNone(inputs["tcp_offset_m"])
+                self.assertEqual(plan["target_snapshot"]["pixel_rectified_uv"], obs["pixel_rectified_uv"])
+                self.assertEqual(plan["target_snapshot"]["camera_request_monotonic_s"], 1.)
+                self.assertEqual(plan["encoder_monotonic_s"], 2.)
+                with self.assertRaisesRegex(ValueError, "Lift height changed"):
+                    build_panel_preview(root, dict(obs, nominal_lift_m=.1), stop)
+                self.assertEqual(solve.call_count, 1)
+                stop.set()
+                with self.assertRaisesRegex(RuntimeError, "cancelled"):
+                    build_panel_preview(root, obs, stop)
+                self.assertEqual(encoders.call_count, 2)
+
+    def test_partial_site_supplies_installed_tool_and_matching_class_settings(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "site.json"
+            path.write_text(json.dumps({"arm":{"side":"left", "tcp_offset_m":[.02,.01,-.04]},
+                                         "pick":{"label":"bottle", "grasp_offset":[0,.015,.01],
+                                                 "approach_pitch_deg":-35,"speed_m_s":None}}))
+            config, side, offset, workspace = preview_settings(path, "bottle")
+            self.assertEqual(side, "left")
+            self.assertEqual(offset, (.02,.01,-.04))
+            self.assertEqual(config.grasp_offset, [0,.015,.01])
+            self.assertEqual(config.approach_pitch_deg, -35)
+            self.assertIsNone(workspace)
+            self.assertEqual(preview_settings(path, "cup")[0].approach_pitch_deg, 0)
+
+    def test_detection_base_xyz_uses_only_bracketing_stationary_mount_samples(self):
+        import numpy as np
+        pose = np.array([[0,0,1,.1],[-1,0,0,.05],[0,-1,0,1.4],[0,0,0,1.]])
+        obs = dict(raw_left_xyz_m=[.2,.3,.8], capture_monotonic_s=2.)
+        before, after = (1.9,.42,pose), (2.1,.42,pose)
+        np.testing.assert_allclose(nominal_snapshot_position(obs,before,after), [.9,-.15,1.1])
+        for end in ((1.99,.42,pose),(2.1,.44,pose)):
+            with self.assertRaisesRegex(ValueError, "bracket"):
+                nominal_snapshot_position(obs,before,end)

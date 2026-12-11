@@ -1,0 +1,1 @@
+"""HexFellow compliant pickup demo."""

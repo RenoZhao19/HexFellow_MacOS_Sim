@@ -78,6 +78,23 @@ def test_feedback_hook_gets_mapped_states_and_previous_reference_once_per_tick(m
     rig.assert_released()
 
 
+def test_failed_plan_start_validation_never_acquires_an_arm(monkeypatch):
+    rig = Rig(monkeypatch)
+    source = ObservingSource(rig)
+
+    def changed(states, mapping):
+        assert set(states) == {"left", "right"}
+        raise RuntimeError("planned start changed")
+
+    source.validate_start_pose = changed
+    result = run_observer(rig, source)
+    assert not result["completed"]
+    assert "planned start changed" in result["failure"]
+    assert not source.starts
+    assert not rig.commands
+    assert all(state["started"] == 0 for state in rig.state.values())
+
+
 def test_hook_mutations_cannot_change_feedback_reference_or_session_bounds(monkeypatch):
     rig = Rig(monkeypatch)
     rig.events = [(.05, 'resume'), (.5, 'finish')]

@@ -55,6 +55,8 @@ back to the leader; it requires both arms, a compatible model and the
 [leader feedback checks](docs/LEADER_FORCE_FEEDBACK.md#commissioning-order).
 Keep it off for initial teleop checks. This is separate from follower compliance.
 
+The **Grasp Object** tab uses the pickup app in [apps/grasp_object](apps/grasp_object/README.md). Click **Start camera** for the live ZED view or **Detect with YOLO** for a labeled snapshot. Follow the [hardware guide](apps/grasp_object/HARDWARE.md) for depth calibration and physical pickup.
+
 The **Trajectory** page needs a completed local preview only when selecting and
 recording scripted trajectories. Missing files are shown in the panel; they do
 not block the Connection page.

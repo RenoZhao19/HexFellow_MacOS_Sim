@@ -220,6 +220,9 @@ def stream(arms, mapping, source, config, command_type, *, clock=time.monotonic,
             if not state['row']['calibrated'] or state['row']['session_holder']:
                 raise HardwareSafetyError(f'{side}: streaming requires calibrated API status and no other owner; '
                                           'automatic calibration is blocked')
+        validate_start = getattr(source, 'validate_start_pose', None)
+        if validate_start is not None:
+            validate_start(copy.deepcopy(before), mapping)
         for arm in arms:
             if cancelled():
                 raise HardwareSafetyError('POSITION stream cancelled by operator')

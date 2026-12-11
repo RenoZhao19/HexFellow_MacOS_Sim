@@ -9,8 +9,10 @@ run in processes of their own, which stop the robot when this one goes away.
 from collections import deque
 from contextlib import suppress
 from datetime import datetime
+import errno
 import hashlib
 import html
+from http.client import HTTPConnection, HTTPException
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
@@ -25,7 +27,7 @@ import subprocess
 import sys
 import threading
 import time
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 import numpy as np
 
@@ -41,7 +43,7 @@ SERVICE = '_hexfellow._tcp'
 # Live control (a limp arm or a following robot) needs an open panel page.
 OPERATOR_TIMEOUT_S = 3.
 ACTIVITIES = {'connection': 'Connection check', 'zero': 'Arm check', 'trajectory': 'Trajectory', 'home': 'Return to zero',
-              'teleop': 'Teleop', 'compliance': 'Compliance', 'export': 'Export'}
+              'teleop': 'Teleop', 'compliance': 'Compliance', 'export': 'Export', 'grasp': 'Grasp Object'}
 
 
 def load_settings(path=None):
@@ -975,6 +977,21 @@ class Panel:
         self.galleries = Galleries(args)
         self.compliance = Compliance(args, self.present, self.connection.settings, self.remember)
         self.teleop = Teleop(args, self.present, self.takes, self.compliance.checkpoints, self.remember)
+        self.grasp = None
+        self.grasp_error = 'Grasp Object is disabled in the local panel settings.'
+        project = self.connection.settings.get('grasp_project', 'apps/grasp_object')
+        if project:
+            try:
+                root = (ROOT / Path(project).expanduser()).resolve(strict=True)
+                if not (root/'hexfellow_demo/panel_grasp.py').is_file():
+                    raise ValueError(f'Grasp Object application is missing from {root}')
+                if str(root) not in sys.path:
+                    sys.path.insert(0, str(root))
+                from hexfellow_demo.panel_grasp import GraspPanel
+                self.grasp = GraspPanel(root, self.connection.settings, self.present)
+            except (ImportError, ValueError, OSError) as error:
+                self.grasp_error = str(error)
+
 
     def remember(self, **values):
         self.connection.settings.update(values)
@@ -1013,6 +1030,8 @@ class Panel:
             return 'trajectory'
         if self.home.worker and self.home.worker.is_alive():
             return 'home'
+        if self.grasp and self.grasp.busy():
+            return 'grasp'
         if self.takes.busy():
             return 'export'
         return next((name for name in ('connection', 'zero', 'teleop', 'compliance')
@@ -1050,8 +1069,31 @@ class Panel:
                     self.require_connection('lift')
             self.recorder.submit(action, index, confirmed)
 
+    def grasp_status(self):
+        if self.grasp:
+            return self.grasp.status()
+        return dict(phase='error', message=self.grasp_error, error=self.grasp_error,
+                    compliance=True, can_start=False, can_confirm=False, can_plan=False, can_support=False)
+
+    def grasp_action(self, action, body):
+        if not self.grasp:
+            raise ValueError(self.grasp_error)
+        with self.lock:
+            if action not in ('stop', 'supported', 'camera-start', 'camera-stop'):
+                self.require_idle()
+            urls = self.connection.urls.copy()
+            if action in ('plan', 'start') or (action == 'confirm' and body.get('plan_preview') is True):
+                self.require_mapping()
+                # A nominal preview reads the reviewed rig's encoders without taking ownership.
+                # The commissioned trajectory and physical start use the operator-confirmed endpoints.
+                if action == 'start' or self.grasp.status().get('plan_mode') != 'urdf_preview':
+                    urls = self.require_connection('lift').copy()
+            self.grasp.submit(action, body, urls)
+
     def stop(self):
         """Stop whatever is running. Never refused."""
+        if self.grasp:
+            self.grasp.stop()
         for part in (self.teleop, self.compliance):
             if part.busy():
                 part.child.send('finish')
@@ -1119,6 +1161,8 @@ class Panel:
 
     def close(self):
         self.stop()
+        if self.grasp:
+            self.grasp.close()
         for part in (self.zero, self.teleop, self.compliance):
             if part.busy():
                 part.child.hang_up()
@@ -1128,6 +1172,36 @@ class Panel:
         for part, name in ((self.zero, 'Arm check'), (self.teleop, 'Teleop'), (self.compliance, 'Compliance')):
             if part.busy() and not part.child.ended.wait(10.):
                 print(f'{name} process {part.child.process.pid} is still confirming the brake. Check the arms; E-stop if needed.', flush=True)
+
+
+def live_frame_label(query):
+    if not query:
+        return None
+    fields = parse_qsl(query, keep_blank_values=True, strict_parsing=True, max_num_fields=1)
+    if len(fields) != 1 or fields[0][0] != 'label':
+        raise ValueError('Expected one object label')
+    label = fields[0][1].strip()
+    if not 0 < len(label) <= 100 or not label.isprintable():
+        raise ValueError('Enter a valid object label')
+    return label
+
+
+def running_panel_url(port):
+    """Identify an existing panel by its public navigation, without claiming operator presence."""
+    connection = HTTPConnection('127.0.0.1', port, timeout=1.)
+    try:
+        connection.request('GET', '/connection')
+        response = connection.getresponse()
+        if response.status == 200:
+            header = response.read(2048)
+            if '<title>HexFellow · Connection</title>'.encode() in header:
+                page = 'grasp' if b'href="/grasp"' in header else 'connection'
+                return f'http://127.0.0.1:{port}/{page}'
+    except (OSError, HTTPException):
+        pass
+    finally:
+        connection.close()
+    return None
 
 
 def serve(args, gallery, sample, load):
@@ -1206,7 +1280,10 @@ def serve(args, gallery, sample, load):
         pages['/'] = trajectory
     else:
         pages.update({'/': lambda: page('connection'), '/connection': lambda: page('connection'),
-                      '/teleop': lambda: page('teleop'), '/compliance': lambda: page('compliance')})
+                      '/teleop': lambda: page('teleop'), '/compliance': lambda: page('compliance'),
+                      '/grasp': lambda: page('grasp')})
+
+    closing = False
 
     class Handler(SimpleHTTPRequestHandler):
         def translate_path(self, path):
@@ -1223,7 +1300,8 @@ def serve(args, gallery, sample, load):
         def send_data(self, data, mime, status=200):
             self.send_response(status)
             self.send_header('Content-Type', mime)
-            self.send_header('Content-Length', str(len(data)))
+            if status != 204:
+                self.send_header('Content-Length', str(len(data)))
             self.send_header('Cache-Control', 'no-store')
             self.end_headers()
             self.wfile.write(data)
@@ -1244,6 +1322,25 @@ def serve(args, gallery, sample, load):
                 if self.headers.get('X-NEXT-Token') == token:
                     panel.seen = time.monotonic()
                 self.send_json(panel.status())
+            elif path in ('/api/grasp/status', '/api/grasp/frame') and panel:
+                if self.headers.get('X-NEXT-Token') != token:
+                    self.send_error(403)
+                    return
+                if path == '/api/grasp/status':
+                    self.send_json(panel.grasp_status())
+                elif panel.grasp is None:
+                    self.send_json({'error': panel.grasp_error}, 503)
+                else:
+                    with suppress(BrokenPipeError, ConnectionResetError):
+                        try:
+                            label = live_frame_label(urlsplit(self.path).query)
+                            image = panel.grasp.live_view.frame(label)
+                        except ValueError as error:
+                            self.send_json({'error': str(error)}, 400)
+                        except RuntimeError as error:
+                            self.send_json({'error': str(error)}, 503)
+                        else:
+                            self.send_data(image, 'image/jpeg', 200 if image else 204)
             elif path == '/api/recording' and panel:
                 self.send_json(panel.recorder.status())
             elif path in files:
@@ -1252,7 +1349,10 @@ def serve(args, gallery, sample, load):
                 self.send_error(404)
 
         def do_POST(self):
-            if (not self.guarded() or not panel or self.path not in ('/api/recording', '/api/panel')
+            grasp_action = self.path.removeprefix('/api/grasp/') if self.path.startswith('/api/grasp/') else ''
+            allowed = grasp_action in ('detect', 'confirm', 'plan', 'find-setup', 'configure', 'start', 'stop', 'supported',
+                                       'camera-start', 'camera-stop')
+            if (not self.guarded() or not panel or (self.path not in ('/api/recording', '/api/panel') and not allowed)
                     or self.headers.get('Origin') != 'http://'+address
                     or self.headers.get('X-NEXT-Token') != token):
                 self.send_error(403)
@@ -1262,6 +1362,14 @@ def serve(args, gallery, sample, load):
                 if not 0 < size <= 4096:
                     raise ValueError('Invalid request length')
                 body = json.loads(self.rfile.read(size))
+                if closing and grasp_action not in ('stop', 'supported'):
+                    raise ValueError('Panel is closing. Support the object before releasing the hand.')
+                if allowed:
+                    if not isinstance(body, dict):
+                        raise ValueError('Expected a JSON object')
+                    panel.grasp_action(grasp_action, body)
+                    self.send_json(panel.grasp_status(), 202)
+                    return
                 if self.path == '/api/panel':
                     panel.submit(body)
                 else:
@@ -1274,7 +1382,16 @@ def serve(args, gallery, sample, load):
     def interrupt(*_):
         raise KeyboardInterrupt
 
-    with ThreadingHTTPServer(('127.0.0.1', args.port), Handler) as server:
+    try:
+        server = ThreadingHTTPServer(('127.0.0.1', args.port), Handler)
+    except OSError as error:
+        if error.errno != errno.EADDRINUSE:
+            raise
+        if url := running_panel_url(args.port):
+            print(f'HexFellow panel is already running. Open {url}', flush=True)
+            return
+        raise SystemExit(f'Port {args.port} is occupied. Check the service listening there before starting the panel.') from None
+    with server:
         address = f'127.0.0.1:{server.server_port}'
         print(f'http://{address}/', flush=True)
         # A closed terminal stops the robot the same way as Ctrl-C.
@@ -1286,4 +1403,17 @@ def serve(args, gallery, sample, load):
             pass
         finally:
             if panel:
+                closing = True
+                if panel.grasp:
+                    panel.grasp.begin_shutdown()
+                    if panel.grasp.busy():
+                        print(f'Stopping grasp. If holding an object, support it and acknowledge at http://{address}/grasp', flush=True)
+                        server.timeout = .25
+                        # Continue accepting support acknowledgements after a stop.
+                        # The worker keeps ownership until the hand can be released.
+                        while panel.grasp.busy():
+                            try:
+                                server.handle_request()
+                            except KeyboardInterrupt:
+                                panel.grasp.stop()
                 panel.close()

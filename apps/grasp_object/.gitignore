@@ -1,0 +1,4 @@
+/.vision-venv/
+/.vision-cache/
+/models/*.pt
+/physical_site.local.json
