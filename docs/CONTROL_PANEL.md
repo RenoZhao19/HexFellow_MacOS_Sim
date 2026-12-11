@@ -215,6 +215,13 @@ as a terminal session. See [the hardware demo record](NEXT_HARDWARE_DEMOS.md) fo
 measured sessions and limitations. A successful setup or checkpoint check does not
 validate the estimator or controller on another laptop.
 
+CI checks calibration and gap handling with recorded-time tests, then runs the
+real spawned estimator as a timing probe. Its `ci-replay` artifacts retain the
+trace and host qualification result. A shared runner may miss the 100 Hz cadence
+and correctly remain unready; passing software tests does not certify that host
+for robot control. On each demo laptop, verify sustained fresh feedback and Ready
+in the monitor before commanding motion.
+
 ## Stopping
 
 One hardware activity runs at a time, and **Stop** is on every page. The zero

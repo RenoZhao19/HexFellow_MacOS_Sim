@@ -53,7 +53,21 @@ jobs:
         if: runner.os == 'Linux'
         run: .venv/bin/python scripts/smoke_panel.py --output runs/ci-panel
       - name: Runtime and controller tests
-        run: .venv/bin/python -m pytest tests -q
+        run: .venv/bin/python -m pytest tests -q --basetemp "$RUNNER_TEMP/hexfellow-tests"
+      - name: Preserve offline replay timing evidence
+        if: always()
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          import shutil
+          root = Path(os.environ['RUNNER_TEMP']) / 'hexfellow-tests'
+          for replay in root.glob('*/replay_output'):
+              destination = Path('runs/ci-replay') / replay.parent.name
+              destination.mkdir(parents=True, exist_ok=True)
+              for source in replay.glob('*.json*'):
+                  shutil.copy2(source, destination / source.name)
+          PY
       - name: Leader mapping and simulation input tests without devices
         run: bash scripts/leader.sh test
       - name: Calibration tests in a separate process
@@ -75,4 +89,5 @@ jobs:
             runs/ci-default/*.json
             runs/ci-spawn/*.json
             runs/ci-panel/**
+            runs/ci-replay/**
           if-no-files-found: ignore
