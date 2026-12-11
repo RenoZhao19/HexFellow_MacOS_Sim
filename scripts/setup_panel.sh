@@ -77,12 +77,13 @@ fi
 
 # uv reads dependencies directly from pyproject.toml, without rebuilding the
 # already installed editable project. The CPU backend avoids Linux CUDA packages.
-torch_options=()
+# Keep this array nonempty: macOS Bash 3 treats an empty array as unset under -u.
+install_command=(uv pip install --python .venv/bin/python -r pyproject.toml
+  --extra sim --extra dev --extra hardware --extra leader --extra panel)
 if [ "$(uname -s)" = Linux ]; then
-  torch_options=(--torch-backend cpu)
+  install_command+=(--torch-backend cpu)
 fi
-uv pip install --python .venv/bin/python -r pyproject.toml \
-  --extra sim --extra dev --extra hardware --extra leader --extra panel "${torch_options[@]}"
+"${install_command[@]}"
 if [ -n "$deployment" ]; then
   .venv/bin/python scripts/panel_setup.py --deployment "$deployment"
 fi

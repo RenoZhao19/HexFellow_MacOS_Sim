@@ -1,7 +1,10 @@
 """Setup must not replace another laptop's calibration or promote its checks."""
 import importlib.util
 import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
 from types import SimpleNamespace
 
 import pytest
@@ -131,3 +134,52 @@ def test_editable_install_in_another_checkout_is_not_reused(tmp_path, monkeypatc
     with pytest.raises(RuntimeError, match="another checkout"):
         panel_setup.native_check(tmp_path)
     assert calls == ["hexfellow_deploy"]
+
+
+@pytest.mark.parametrize("system", ["Darwin", "Linux"])
+def test_setup_shell_builds_platform_install_command_without_empty_arrays(tmp_path, system):
+    """Execute each platform branch without packages, network or hardware access.
+
+    On macOS CI this runs the system Bash 3, including its strict unset-array
+    behavior. Keep the repository path spaced to also exercise shell quoting.
+    """
+    root = tmp_path / "checkout with spaces"
+    scripts = root / "scripts"
+    scripts.mkdir(parents=True)
+    shutil.copyfile(Path(__file__).resolve().parents[1] / "scripts/setup_panel.sh", scripts / "setup_panel.sh")
+    commands = tmp_path / "commands"
+    commands.mkdir()
+    calls = tmp_path / "calls.jsonl"
+    stub = (
+        "#!/usr/bin/env python3\n"
+        "import json, os, pathlib, sys\n"
+        "name = pathlib.Path(sys.argv[0]).name\n"
+        "if name == 'uname':\n"
+        "    print(os.environ['TEST_SYSTEM'] if sys.argv[1:] == ['-s'] else 'arm64')\n"
+        "elif name == 'sysctl': print('0')\n"
+        "elif name == 'sw_vers': print('14.0')\n"
+        "else:\n"
+        "    with open(os.environ['TEST_CALLS'], 'a') as stream:\n"
+        "        stream.write(json.dumps([name, *sys.argv[1:]]) + '\\n')\n"
+    )
+    for name in ("uname", "sysctl", "sw_vers", "uv"):
+        command = commands / name
+        command.write_text(stub)
+        command.chmod(0o755)
+    python = root / ".venv/bin/python"
+    python.parent.mkdir(parents=True)
+    python.write_text(stub)
+    python.chmod(0o755)
+    environment = dict(os.environ, PATH=f"{commands}{os.pathsep}{os.environ['PATH']}",
+                       TEST_SYSTEM=system, TEST_CALLS=str(calls))
+    result = subprocess.run(["bash", str(scripts / "setup_panel.sh")], cwd=tmp_path,
+                            env=environment, capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    logged = [json.loads(line) for line in calls.read_text().splitlines()]
+    install, = [call for call in logged if call[0] == "uv"]
+    assert install[:6] == ["uv", "pip", "install", "--python", ".venv/bin/python", "-r"]
+    assert ("--torch-backend" in install) == (system == "Linux")
+    if system == "Linux":
+        assert install[-2:] == ["--torch-backend", "cpu"]
+    assert ["python", "scripts/panel_setup.py", "--native-check"] in logged
+    assert ["python", "scripts/panel_setup.py", "--check"] in logged

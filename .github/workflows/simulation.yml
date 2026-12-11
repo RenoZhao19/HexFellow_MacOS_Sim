@@ -14,7 +14,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-latest
+          # Keep Playwright and native build dependencies on a supported LTS.
+          - os: ubuntu-24.04
             architecture: x86_64
             mujoco_gl: egl
           - os: macos-15
