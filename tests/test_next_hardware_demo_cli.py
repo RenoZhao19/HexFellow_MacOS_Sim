@@ -1,4 +1,5 @@
 """Offline CLI contracts with synthetic weights; never connects robot hardware."""
+from collections import Counter
 import importlib.util
 import json
 import os
@@ -47,6 +48,29 @@ def stationary_recording(path, seconds=4.):
                 joint_names=np.array(HEXFELLOW_JOINT_NAMES), valid_mask=np.ones(len(times), dtype=bool))
     np.savez(path, **rows)
     return rows
+
+
+def replay_diagnostics(result, samples):
+    """Expose timing evidence when the real-time smoke run never gets ready."""
+    stamps = [row["time_s"] for row in samples if "time_s" in row]
+    gaps = np.diff(stamps)
+    contiguous = longest = int(bool(stamps))
+    for gap in gaps:
+        contiguous = contiguous + 1 if np.isclose(gap, .01, rtol=0, atol=1e-6) else 1
+        longest = max(longest, contiguous)
+    history = [row.get("history_fill", 0) for row in samples]
+    return json.dumps(dict(
+        processed_grids=len(samples),
+        phase_counts=dict(Counter(str(row.get("phase")) for row in samples)),
+        reason_counts=dict(Counter(str(row.get("reason")) for row in samples)),
+        longest_contiguous_grid_run=longest,
+        max_grid_gap_s=float(max(gaps, default=0.)),
+        history_resets=sum(after < before for before, after in zip(history, history[1:])),
+        max_calibration_samples=max((row.get("calibration_samples", 0) for row in samples), default=0),
+        max_estimator_age_s=max((row.get("estimator_age_s", 0.) for row in samples), default=0.),
+        worker_scheduling=result.get("model_contract", {}).get("worker_scheduling"),
+        final_estimator=result.get("final_estimator"),
+    ), indent=2)
 
 
 def guarded_environment(directory):
@@ -206,8 +230,8 @@ def test_real_offline_check_and_spawned_replay(tmp_path, checkpoint):
     assert result["samples"] == 800
     samples = [json.loads(row) for row in (output / "diagnostic_samples.jsonl").read_text().splitlines()]
     ready = [row for row in samples if row["ready"]]
-    assert ready, "Stationary 8 s replay never completed 2 s bias capture"
-    assert result["final_estimator"]["ready"]
+    assert ready, "Stationary 8 s replay never completed 2 s bias capture:\n" + replay_diagnostics(result, samples)
+    assert result["final_estimator"]["ready"], "Replay ended without fresh readiness:\n" + replay_diagnostics(result, samples)
     for side, effort in (("left", .2), ("right", .4)):
         assert ready[-1][side]["raw_norm_nm"] == pytest.approx(np.sqrt(7) * effort)
         assert ready[-1][side]["corrected_norm_nm"] == pytest.approx(0., abs=1e-12)
