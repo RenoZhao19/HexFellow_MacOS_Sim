@@ -1,12 +1,13 @@
 """Measured-state and fault contracts for the experimental MIT core."""
 
 import dataclasses
-import time
+from types import SimpleNamespace
 
 import numpy as np
 import pinocchio as pin
 import pytest
 
+from hexfellow_deploy.robotics.control import ik_core
 from hexfellow_deploy.robotics.control.ik_core import (
     TCP_FRAMES,
     ControlDeadlineExceeded,
@@ -15,6 +16,21 @@ from hexfellow_deploy.robotics.control.ik_core import (
 )
 from hexfellow_deploy.robotics.control.mit import GravityPayload, MitServoConfig
 from hexfellow_deploy.robotics.control.motion_profile import controller_config_for_profile
+
+
+@pytest.fixture
+def compute_clock(monkeypatch):
+    """Control compute time locally, without replacing either dispatch guard.
+
+    Physics integration tests model an on-time controller; they do not qualify
+    host performance. Separate cases advance this clock across the real guards.
+    Replace this module's clock object, not Python's process-wide time functions.
+    """
+    clock = SimpleNamespace(now=0.)
+    monkeypatch.setattr(ik_core, "time", SimpleNamespace(
+        perf_counter=lambda: clock.now, thread_time=lambda: clock.now,
+    ))
+    return clock
 
 
 def make_core():
@@ -43,16 +59,35 @@ def make_v5_core():
     return core, q, targets
 
 
-def test_v5_dispatch_deadline_rejects_expired_compute():
+@pytest.mark.parametrize("elapsed,feedback_age,fault", [
+    (.019999, 0., None),
+    (.020, 0., "control_deadline_exceeded"),
+    (.021, 0., "control_deadline_exceeded"),
+    (.005, .034, None),
+    (.005, .036, "dispatch_state_expired"),
+])
+def test_v5_dispatch_deadline_rejects_expired_compute(compute_clock, elapsed, feedback_age, fault):
     core, _, _ = make_v5_core()
+    compute_clock.now = elapsed
+    assert core.config.maximum_command_delay_s == .020
+    assert core.config.maximum_feedback_age_s == .040
 
-    with pytest.raises(ControlDeadlineExceeded, match="control_deadline_exceeded"):
-        core._validate_dispatch_freshness(time.perf_counter() - 0.021, 0.0)
+    if fault is None:
+        core._validate_dispatch_freshness(0., feedback_age)
+        assert core._deadline_reject_count == 0
+    else:
+        with pytest.raises(ControlDeadlineExceeded, match=fault):
+            core._validate_dispatch_freshness(0., feedback_age)
+        assert core._deadline_reject_count == 1
 
-    assert core._deadline_reject_count == 1
 
-
-def test_v5_late_dispatch_rolls_back_and_returns_non_executable_fault(monkeypatch):
+@pytest.mark.parametrize("elapsed,feedback_age,fault", [
+    (.020, 0., "control_deadline_exceeded"),
+    (.005, .036, "dispatch_state_expired"),
+])
+def test_v5_late_dispatch_rolls_back_and_returns_non_executable_fault(
+    monkeypatch, compute_clock, elapsed, feedback_age, fault,
+):
     core, q, targets = make_v5_core()
     targets["left"].translation[0] += 0.01
     reference_state = tuple(
@@ -64,28 +99,30 @@ def test_v5_late_dispatch_rolls_back_and_returns_non_executable_fault(monkeypatc
             core._last_jerk,
         )
     )
-    calls = 0
+    diagnostics = core._diagnostics
 
-    def reject_second_dispatch(started, feedback_age_s):
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            core._deadline_reject_count += 1
-            raise ControlDeadlineExceeded("test late dispatch")
+    def delayed_diagnostics(*args, **kwargs):
+        result = diagnostics(*args, **kwargs)
+        # The first dispatch check passed and reference history was committed.
+        # The real second check must now reject and roll that history back.
+        compute_clock.now = elapsed
+        return result
 
-    monkeypatch.setattr(core, "_validate_dispatch_freshness", reject_second_dispatch)
+    monkeypatch.setattr(core, "_diagnostics", delayed_diagnostics)
     command = core.step(
         q,
         targets,
         measured_velocity=np.zeros(core.model.nv),
         state_timestamp=0.0,
+        control_timestamp=feedback_age,
     )
 
-    assert calls == 2
     assert not command.executable
     assert command.mit is None
     assert core.control_state == "FAULT"
-    assert "ControlDeadlineExceeded" in command.diagnostics.fault
+    assert fault in command.diagnostics.fault
+    assert command.diagnostics.fault_details["stage"] == "return_ready"
+    assert command.diagnostics.fault_details["elapsed_s"] == elapsed
     assert core._deadline_reject_count == 1
     for actual, expected in zip(
         (
@@ -278,7 +315,7 @@ def test_invalid_declared_payload(mass, com):
 
 
 @pytest.mark.parametrize("physics_hz", [500, 600])
-def test_integration_profile_motion_then_physical_stop(tmp_path, physics_hz):
+def test_integration_profile_motion_then_physical_stop(tmp_path, physics_hz, compute_clock):
     import mujoco
 
     from hexfellow_deploy.robotics.control.ik import MaverX4PinkController, snap_targets_to_tcp
@@ -309,6 +346,10 @@ def test_integration_profile_motion_then_physical_stop(tmp_path, physics_hz):
         if i == 2 * physics_hz:
             core.request_stop()
         if i % core.control_period_steps == 0:
+            # This test checks physical tracking and stopping in simulation time,
+            # not whether a shared CI runner can schedule each solve within 20 ms.
+            # Both dispatch guards still run, with zero modeled compute latency.
+            compute_clock.now = float(data.time)
             command = core.step(
                 core.measured_configuration(data), targets,
                 measured_velocity=core.measured_velocity(data),
@@ -318,6 +359,7 @@ def test_integration_profile_motion_then_physical_stop(tmp_path, physics_hz):
             assert command.executable, command.diagnostics.fault
             core.apply_command(data, command)
         mujoco.mj_step(model, data)
+    assert core._deadline_reject_count == 0
     assert core.control_state == "HOLD"
     assert max(core._task_errors()[:2]) < .002
     assert max(core._task_errors()[2:]) < np.deg2rad(1.)

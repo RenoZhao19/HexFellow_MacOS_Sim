@@ -54,7 +54,7 @@ bash scripts/setup_sim.sh
 Install the hardware and inference dependencies in that same environment:
 
 ```bash
-uv pip install --python .venv/bin/python 'hex-device==1.4.10' 'torch==2.5.1' pytest
+uv pip install --python .venv/bin/python 'hex-device==1.4.10' 'torch==2.14.1' pytest
 ```
 
 Set these to your real files and endpoints (the capitalized values are placeholders):

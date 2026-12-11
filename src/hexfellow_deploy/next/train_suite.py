@@ -5,6 +5,9 @@ recordings are never loaded here. Both arm models are stored in one best.pt.
 Use --architecture shared to reproduce the legacy tracking-error baseline.
 Use --architecture independent-error to add q-q_cmd to each separate arm model
 (the input of FACTR 2, eq. 3, up to the sign its checkpoint contract fixes).
+Use --architecture independent-direction to add the sign of each joint's most
+recent measured motion instead: it says on which side of its friction band a
+resting joint was left, without reading the command.
 
 The loss weights each joint's squared error by 1/variance of its training
 torque, which is the MSE of standardized targets: without it J1-J4 (about 1 Nm)
@@ -24,8 +27,10 @@ import numpy as np
 import torch
 from torch.utils.data import ConcatDataset, DataLoader, Dataset
 
-from .checkpoint import (ERROR_FEATURE_ORDER, HEXFELLOW_JOINT_NAMES, INDEPENDENT_ARCHITECTURE,
-                         INDEPENDENT_ERROR_ARCHITECTURE, LEGACY_FEATURE_ORDER, STATE_FEATURE_ORDER)
+from .checkpoint import (DIRECTION_FEATURE_ORDER, ERROR_FEATURE_ORDER, HEXFELLOW_JOINT_NAMES,
+                         INDEPENDENT_ARCHITECTURE, INDEPENDENT_DIRECTION_ARCHITECTURE,
+                         INDEPENDENT_ERROR_ARCHITECTURE, LEGACY_FEATURE_ORDER,
+                         MOTION_DIRECTION_THRESHOLD_RAD_S, STATE_FEATURE_ORDER)
 from .evaluate import collect_paths, dataset_records, digest, read_episode
 from .model import IndependentArmTorqueEstimator, TorqueEstimator
 
@@ -87,7 +92,8 @@ def expand_source(source, role):
 
 
 def load_split(source, role, names=None, history=50, dt=0.01,
-               feature_order=LEGACY_FEATURE_ORDER):
+               feature_order=LEGACY_FEATURE_ORDER, only=None):
+    """`only` keeps the episodes with these file hashes: a reused split ignores recordings added since."""
     paths, audit = [], dict(accepted_episodes=0, rejected_episodes=[])
     for part in expand_source(source, role):
         info = manifest_info(part)
@@ -105,6 +111,8 @@ def load_split(source, role, names=None, history=50, dt=0.01,
     episodes, records, hashes = [], [], set()
     for path in paths:
         sha = digest(path)
+        if only is not None and sha not in only:
+            continue
         if sha in hashes:
             raise ValueError(f"Duplicate episode contents within {role}: {path}")
         hashes.add(sha)
@@ -113,6 +121,8 @@ def load_split(source, role, names=None, history=50, dt=0.01,
             raise ValueError(f"Episode too short: {path}")
         episodes.append(ep)
         records.append({"path": str(path.resolve()), "sha256": sha})
+    if only is not None:
+        audit["accepted_episodes"] = len(episodes)
     return episodes, records, names, audit
 
 
@@ -147,8 +157,8 @@ def resolve_sources(args, parser):
     if args.train is not None or args.val is not None:
         parser.error("Use --reuse-split-checkpoint alone, or explicit --train/--val paths.")
     saved = torch.load(args.reuse_split_checkpoint, map_location="cpu", weights_only=True)
-    if saved.get("schema_version") not in (2, 3, 4):
-        parser.error("Reusing a split requires a schema-2, schema-3 or schema-4 suite checkpoint.")
+    if saved.get("schema_version") not in (2, 3, 4, 5):
+        parser.error("Reusing a split requires a suite checkpoint (schema 2 to 5).")
     records = dataset_records(saved)
     for key, destination in (("training_source", "train"), ("validation_source", "val")):
         value = saved.get(key)
@@ -167,7 +177,8 @@ def check_reused_identities(saved_records, train_records, val_records):
     for role, loaded in (("train", train_records), ("validation", val_records)):
         expected = {row["sha256"] for row in saved_records if row["split"] == role}
         if expected != {row["sha256"] for row in loaded}:
-            raise ValueError(f"The saved {role} episodes changed; choose explicit sources for a new split.")
+            raise ValueError(f"Some saved {role} episodes are missing or changed; choose explicit "
+                             "sources for a new split.")
 
 
 def train_epoch(model, loader, optimizer, weight):
@@ -222,10 +233,11 @@ def main():
     p.add_argument("--val", type=Path, help="The same for validation; a folder of recordings can serve both")
     p.add_argument("--reuse-split-checkpoint", type=Path,
                    help="Reuse an existing suite checkpoint's exact data split; train fresh weights")
-    p.add_argument("--architecture", choices=("independent", "independent-error", "shared"),
+    p.add_argument("--architecture",
+                   choices=("independent", "independent-error", "independent-direction", "shared"),
                    default="independent",
                    help="Separate q/qdot arm models (default), separate q/qdot/(q-q_cmd) arm models, "
-                        "or the legacy shared baseline")
+                        "separate q/qdot/(last motion direction) arm models, or the legacy shared baseline")
     p.add_argument("--output", type=Path, required=True, help="New folder for best.pt and learning curves")
     p.add_argument("--epochs", type=int, default=50)
     p.add_argument("--batch-size", type=int, default=128)
@@ -255,18 +267,21 @@ def main():
     history, dt, threshold = 50, 0.01, 0.02
     saved_records = resolve_sources(args, p)
     independent = args.architecture != "shared"
-    with_error = args.architecture == "independent-error"
-    feature_order = (ERROR_FEATURE_ORDER if with_error else
-                     STATE_FEATURE_ORDER if independent else LEGACY_FEATURE_ORDER)
-    architecture = (INDEPENDENT_ERROR_ARCHITECTURE if with_error else
-                    INDEPENDENT_ARCHITECTURE if independent else "shared_lstm")
-    schema = 4 if with_error else 3 if independent else 2
+    schema, architecture, feature_order = {
+        "shared": (2, "shared_lstm", LEGACY_FEATURE_ORDER),
+        "independent": (3, INDEPENDENT_ARCHITECTURE, STATE_FEATURE_ORDER),
+        "independent-error": (4, INDEPENDENT_ERROR_ARCHITECTURE, ERROR_FEATURE_ORDER),
+        "independent-direction": (5, INDEPENDENT_DIRECTION_ARCHITECTURE, DIRECTION_FEATURE_ORDER),
+    }[args.architecture]
+    saved = {role: None if saved_records is None else
+             {row["sha256"] for row in saved_records if row["split"] == role}
+             for role in ("train", "validation")}
     train_episodes, train_records, names, train_audit = load_split(
-        args.train, "train", history=history, dt=dt, feature_order=feature_order)
+        args.train, "train", history=history, dt=dt, feature_order=feature_order, only=saved["train"])
     if independent and names != HEXFELLOW_JOINT_NAMES:
         raise ValueError("Independent models require the recorded left joints1-7, then right joints1-7.")
     val_episodes, val_records, _, val_audit = load_split(
-        args.val, "validation", names, history, dt, feature_order)
+        args.val, "validation", names, history, dt, feature_order, only=saved["validation"])
     validate_split_separation(args.train, args.val, train_records, val_records)
     check_reused_identities(saved_records, train_records, val_records)
     mean, scale, baseline, target_scale = fit_statistics(train_episodes, history)
@@ -328,6 +343,8 @@ def main():
                     joint_names=names, input_mean=torch.from_numpy(mean), input_scale=torch.from_numpy(scale),
                     history=history, sample_interval_s=dt, feature_order=feature_order,
                     target="tau_motor", target_units="Nm", epoch=epoch, val_mse=best_rmse**2,
+                    **({"motion_direction_threshold_rad_s": MOTION_DIRECTION_THRESHOLD_RAD_S}
+                       if schema == 5 else {}),
                     loss_weighting=args.loss_weighting, selection_metric=selection,
                     target_scale_nm=torch.from_numpy(target_scale),
                     baseline_torque_nm=torch.from_numpy(baseline),

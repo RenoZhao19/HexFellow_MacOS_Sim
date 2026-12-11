@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "side": "right",
+  "calibrated": false,
+  "reference_status": "captured",
+  "reference_file": "right_reference_20261207_132556_690567.json",
+  "ids": [
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17
+  ],
+  "reference_joint_deg": [
+    -90,
+    90,
+    -90,
+    0,
+    0,
+    0,
+    0
+  ],
+  "signs": [
+    1,
+    -1,
+    -1,
+    -1,
+    -1,
+    1,
+    1
+  ],
+  "counts_per_turn": 4096,
+  "encoder_branch_handling": "nearest_reference_at_start_then_continuous_unwrap",
+  "note": "Current captured pose maps to the existing reference_joint_deg. Nearest-reference turn selection and continuous unwrapping are unchanged. No motor writes.",
+  "visual_mapping_validation": {
+    "status": "pending_after_reference_reset",
+    "captured_utc": "2026-12-07T21:25:56.686107+00:00",
+    "scope": "Direction signs retained; new pose alignment awaits visual confirmation."
+  },
+  "purpose": "Software reference reset; preserve existing model reference angles and direction signs",
+  "reference_reset": {
+    "previous_reference_file": "right_reference_example.json",
+    "mapping_backup": "right_mapping_draft.backup_20261207_132556_690567.json",
+    "method": "stationary_encoder_capture",
+    "motors_written": false,
+    "model_reference_angles_changed": false
+  }
+}

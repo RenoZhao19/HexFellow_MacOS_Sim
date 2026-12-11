@@ -305,17 +305,34 @@ def main():
     args = parser.parse_args()
     if args.serve:
         from next_panel import load_settings, serve
-        args.settings = load_settings(args.panel_config)
+        try:
+            args.settings = load_settings(args.panel_config)
+            if not isinstance(args.settings, dict):
+                raise ValueError('settings must be a JSON object')
+        except (OSError, ValueError) as error:
+            parser.error(f'Cannot read panel settings: {error}. Check configs/local/panel.json or --panel-config.')
+        root = Path(__file__).resolve().parents[1]
         for name in ('output', 'recordings', 'mapping'):
             if getattr(args, name) is None and args.settings.get(name):
-                setattr(args, name, Path(__file__).resolve().parents[1]/args.settings[name])
+                value = args.settings[name]
+                if not isinstance(value, str) or not value.strip():
+                    parser.error(f'Panel setting {name} must be a nonempty path string')
+                setattr(args, name, root/Path(value).expanduser())
+                if name == 'output' and not (args.output/'preview_manifest.json').is_file():
+                    print(f'The saved trajectory folder {args.settings[name]} is missing; starting without one',
+                          flush=True)
+                    args.output = None
         if args.output is None:
-            parser.error('--serve requires --output pointing at the existing gallery')
+            # Connection/setup is available on a fresh checkout. The panel gates
+            # mapped observations and motion until the local mapping is present.
+            args.recordings = args.recordings or root/'runs/hardware_recordings'
+        elif args.mapping and not args.recordings:
+            args.recordings = root/'runs/hardware_recordings'
         urls = (args.left_url, args.right_url, args.theta_url)
         if any(urls) and not all(urls):
             parser.error('Supply --left-url, --right-url and --theta-url together, or none to use the Connection page')
-        if bool(args.recordings) != bool(args.mapping) or (any(urls) and not args.mapping):
-            parser.error('Hardware control requires both --recordings and --mapping')
+        if any(urls) and not args.mapping:
+            parser.error('Endpoint overrides require --mapping; otherwise connect on the Connection page')
         args.replay_limits = None
         if args.replay_plan_speed is not None or args.replay_tracking_limit is not None:
             if not args.recordings:

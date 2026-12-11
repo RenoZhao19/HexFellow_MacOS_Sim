@@ -18,6 +18,9 @@
       $('panel-link').className = 'chip ' + (ok ? 'good' : 'warning');
       $('panel-activity').textContent = panel.error || (s.activity ? names[s.activity] + ' running' : '');
       $('panel-stop').disabled = !s.activity || ['connection', 'export'].includes(s.activity);
+      const setup = s.setup && s.setup.mapping_error;
+      $('panel-setup').textContent = setup || '';
+      $('panel-setup').hidden = !setup;
     }
     if (!panel.online) $('panel-activity').textContent = 'The panel is not responding';
     listeners.forEach(f => f(s));

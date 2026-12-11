@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "side": "left",
+  "calibrated": false,
+  "ids": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7
+  ],
+  "captured_utc": "2026-12-07T21:26:51.163992+00:00",
+  "motor_inventory": [
+    {
+      "id": 1,
+      "model_number": 1030,
+      "joint": "maver_x4_asm_7_urdf_SLDASM_joint_1",
+      "firmware": 50,
+      "drive_mode": 0,
+      "operating_mode": 3,
+      "homing_offset": 0
+    },
+    {
+      "id": 2,
+      "model_number": 1030,
+      "joint": "maver_x4_asm_7_urdf_SLDASM_joint_2",
+      "firmware": 50,
+      "drive_mode": 0,
+      "operating_mode": 3,
+      "homing_offset": 0
+    },
+    {
+      "id": 3,
+      "model_number": 1220,
+      "joint": "maver_x4_asm_7_urdf_SLDASM_joint_3",
+      "firmware": 53,
+      "drive_mode": 0,
+      "operating_mode": 3,
+      "homing_offset": 0
+    },
+    {
+      "id": 4,
+      "model_number": 1220,
+      "joint": "maver_x4_asm_7_urdf_SLDASM_joint_4",
+      "firmware": 53,
+      "drive_mode": 0,
+      "operating_mode": 3,
+      "homing_offset": 0
+    },
+    {
+      "id": 5,
+      "model_number": 1220,
+      "joint": "maver_x4_asm_7_urdf_SLDASM_joint_5",
+      "firmware": 53,
+      "drive_mode": 0,
+      "operating_mode": 3,
+      "homing_offset": 0
+    },
+    {
+      "id": 6,
+      "model_number": 1220,
+      "joint": "maver_x4_asm_7_urdf_SLDASM_joint_6",
+      "firmware": 53,
+      "drive_mode": 0,
+      "operating_mode": 3,
+      "homing_offset": 0
+    },
+    {
+      "id": 7,
+      "model_number": 1220,
+      "joint": "maver_x4_asm_7_urdf_SLDASM_joint_7",
+      "firmware": 53,
+      "drive_mode": 0,
+      "operating_mode": 3,
+      "homing_offset": 0
+    }
+  ],
+  "reference_counts": [
+    3654,
+    1533,
+    4031,
+    965,
+    2095,
+    2047,
+    987
+  ],
+  "reference_joint_rad": null,
+  "signs": null,
+  "note": "Stationary leader pose assigned to the existing software reference angles. No motor settings changed; visual pose alignment awaits confirmation.",
+  "hardware_checks": "DYNAMIXEL Wizard"
+}

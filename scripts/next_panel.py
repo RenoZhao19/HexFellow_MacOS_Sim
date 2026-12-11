@@ -232,6 +232,7 @@ class Connection:
             role: saved.get(role, dict(address='', port=DEFAULT_PORTS[role])) for role in ROLES})
         self.checked = None
         self.interfaces, self.listed_at = {}, -math.inf
+        self.interface_worker = None
         # Endpoints given on the command line were chosen by the operator at launch.
         self.urls = {}
         if getattr(args, 'left_url', None):
@@ -242,14 +243,24 @@ class Connection:
 
     def status(self):
         with self.lock:
-            if time.monotonic()-self.listed_at > 3.:
+            if (time.monotonic()-self.listed_at > 3.
+                    and not (self.interface_worker and self.interface_worker.is_alive())):
                 self.listed_at = time.monotonic()
-                with suppress(ValueError):
-                    self.interfaces = parse_interfaces(run_text(['ifconfig'], 2.))
+                self.interface_worker = threading.Thread(target=self._refresh_interfaces,
+                                                         name='panel-interfaces', daemon=True)
+                self.interface_worker.start()
             return dict(self.state, interface=self.interface, interfaces=self.interfaces, urls=dict(self.urls),
                         confirmed=bool(self.urls), checked=self.checked is not None, leader_port=self.leader_port,
                         leader_ports=sorted(map(str, Path('/dev').glob('cu.usbserial*')))
                         + sorted(map(str, Path('/dev').glob('ttyUSB*'))))
+
+    def _refresh_interfaces(self):
+        # ifconfig can take its full timeout. Keep the last inventory available
+        # to status polling and do not hold the connection lock during this I/O.
+        with suppress(ValueError):
+            interfaces = parse_interfaces(run_text(['ifconfig'], 2.))
+            with self.lock:
+                self.interfaces = interfaces
 
     def set_state(self, **values):
         with self.lock:
@@ -472,6 +483,15 @@ class Home(Recorder):
     def __init__(self, args, plant, poses):
         super().__init__(args, [], None, None)
         self.plant, self.poses = plant, poses
+        self.model = None
+
+    def screening_plant(self):
+        """The trajectory folder's saved model, or without a folder the same robot built from its assets."""
+        if self.plant is not None:
+            return self.plant
+        if self.model is None:
+            self.model = build_screening_model()
+        return self.model
 
     def start(self, pose):
         if pose not in self.poses:
@@ -496,7 +516,7 @@ class Home(Recorder):
         if offset > START_TOLERANCE_RAD:
             t, q = approach(initial, goal)
             self.set_state(phase='screening', seconds=float(t[-1]), offset_deg=math.degrees(offset))
-            screen_poses(self.plant, np.vstack((q[::4], q[-1])), height+np.array([-.003, 0., .003]), self.cancel.is_set)
+            screen_poses(self.screening_plant(), np.vstack((q[::4], q[-1])), height+np.array([-.003, 0., .003]), self.cancel.is_set)
             # The read-only SDK validates the whole path before anything moves.
             self.arms(directory/'check', t, q, {})
             self.set_state(phase='moving', moving_since=time.time())
@@ -524,12 +544,18 @@ def session_error(output, child, asked):
 
 
 class Teleop:
-    """One leader session at a time, run by leader_tools/panel_teleop.py."""
+    """One leader session at a time, run by leader_tools/panel_teleop.py.
+
+    With force feedback the leader is pushed with the outside torque a NEXT model
+    estimates on the robot (leader_tools/force_feedback.py); both arms must follow.
+    """
 
     LIMITS = dict(max_speed=(.01, 1.), max_accel=(.05, 4.), align_j6_deg=(1., 30.), align_j7_deg=(1., 30.))
+    GAIN = (0., .5)
 
-    def __init__(self, args, present, takes):
+    def __init__(self, args, present, takes, checkpoints=lambda: [], remember=lambda **values: None):
         self.args, self.present, self.takes = args, present, takes
+        self.checkpoints, self.remember = checkpoints, remember
         self.child = None
         self.lock = threading.Lock()
         self.state = dict(phase='idle', status=None, error=None, output=None)
@@ -554,7 +580,24 @@ class Teleop:
                 raise ValueError(f'Invalid {name}') from None
             if not low <= values[name] <= high:
                 raise ValueError(f'{name} must be between {low:g} and {high:g}')
-        return dict(arms=arms, **values)
+        feedback = body.get('feedback') is True
+        if feedback:
+            if arms != 'both':
+                raise ValueError('Force feedback needs both arms: the estimator measures both')
+            if body.get('checkpoint') not in self.checkpoints():
+                raise ValueError('Select one of the listed models for force feedback')
+            values['feedback_gain'] = self.gain(body.get('feedback_gain'))
+            values['checkpoint'] = body['checkpoint']
+        return dict(arms=arms, feedback=feedback, **values)
+
+    def gain(self, value):
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            raise ValueError('Invalid feedback gain') from None
+        if not (math.isfinite(value) and self.GAIN[0] <= value <= self.GAIN[1]):
+            raise ValueError(f'The feedback gain must be between {self.GAIN[0]:g} and {self.GAIN[1]:g}')
+        return value
 
     def start(self, body, urls, leader_port):
         settings = self.settings(body)
@@ -572,6 +615,10 @@ class Teleop:
         if settings['arms'] == 'both':
             # Allows takes; nothing is written before the first one starts.
             command += ['--record', str(self.takes.root/stamp)]
+        if settings['feedback']:
+            command += ['--feedback', '--checkpoint', str(ROOT/settings['checkpoint']),
+                        '--feedback-gain', repr(settings['feedback_gain'])]
+            self.remember(checkpoint=settings['checkpoint'])
         with self.lock:
             self.asked = False
             self.state = dict(phase='starting', status=None, error=None, output=str(output), settings=settings)
@@ -604,6 +651,15 @@ class Teleop:
         if name == 'cancel':
             self.asked = True
         self.child.send(name)
+
+    def feedback(self, body):
+        """Switch force feedback on or off, or change its gain, during a session started with it."""
+        if not self.busy() or not (self.state.get('settings') or {}).get('feedback'):
+            raise ValueError('Teleop is not running with force feedback')
+        if 'gain' in body:
+            self.child.send(f'feedback-gain {self.gain(body["gain"])!r}')
+        if 'enabled' in body:
+            self.child.send('feedback-on' if body['enabled'] is True else 'feedback-off')
 
 
 class Compliance:
@@ -813,7 +869,9 @@ class Galleries:
 
     def __init__(self, args):
         self.args = args
-        self.launch = args.output.resolve(), Path(args.recordings).resolve()
+        # Started without a folder, every folder records beside itself.
+        output = getattr(args, 'output', None)
+        self.launch = output.resolve() if output else None, Path(args.recordings).resolve()
         args.hold_directories = [args.recordings]
 
     def recordings(self, directory):
@@ -822,11 +880,13 @@ class Galleries:
         return directory.with_name(directory.name.removesuffix('_preview')+'_hardware')
 
     def choices(self):
-        current, found = self.args.output.resolve(), {}
-        for base in (ROOT.resolve(), ROOT.resolve()/'runs', self.launch[0].parent, current.parent):
+        output = getattr(self.args, 'output', None)
+        current, found = output.resolve() if output else None, {}
+        for base in (ROOT.resolve(), ROOT.resolve()/'runs', *(path.parent for path in (self.launch[0], current) if path)):
             for manifest in base.glob('*/preview_manifest.json'):
                 found[manifest.parent.resolve()] = None
-        found[current] = None
+        if current:
+            found[current] = None
         rows = []
         for directory in sorted(found, key=lambda path: path.name):
             try:
@@ -851,6 +911,23 @@ class Galleries:
         self.args.output, self.args.recordings = directory, self.recordings(directory)
         if self.args.recordings not in self.args.hold_directories:
             self.args.hold_directories.append(self.args.recordings)
+
+
+def build_screening_model():
+    """The simulated robot that collections save as plant.mjb, built from this checkout's assets.
+
+    Screening sets the lift, the arms and the jaws itself; everything else, the base
+    included, is at the origin as in every collection, so contacts are the same.
+    """
+    import tempfile
+    from hexfellow_deploy.benchmark.run import scene_for_run
+    from hexfellow_deploy.robot.joints import JOINTS
+    from hexfellow_deploy.sim.scene import build_scene
+    from hexfellow_deploy.sim.scene_config import load_scene
+
+    with tempfile.TemporaryDirectory() as directory:
+        return build_scene(load_scene(scene_for_run(directory, np.zeros(len(JOINTS)), .01)),
+                           Path(directory)/'plant.xml').model
 
 
 def zero_poses(mapping_path):
@@ -880,13 +957,24 @@ class Panel:
         self.recorder = Recorder(args, entries, sample, load)
         self.connection = Connection(args, self.use)
         plant = next((Path(row['data_path']).parent/'plant.mjb' for row in entries), None)
-        self.poses = zero_poses(args.mapping)
+        self.mapping_error = None
+        self.poses = {}
+        if args.mapping is None:
+            self.mapping_error = ('Robot mapping is not configured. Run the setup command in README.md, '
+                                  'then restart the panel. Connection discovery is available now.')
+        else:
+            from hexfellow_deploy.robotics.hardware.x7 import HardwareSafetyError
+            try:
+                self.poses = zero_poses(args.mapping)
+            except (OSError, ValueError, KeyError, TypeError, AttributeError, HardwareSafetyError) as error:
+                self.mapping_error = (f'Cannot load robot mapping {shown(args.mapping)}: {error}. '
+                                      'Check the mapping in configs/local/panel.json, then restart the panel.')
         self.home = Home(args, plant, self.poses)
         self.zero = ZeroCheck(self.present, self.connection.update_device)
         self.takes = Takes(ROOT/'runs/next_teleop')
-        self.teleop = Teleop(args, self.present, self.takes)
-        self.galleries = Galleries(args) if getattr(args, 'output', None) else None
+        self.galleries = Galleries(args)
         self.compliance = Compliance(args, self.present, self.connection.settings, self.remember)
+        self.teleop = Teleop(args, self.present, self.takes, self.compliance.checkpoints, self.remember)
 
     def remember(self, **values):
         self.connection.settings.update(values)
@@ -903,8 +991,6 @@ class Panel:
         """Show and record from another trajectory folder. Nothing moves."""
         with self.lock:
             self.require_idle()
-            if self.galleries is None:
-                raise ValueError('The panel was started without a trajectory folder')
             directory, entries = self.galleries.find(path)
             if not self.recorder.reload(entries):
                 raise ValueError('A recording is waiting for review; export it or check a trajectory again first')
@@ -935,13 +1021,17 @@ class Panel:
     def status(self):
         return dict(activity=self.activity(), connection=self.connection.status(), zero=self.zero.status(),
                     home=self.home.status(), teleop=self.teleop.status(), takes=self.takes.status(),
-                    compliance=self.compliance.status(),
+                    compliance=self.compliance.status(), setup=dict(mapping_error=self.mapping_error),
                     recording_phase=self.recorder.status()['phase'],
                     poses={name: np.degrees(pose).round(1).tolist() for name, pose in self.poses.items()})
 
     def require_idle(self):
         if current := self.activity():
             raise ValueError(f'{ACTIVITIES[current]} is running; stop it first')
+
+    def require_mapping(self):
+        if self.mapping_error:
+            raise ValueError(self.mapping_error)
 
     def require_connection(self, *roles):
         urls = self.connection.urls
@@ -956,6 +1046,7 @@ class Panel:
             if action != 'stop':
                 self.require_idle()
                 if action != 'export':
+                    self.require_mapping()
                     self.require_connection('lift')
             self.recorder.submit(action, index, confirmed)
 
@@ -976,6 +1067,8 @@ class Panel:
             return self.teleop.command(action.removeprefix('teleop-'))
         if action in ('record-start', 'record-stop'):
             return self.teleop.record(action)
+        if action == 'teleop-feedback':
+            return self.teleop.feedback(body)
         if action in ('compliance-finish', 'compliance-cancel', 'compliance-hold', 'compliance-resume'):
             return self.compliance.send(action.removeprefix('compliance-'))
         with self.lock:
@@ -996,6 +1089,7 @@ class Panel:
                 self.takes.export(body.get('take'), body.get('split'))
             elif action == 'monitor':
                 # Observation only: no arm is taken and nothing is sent, so no confirmation.
+                self.require_mapping()
                 self.seen = time.monotonic()
                 self.compliance.start(dict(body, mode='monitor'), self.require_connection())
             elif action in ('zero', 'calibrate', 'clear-stop', 'home', 'teleop', 'compliance'):
@@ -1009,13 +1103,16 @@ class Panel:
                         raise ValueError('Select the left or the right arm')
                     self.zero.start('release' if action == 'zero' else action, side, self.require_connection()[side])
                 elif action == 'home':
+                    self.require_mapping()
                     self.require_connection('lift')
-                    if self.home.plant is None:
-                        raise ValueError('No simulation model for collision screening')
+                    # Home.perform screens with the gallery plant or builds the
+                    # same robot model from tracked assets when no gallery exists.
                     self.home.start(body.get('pose'))
                 elif action == 'compliance':
+                    self.require_mapping()
                     self.compliance.start(dict(body, mode='compliance'), self.require_connection())
                 else:
+                    self.require_mapping()
                     self.teleop.start(body, self.require_connection(), self.connection.leader_port)
             else:
                 raise ValueError('Unknown action')
@@ -1037,11 +1134,13 @@ def serve(args, gallery, sample, load):
     import qpsolvers  # Load native numerical libraries before MuJoCo/Pinocchio.
     sys.path.insert(0, str(ROOT/'src'))
     os.environ.update(NO_PROXY='*', no_proxy='*')
-    args.output = args.output.resolve()
-    entries = read_gallery(args.output)
+    # Without a trajectory folder only the Trajectory page has nothing to show.
+    args.output = args.output.resolve() if args.output else None
+    entries = read_gallery(args.output) if args.output else []
     panel = Panel(args, entries, sample, load) if args.recordings else None
     token = secrets.token_urlsafe(24)
-    files, served = {'/preview_manifest.json': args.output/'preview_manifest.json'}, args.output
+    files = {'/preview_manifest.json': args.output/'preview_manifest.json'} if args.output else {}
+    served = args.output
     # Read once: a page must match the running server, also while its files are edited.
     texts = {path.name: path.read_text() for path in PAGES.iterdir() if path.suffix in ('.html', '.css', '.js')}
     controls = Path(__file__).with_name('next_preview_recording.html').read_text()
@@ -1052,6 +1151,10 @@ def serve(args, gallery, sample, load):
             f'<option value="{html.escape(row["path"], quote=True)}"{" selected" if row["current"] else ""}>'
             f'{html.escape(row["name"])} · {row["episodes"] if row["episodes"] is not None else "?"} trajectories</option>'
             for row in rows)
+        if args.output is None:
+            return texts['gallery.html'].replace(
+                '__OPTIONS__', '<option value="" selected disabled>None chosen</option>'+options).replace(
+                'Recordings go to __RECORDINGS__', 'Each folder records beside itself')
         return texts['gallery.html'].replace('__OPTIONS__', options).replace(
             '__RECORDINGS__', html.escape(shown(args.recordings)))
 
@@ -1060,6 +1163,15 @@ def serve(args, gallery, sample, load):
         # regenerated gallery shows up.
         nonlocal entries, served
         directory = args.output
+        if directory is None:
+            note = ('Choose the trajectory folder to record from.' if panel.galleries.choices() else
+                    'No completed trajectory folder is in this checkout; make one as in '
+                    'docs/NEXT_TRAJECTORY_PREVIEW.md to record trajectories.')
+            return ('<!doctype html><html lang="en"><meta charset="utf-8">'
+                    '<meta name="viewport" content="width=device-width, initial-scale=1">'
+                    f'<title>HexFellow · Trajectory</title><body>{texts["shell.html"]}'
+                    f'<main class="panel"><h1>Trajectory</h1>{chooser()}<p class="quiet">{note} '
+                    'Connection, Teleop and Compliance need none.</p></main>')
         if directory != served:
             # Chosen on the page: the recorder holds the new folder's trajectories, and
             # the videos of the folder shown before are no longer served.
