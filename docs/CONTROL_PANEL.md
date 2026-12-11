@@ -1,33 +1,71 @@
 # Control panel
 
 One local web page for connecting to the robot, recording planned trajectories,
-teleoperating the arms with the leader and running the NEXT compliance demo. It
-replaces typing endpoint URLs before launch.
+teleoperating with optional leader force feedback, and running the NEXT compliance
+demo. It replaces typing endpoint URLs before launch.
 
 ```bash
 bash scripts/panel.sh
 open http://127.0.0.1:8765/
 ```
 
-`panel.sh` reads `configs/local/panel.json` (not tracked). Every field is optional;
-command-line options of `preview_next_trajectories.py --serve` override it.
+## Setup
+
+The team hardware setup targets Apple Silicon Macs running macOS 14 or newer.
+Install Xcode Command Line Tools and `uv`, then run from the repository root:
+
+```bash
+bash scripts/setup_panel.sh --deployment eecs206a
+bash scripts/panel.sh
+```
+
+Setup installs the simulation/native libraries, hardware SDK, leader reader and
+NEXT inference dependencies in `.venv`. It copies the explicit
+[team deployment](../deployments/eecs206a/README.md) without overwriting existing
+local settings, calibration or models. It opens no robot connections. For a
+setup report without installing or copying anything:
+
+```bash
+bash scripts/setup_panel.sh --check
+```
+
+For another robot, omit `--deployment` and supply its verified mapping and model.
+A copied team mapping is not evidence that another robot has the same joint zero.
+The Connection page can open without a mapping, checkpoint or trajectory gallery;
+operations that need them stay unavailable until the files are valid.
+
+| Input | Used by |
+| --- | --- |
+| `configs/local/panel.json` (optional) | Remembering local choices |
+| Verified POSITION mapping and any files it references | Teleop, Compliance, trajectory recording and Return to zero |
+| NEXT checkpoint, usually `runs/*/best.pt` | Compliance, torque monitoring and optional leader force feedback |
+| Leader calibration in `configs/local/leader_arm/` | Teleop |
+| A completed trajectory preview | Trajectory selection and recording only |
+
+**Scan** uses macOS's `dns-sd`; the interface selector reads `ifconfig`. Choose the
+interface connected to the robot, then **Scan → Check → Confirm**. This saves the
+local interface and discovered endpoints. Do not use another laptop's interface
+name as a default. Linux discovery and other hardware platforms require separate
+validation; simulator support is described in [STANDALONE.md](STANDALONE.md).
+
+`panel.sh` reads `configs/local/panel.json`. Command-line options override its
+values. Paths under the repository should be relative to its root. A typical
+configuration is:
 
 ```json
 {
-  "output": "path/to/planned_gallery",
-  "recordings": "runs/hardware_recordings",
   "mapping": "configs/local/position_mapping_review.json",
-  "interface": "en7",
-  "arm_host": "hexfellow-<arm controller id>",
-  "lift_host": "hexfellow-<lift controller id>"
+  "checkpoint": "runs/next_hw_20261208_qv/best.pt",
+  "recordings": "runs/hardware_recordings"
 }
 ```
 
-The panel adds the confirmed `endpoints`, the `leader_port` and the `checkpoint` last
-used on the Compliance page to this file, and replaces `output` and `recordings` when
-another trajectory folder is chosen on the Trajectory page. The
-confirmation itself is not saved: each launch checks and confirms again. Passing all
-three of `--left-url`, `--right-url` and `--theta-url` skips that step, as before.
+The panel remembers the selected network interface, controller names and
+endpoints, leader port, checkpoint and trajectory folder. Connection confirmation
+is not saved: each launch checks and confirms again. Existing configurations with
+an `output` gallery still work. If a saved gallery is missing, the panel starts
+without it. A copied gallery may contain paths to its creator's source data;
+regenerate it locally or transfer its dependencies before replaying trajectories.
 
 ## Connection
 
@@ -37,8 +75,9 @@ three of `--left-url`, `--right-url` and `--theta-url` skips that step, as befor
    `lift_host`, or by a read-only identification when either is not saved.
 2. **Check** pings each endpoint, opens its port and identifies the device through
    a read-only SDK connection. Right is 8439 and left is 9439 unless changed.
-3. **Confirm** unlocks the other pages. Without the lift, only the zero check and
-   teleoperation are available.
+3. **Confirm** unlocks the available operations. Both arms are needed for
+   Compliance; the lift is not. Trajectory recording and Return to zero also need
+   the lift. Each operation still checks its required mapping and model files.
 
 **Release left/right arm** releases one arm for the mechanical zero check. It uses the gated
 zero-torque session in `manual_release.py` rather than the vendor's
@@ -72,7 +111,7 @@ The recording page described in [NEXT_TRAJECTORY_PREVIEW.md](NEXT_TRAJECTORY_PRE
 Its title is the trajectory directory, which is read again on every load.
 
 **Trajectory folder** lists every completed preview in the repository, in `runs/` and
-beside the folder the panel was launched with. Choosing one shows its trajectories and
+beside the folder the panel was launched with, if any. Choosing one shows its trajectories and
 records from it; the next launch opens the same folder. It cannot be changed while
 anything runs or while a recording waits for review, and a start-pose check made in
 one folder does not carry over to another. The page shows where recordings go:
@@ -87,8 +126,9 @@ keeps blocking motion after the switch.
 ## Teleop
 
 - **Return to zero** moves both arms to the chosen pose at no more than 5°/s per joint. The
-  path is a straight blend in joint space. It is screened for collisions in the
-  saved simulation model at the measured lift height and checked against the SDK
+  path is a straight blend in joint space. It is screened for collisions at the measured
+  lift height in the simulation model saved with the trajectory folder, or, without one,
+  the same model built from the robot assets of this checkout, and checked against the SDK
   limits before anything moves; a path with contact is refused, not replanned.
   Two poses: the leader's reference pose (arms hanging), and the mechanical zero
   (all SDK angles 0, which on this robot stretches both arms out to the sides).
@@ -107,6 +147,20 @@ keeps blocking motion after the switch.
 - **Confirm no contact and export** turns a take into training data, as train or
   validation, while teleop is stopped. A take that is not exported is never trained on.
   See [Recording takes](LEADER_HARDWARE_TELEOP.md#recording-takes).
+- **Force feedback** is off by default. It sends NEXT's estimated external joint
+  torque back to the leader and requires **Both** arms, a compatible model from the
+  Compliance page's list, and a gain. Complete the
+  [leader feedback checks](LEADER_FORCE_FEEDBACK.md#commissioning-order) before
+  enabling it; the estimate and the leader's current-to-torque conversion are not
+  calibrated force measurements. Following waits until the model is ready, about
+  3 s with both arms still. In a session started with feedback, its switch and gain
+  act at once. The Force feedback card shows the estimated robot torque and the
+  torque sent to each leader joint; shading shows the deadband, a full bar its cap.
+  The caps limit the commanded leader torque, not contact force on the robot.
+
+Leader force feedback changes what the operator feels while following. The
+**Compliance** page instead makes the robot yield through joint-space admittance;
+these are separate session modes.
 
 Each joint shows measured speed and acceleration. A full bar is the limit set for the
 session, the notch is the commanded value. From 80% the joint is marked near its
@@ -124,11 +178,10 @@ place of the keyboard. It needs both arms confirmed on the Connection page; not 
 lift and not the leader.
 
 - **Model** lists `runs/*/best.pt`. The model's contract is checked before any
-  endpoint opens; a model trained with the tracking-error input cannot estimate a push.
-- **Start monitor** observes only: no arm is taken and nothing is sent, so it asks for
-  no confirmation. The page shows, per joint, the torque the model estimates from
-  outside. Use it first, with the arms still and then moved by hand through the
-  controller's own hold, to see that the estimate stays inside the deadband.
+  endpoint opens. An incompatible model is refused with its contract error.
+- **Start monitor** observes only: it takes no arm ownership and sends no motor
+  commands. Keep both arms stationary and untouched through startup. Inspect the
+  per-joint estimates, resting bias and feedback freshness before enabling compliance.
 - **Start compliance** takes both arms and holds them in POSITION (asks for
   confirmation: zero checked, area clear, fixed support, E-stop, estimator checked in
   Monitor). Nothing yields yet. Keep the arms still and untouched until the page says
@@ -150,9 +203,17 @@ lift and not the leader.
 - **Open the torque display** is the script's read-only dashboard, on a port of its own
   while the session runs.
 
+NEXT first computes `measured motor torque - predicted free-motion torque`. The
+controller subtracts a fixed startup bias and reverses the sign to estimate torque
+applied **to** the robot. That bias removes a resting offset; it does not improve
+the learned model or remove motion-dependent errors. Raw and bias-corrected
+residuals remain available in the torque display and saved diagnostics. See the
+[estimator convention](NEXT_HARDWARE_DEMOS.md) before comparing measurements.
+
 Each session is saved in `runs/next_compliance/panel_<time>_<mode>` with the same files
-as a terminal session. Started from the panel it has run only against recorded
-feedback, not on the robot.
+as a terminal session. See [the hardware demo record](NEXT_HARDWARE_DEMOS.md) for
+measured sessions and limitations. A successful setup or checkpoint check does not
+validate the estimator or controller on another laptop.
 
 ## Stopping
 

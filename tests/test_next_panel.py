@@ -619,6 +619,80 @@ def test_a_folder_is_not_switched_under_a_running_or_unreviewed_recording(folder
     assert folders.args.output == tmp_path/'runs/sweeps_preview'
 
 
+def test_without_a_folder_one_can_be_chosen_and_home_builds_its_model(tmp_path, monkeypatch):
+    monkeypatch.setattr(next_panel, 'Child', FakeChild)
+    monkeypatch.setattr(next_panel, 'ROOT', tmp_path)
+    gallery(tmp_path/'runs/multi_preview', 'c')
+    args = SimpleNamespace(output=None, recordings=tmp_path/'runs/hardware_recordings', mapping=MAPPING,
+                           left_url=None, right_url=None, theta_url=None, settings={},
+                           panel_config=tmp_path/'panel.json')
+    panel = next_panel.Panel(args, [], None, None)
+    built = []
+    monkeypatch.setattr(next_panel, 'build_screening_model', lambda: built.append(1) or 'model')
+    assert panel.home.screening_plant() == panel.home.screening_plant() == 'model' and built == [1]
+    rows = panel.galleries.choices()
+    assert [(row['name'], row['current'], row['recordings']) for row in rows] == [
+        ('multi_preview', False, 'runs/multi_hardware')]
+    panel.submit(dict(action='gallery', path='runs/multi_preview'))
+    assert args.output == (tmp_path/'runs/multi_preview').resolve()
+    assert args.recordings == (tmp_path/'runs/multi_hardware').resolve()
+    # A folder's own saved model replaces the built one.
+    assert panel.home.screening_plant() == tmp_path/'runs/multi_preview/data/plant.mjb'
+
+
+@pytest.mark.parametrize('mapping_kind', ['unset', 'missing', 'malformed'])
+def test_fresh_checkout_allows_connection_but_blocks_mapped_activities(tmp_path, monkeypatch, mapping_kind):
+    monkeypatch.setattr(next_panel, 'ROOT', tmp_path)
+    monkeypatch.setattr(next_panel, 'Child', FakeChild)
+    mapping = None if mapping_kind == 'unset' else tmp_path/'mapping.json'
+    if mapping_kind == 'malformed':
+        mapping.write_text('{"schema_version": 1}')
+    args = SimpleNamespace(output=None, recordings=tmp_path/'recordings', mapping=mapping,
+                           left_url=None, right_url=None, theta_url=None, settings={},
+                           panel_config=tmp_path/'panel.json')
+    fresh = next_panel.Panel(args, [], None, None)
+    assert fresh.status()['setup']['mapping_error']
+    assert fresh.status()['poses'] == {}
+    # Read-only discovery and confirmation work before robot-specific setup.
+    check(fresh, monkeypatch, left=True, right=True, lift=True)
+    fresh.submit(dict(action='confirm'))
+    assert fresh.connection.status()['confirmed']
+    for action in ('monitor', 'teleop', 'home', 'compliance'):
+        with pytest.raises(ValueError, match='mapping'):
+            fresh.submit(dict(action=action, confirmed=True))
+    with pytest.raises(ValueError, match='mapping'):
+        fresh.record('check', 0, False)
+    assert fresh.activity() is None
+    fresh.stop()  # Stop must remain available even when setup is incomplete.
+
+
+def test_home_action_without_gallery_reaches_collision_screened_home(panel, monkeypatch):
+    connect(panel)
+    panel.home.plant = None
+    requested = []
+    monkeypatch.setattr(panel.home, 'start', requested.append)
+    panel.submit(dict(action='home', pose='mechanical', confirmed=True))
+    assert requested == ['mechanical']
+
+
+def test_the_built_screening_model_is_the_collection_plant():
+    pytest.importorskip('mujoco')
+    from hexfellow_deploy.robot.joints import JOINTS
+    from next_preview_recording import screen_poses
+    model = next_panel.build_screening_model()
+    names = {model.joint(index).name for index in range(model.njnt)}
+    assert set(JOINTS) | {f'{side}_jaw_{finger}' for side in ('left', 'right') for finger in ('positive', 'negative')} <= names
+    # The base, which screening does not set, stays at the origin as in every collection.
+    initial = model.key_qpos[model.key('initial').id]
+    assert all(initial[model.joint(name).qposadr[0]] == 0 for name in ('mobile_base_x', 'mobile_base_y', 'mobile_base_yaw'))
+    zero = next_panel.zero_poses(MAPPING)['mechanical']
+    screen_poses(model, zero[None], [.2], lambda: False)
+    folded = zero.copy()
+    folded[1] = 2.  # left J2 swung into the body
+    with pytest.raises(ValueError, match='contact'):
+        screen_poses(model, folded[None], [.2], lambda: False)
+
+
 def test_a_pose_hold_survives_switching_folders(folders, tmp_path):
     (tmp_path/'somewhere/else').mkdir(parents=True)
     (tmp_path/'somewhere/else/position_pose_hold.txt').write_text('Verify the left arm pose')
@@ -758,3 +832,36 @@ def test_compliance_console_arms_nothing_by_itself_and_reports_the_estimate():
     assert line['leashed'] == ['RJ2'] and line['dashboard'].endswith(':5000') and not line['panel_lost']
     held = json.loads(console.line(dict(state='hold', reason='operator', elapsed_s=5.)))
     assert held['hold_reason'] == 'operator' and line['hold_reason'] is None
+
+
+# --- teleop with force feedback -------------------------------------------------------
+
+def test_teleop_with_force_feedback_passes_the_model_and_gain(model, tmp_path):
+    model.submit(dict(TELEOP, feedback=True, checkpoint='runs/model_a/best.pt', feedback_gain=.15))
+    child = FakeChild.last
+    sys.path.insert(0, str(ROOT/'leader_tools'))
+    from run_leader_hardware import build_parser
+    parsed = build_parser().parse_args(child.command[2:])
+    assert parsed.feedback and parsed.arms == 'both' and parsed.feedback_gain == .15
+    assert parsed.checkpoint == tmp_path/'runs/model_a/best.pt'
+    assert json.loads((tmp_path/'panel.json').read_text())['checkpoint'] == 'runs/model_a/best.pt'
+    model.submit(dict(action='teleop-feedback', gain=.2))
+    model.submit(dict(action='teleop-feedback', enabled=False))
+    assert child.sent == ['feedback-gain 0.2', 'feedback-off']
+    with pytest.raises(ValueError, match='gain'):
+        model.submit(dict(action='teleop-feedback', gain=.9))
+
+
+@pytest.mark.parametrize('extra,message', [(dict(arms='left'), 'both arms'), (dict(checkpoint='runs/other/best.pt'), 'model'),
+                                           (dict(feedback_gain=.6), 'gain'), (dict(feedback_gain='x'), 'gain')])
+def test_force_feedback_needs_both_arms_a_listed_model_and_a_gain_in_range(model, extra, message):
+    with pytest.raises(ValueError, match=message):
+        model.submit({**TELEOP, 'feedback': True, 'checkpoint': 'runs/model_a/best.pt', 'feedback_gain': .1, **extra})
+    assert model.activity() is None
+
+
+def test_teleop_without_feedback_has_no_feedback_controls(model):
+    model.submit(TELEOP)
+    assert '--feedback' not in FakeChild.last.command
+    with pytest.raises(ValueError, match='force feedback'):
+        model.submit(dict(action='teleop-feedback', enabled=True))

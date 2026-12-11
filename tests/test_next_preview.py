@@ -1,6 +1,7 @@
 """Offline replay must preserve sample timing and joint identity."""
 import importlib.util
 import json
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -10,6 +11,32 @@ import pytest
 spec = importlib.util.spec_from_file_location('next_preview', Path(__file__).resolve().parents[1]/'scripts/preview_next_trajectories.py')
 preview = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(preview)
+
+
+@pytest.mark.parametrize('stale_gallery', [False, True])
+def test_serve_starts_without_local_mapping_or_gallery(tmp_path, monkeypatch, stale_gallery):
+    sys.path.insert(0, str(Path(preview.__file__).parent))
+    import next_panel
+    config = tmp_path/'panel.json'
+    config.write_text(json.dumps({'output': str(tmp_path/'old_gallery')} if stale_gallery else {}))
+    started = []
+    monkeypatch.setattr(next_panel, 'serve', lambda args, *unused: started.append(args))
+    monkeypatch.setattr(sys, 'argv', ['preview', '--serve', '--panel-config', str(config)])
+    preview.main()
+    assert len(started) == 1
+    assert started[0].output is None and started[0].mapping is None
+    assert started[0].recordings.name == 'hardware_recordings'
+
+
+def test_serve_reports_malformed_settings_before_starting(tmp_path, monkeypatch, capsys):
+    sys.path.insert(0, str(Path(preview.__file__).parent))
+    config = tmp_path/'panel.json'
+    config.write_text('[]')
+    monkeypatch.setattr(sys, 'argv', ['preview', '--serve', '--panel-config', str(config)])
+    with pytest.raises(SystemExit) as ended:
+        preview.main()
+    assert ended.value.code == 2
+    assert 'settings must be a JSON object' in capsys.readouterr().err
 
 
 def test_replay_never_selects_future_sample():

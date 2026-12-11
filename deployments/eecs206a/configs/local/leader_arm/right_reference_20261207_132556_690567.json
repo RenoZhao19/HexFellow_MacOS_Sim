@@ -1,0 +1,93 @@
+{
+  "schema_version": 1,
+  "side": "right",
+  "calibrated": false,
+  "ids": [
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17
+  ],
+  "captured_utc": "2026-12-07T21:25:56.686107+00:00",
+  "motor_inventory": [
+    {
+      "id": 11,
+      "model_number": 1030,
+      "joint": "maver_x4_asm_7_urdf_SLDASM2_joint_1",
+      "firmware": 50,
+      "drive_mode": 0,
+      "operating_mode": 3,
+      "homing_offset": 0
+    },
+    {
+      "id": 12,
+      "model_number": 1030,
+      "joint": "maver_x4_asm_7_urdf_SLDASM2_joint_2",
+      "firmware": 50,
+      "drive_mode": 0,
+      "operating_mode": 3,
+      "homing_offset": 0
+    },
+    {
+      "id": 13,
+      "model_number": 1220,
+      "joint": "maver_x4_asm_7_urdf_SLDASM2_joint_3",
+      "firmware": 53,
+      "drive_mode": 0,
+      "operating_mode": 3,
+      "homing_offset": 0
+    },
+    {
+      "id": 14,
+      "model_number": 1220,
+      "joint": "maver_x4_asm_7_urdf_SLDASM2_joint_4",
+      "firmware": 53,
+      "drive_mode": 0,
+      "operating_mode": 3,
+      "homing_offset": 0
+    },
+    {
+      "id": 15,
+      "model_number": 1220,
+      "joint": "maver_x4_asm_7_urdf_SLDASM2_joint_5",
+      "firmware": 52,
+      "drive_mode": 0,
+      "operating_mode": 3,
+      "homing_offset": 0
+    },
+    {
+      "id": 16,
+      "model_number": 1220,
+      "joint": "maver_x4_asm_7_urdf_SLDASM2_joint_6",
+      "firmware": 53,
+      "drive_mode": 0,
+      "operating_mode": 3,
+      "homing_offset": 0
+    },
+    {
+      "id": 17,
+      "model_number": 1220,
+      "joint": "maver_x4_asm_7_urdf_SLDASM2_joint_7",
+      "firmware": 52,
+      "drive_mode": 0,
+      "operating_mode": 3,
+      "homing_offset": 0
+    }
+  ],
+  "reference_counts": [
+    16,
+    4095,
+    2064,
+    3082,
+    960,
+    3046,
+    3029
+  ],
+  "reference_joint_rad": null,
+  "signs": null,
+  "note": "Stationary leader pose assigned to the existing software reference angles. No motor settings changed; visual pose alignment awaits confirmation.",
+  "hardware_checks": "DYNAMIXEL Wizard"
+}

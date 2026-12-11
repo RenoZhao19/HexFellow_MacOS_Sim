@@ -34,21 +34,23 @@ jobs:
       - name: Install Linux compiler and offscreen rendering libraries
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y build-essential libegl1 libgl1 libgl1-mesa-dri
-      - name: Build simulator and native collision kernel
-        run: ./scripts/setup_sim.sh
+      - name: Set up the panel and team deployment on a fresh checkout
+        run: bash scripts/setup_panel.sh --deployment eecs206a
       - name: Confirm native architecture and binary imports
         env:
           EXPECTED_ARCH: ${{ matrix.architecture }}
         run: |
-          .venv/bin/python -c "import os, platform; assert platform.machine() == os.environ['EXPECTED_ARCH']; import pinocchio, hppfcl, _hexfellow_collision_kernel, mujoco"
-      - name: Install optional wire-format, leader and export test dependencies
-        run: uv pip install --python .venv/bin/python 'hex-device==1.4.10' 'dynamixel-sdk==4.1.0' 'pyserial==3.5' 'h5py>=3.10,<4'
-      - name: Install NEXT inference dependency on Linux
+          .venv/bin/python -c "import os, platform; assert platform.machine() == os.environ['EXPECTED_ARCH']; import qpsolvers, hppfcl, _hexfellow_collision_kernel, mujoco, pinocchio"
+      - name: Install optional export test dependency
+        run: uv pip install --python .venv/bin/python 'h5py>=3.10,<4'
+      - name: Install browser test dependency on Linux
         if: runner.os == 'Linux'
-        run: uv pip install --python .venv/bin/python 'torch==2.5.1' --index-url https://download.pytorch.org/whl/cpu
-      - name: Install NEXT inference dependency on macOS
-        if: runner.os == 'macOS'
-        run: uv pip install --python .venv/bin/python 'torch==2.5.1'
+        run: |
+          uv pip install --python .venv/bin/python 'playwright==1.56.0'
+          .venv/bin/python -m playwright install --with-deps chromium
+      - name: Panel browser smoke test without hardware
+        if: runner.os == 'Linux'
+        run: .venv/bin/python scripts/smoke_panel.py --output runs/ci-panel
       - name: Runtime and controller tests
         run: .venv/bin/python -m pytest tests -q
       - name: Leader mapping and simulation input tests without devices
@@ -71,4 +73,5 @@ jobs:
           path: |
             runs/ci-default/*.json
             runs/ci-spawn/*.json
+            runs/ci-panel/**
           if-no-files-found: ignore

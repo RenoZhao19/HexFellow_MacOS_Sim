@@ -3,7 +3,8 @@
 
 Takes the same arguments and runs the same session. Starting it arms following, so
 the robot follows as soon as the leader matches it. Commands are the lines
-``resume``, ``hold``, ``finish``, ``cancel``, ``record-start``, ``record-stop`` and the
+``resume``, ``hold``, ``finish``, ``cancel``, ``record-start``, ``record-stop``,
+``feedback-on``, ``feedback-off``, ``feedback-gain <leader Nm per robot Nm>`` and the
 panel's ``alive``. There is no time limit unless --seconds sets one: if the panel goes
 quiet or closes the pipe, the session finishes; if it cannot, it brakes.
 """
@@ -21,6 +22,13 @@ EVENTS = ('resume', 'hold', 'finish', 'record-start', 'record-stop')
 ALIVE_TIMEOUT_S = 1.5
 FINISH_TIMEOUT_S = 2.
 PERIOD_S = .05
+
+
+def feedback_line(view):
+    """The force feedback view, JSON-ready: arrays become lists, non-finite values None."""
+    if not view:
+        return None
+    return {key: numbers(value) if isinstance(value, np.ndarray) else value for key, value in view.items()}
 
 
 class PanelConsole(Console):
@@ -52,6 +60,13 @@ class PanelConsole(Console):
             self.cancel.set()
         elif name in EVENTS:
             self.events.put(name)
+        elif name in ('feedback-on', 'feedback-off'):
+            self.feedback.set(enabled=name == 'feedback-on')
+        elif name.startswith('feedback-gain '):
+            try:
+                self.feedback.set(gain=float(name.split()[1]))
+            except (IndexError, ValueError):
+                pass  # the panel checks the value before sending it
 
     def supervise(self):
         """Finish once the panel is gone, and brake if that does not end the session."""
@@ -76,7 +91,7 @@ class PanelConsole(Console):
             offsets_deg=degrees(status.get('offsets_rad')), tolerance_deg=degrees(status.get('tolerance_rad')),
             tracking_error_rad=status.get('tracking_error_rad'), limited=status.get('limited'),
             leashed=status.get('leashed'), recording=status.get('recording'), motion=self.motion.take(),
-            panel_lost=self.lost_at is not None), default=float)
+            feedback=feedback_line(self.feedback_view()), panel_lost=self.lost_at is not None), default=float)
 
     def _run(self):
         shown = None
