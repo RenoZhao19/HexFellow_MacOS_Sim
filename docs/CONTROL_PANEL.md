@@ -150,6 +150,9 @@ keeps blocking motion after the switch.
 - **Confirm no contact and export** turns a take into training data, as train or
   validation, while teleop is stopped. A take that is not exported is never trained on.
   See [Recording takes](LEADER_HARDWARE_TELEOP.md#recording-takes).
+- **Delete** takes a take out of the list and out of the training data, exported or
+  not, while teleop is stopped. Its folder moves to `runs/next_teleop_removed/`, where
+  training does not look; nothing is erased until that folder is deleted by hand.
 - **Force feedback** (both arms, a model from the Compliance page's list, a gain) pushes
   the leader with the outside torque the model estimates on the robot
   ([LEADER_FORCE_FEEDBACK.md](LEADER_FORCE_FEEDBACK.md)). Following waits until the model

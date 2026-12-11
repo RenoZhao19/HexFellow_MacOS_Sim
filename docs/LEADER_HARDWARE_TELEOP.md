@@ -196,6 +196,9 @@ runs/next_teleop/<session>/take_001/
   2 ms timer loop on this computer by at most 15 ms, against leases of 150 ms.
 - Nothing detects contact. Self-collision is not screened during teleoperation, so
   the operator confirms each take before export.
+- The panel's Delete moves a take's folder to `runs/next_teleop_removed/<session>/`.
+  Training reads every exported take under the folder it is given, so a take that should
+  not be trained on must leave `runs/next_teleop`; moving it back restores it.
 
 Train on everything exported, each take in the split chosen for it:
 

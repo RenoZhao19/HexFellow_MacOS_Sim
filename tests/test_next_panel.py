@@ -407,6 +407,55 @@ def test_a_failed_export_is_reported(panel):
     assert name in state['takes']['error'] and state['takes']['rows'][0]['split'] is None and state['activity'] is None
 
 
+def test_a_deleted_take_leaves_the_list_and_the_training_data_but_not_the_disk(panel):
+    kept = recorded(panel)
+    gone = recorded(panel, take='take_002', duration_s=30.)
+    other = recorded(panel, session='20261207_180000_000000')
+    for name in (gone, other):  # exported takes can be deleted too
+        (panel.takes.root/name/'training').mkdir()
+        (panel.takes.root/name/'training/manifest.json').write_text(json.dumps(dict(split_role='train')))
+    (panel.takes.root/gone/'next_raw').mkdir()
+    (panel.takes.root/gone/'next_raw/events.jsonl.gz').write_bytes(b'recording')
+    panel.takes.refresh()
+    assert panel.status()['takes']['totals']['train'] == dict(takes=2, seconds=90.)
+    request = dict(action='delete-take', take=gone, confirmed=True)
+    for bad in (dict(confirmed=None), dict(take='../../elsewhere'), dict(take=None), dict(take='20261207_170000_000000')):
+        with pytest.raises(ValueError):
+            panel.submit(dict(request, **bad))
+    assert (panel.takes.root/gone).is_dir()
+    panel.submit(request)
+    state = panel.status()['takes']
+    assert [row['id'] for row in state['rows']] == [other, kept]
+    assert state['totals']['train'] == dict(takes=1, seconds=60.)
+    removed = panel.takes.root.with_name(panel.takes.root.name+'_removed')
+    assert state['removed'] == 'runs/next_teleop_removed'
+    # The recording is kept, where training does not look for it.
+    assert (removed/gone/'next_raw/events.jsonl.gz').read_bytes() == b'recording'
+    assert not (panel.takes.root/gone).exists()
+    assert [path.parent.parent.name for path in panel.takes.root.rglob('training/manifest.json')] == ['take_001']
+    with pytest.raises(ValueError, match='not found'):
+        panel.submit(request)
+    # The last take of a session takes the session folder with it.
+    panel.submit(dict(request, take=other))
+    assert not (panel.takes.root/other).parent.exists() and (removed/other/'take.json').is_file()
+    # A take of the same name recorded and deleted later does not replace the first.
+    recorded(panel, take='take_002')
+    panel.takes.refresh()
+    panel.submit(request)
+    assert len(list((removed/gone).parent.glob('take_002*'))) == 2
+    assert [row['id'] for row in panel.status()['takes']['rows']] == [kept]
+
+
+def test_takes_are_not_deleted_while_teleop_runs(panel):
+    connect(panel)
+    name = recorded(panel)
+    panel.takes.refresh()
+    panel.submit(TELEOP)
+    with pytest.raises(ValueError, match='Teleop is running'):
+        panel.submit(dict(action='delete-take', take=name, confirmed=True))
+    assert (panel.takes.root/name).is_dir()
+
+
 def test_a_regenerated_gallery_needs_a_new_check(panel):
     new = [dict(index=3, data_path='/elsewhere/next_data.npz')]
     panel.recorder.checked, panel.recorder.state = dict(index=0), dict(phase='ready_to_record', index=0)

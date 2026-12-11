@@ -34,7 +34,7 @@
   <p id="record-detail"></p>
   <div class="alert" id="record-error" role="alert"></div>
   <p class="quiet">Recording starts and stops on its own while teleop runs; each recording is a separate take. Stop teleop keeps the take being recorded, Brake now or a fault does not.</p>
-  <div class="wide" id="takes" hidden><table><thead><tr><th>Take</th><th>Recorded</th><th>Length</th><th>Training data</th></tr></thead><tbody id="take-rows"></tbody></table>
+  <div class="wide" id="takes" hidden><table><thead><tr><th>Take</th><th>Recorded</th><th>Length</th><th>Training data</th><th></th></tr></thead><tbody id="take-rows"></tbody></table>
     <p class="quiet" id="take-totals"></p></div>
 </section>
 <section class="card" id="feedback-card" hidden>
@@ -213,10 +213,19 @@
         };
         cell.className = 'row'; cell.style.margin = 0; cell.append(split, button);
       }
+      const remove = document.createElement('button');
+      remove.textContent = 'Delete'; remove.className = 'stop'; remove.disabled = !idle;
+      remove.setAttribute('aria-label', 'Delete ' + row.id);
+      remove.onclick = () => {
+        if (confirm(`Delete ${row.id}?\n\nIt leaves this list` + (row.split ? ` and the ${row.split} data` : '')
+            + `. Its files move to ${s.takes.removed} and stay there until that folder is deleted.`))
+          panel.send('delete-take', {take:row.id, confirmed:true});
+      };
+      tr.insertCell().append(remove);
       return tr;
     }));
     const total = name => `${name} ${s.takes.totals[name].takes} (${clock(s.takes.totals[name].seconds)})`;
-    $('take-totals').textContent = `Exported takes: ${total('train')} · ${total('validation')}. Export is available while teleop is stopped. Saved in ${s.takes.root}`
+    $('take-totals').textContent = `Exported takes: ${total('train')} · ${total('validation')}. Export and Delete are available while teleop is stopped. Saved in ${s.takes.root}`
       + (s.takes.count > s.takes.rows.length ? ` (showing the newest ${s.takes.rows.length} of ${s.takes.count})` : '');
   }
   let poseKey = '';

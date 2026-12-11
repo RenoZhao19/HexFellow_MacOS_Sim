@@ -788,6 +788,11 @@ class Takes:
         self.rows, self.exporting, self.error = [], None, None
         self.refresh()
 
+    @property
+    def removed(self):
+        """Where deleted takes go. Outside ``root``: training reads every exported take under it."""
+        return self.root.with_name(self.root.name+'_removed')
+
     def busy(self):
         return self.worker is not None and self.worker.is_alive()
 
@@ -812,6 +817,7 @@ class Takes:
                       for split in ('train', 'validation')
                       for rows in [[row for row in self.rows if row['split'] == split]]}
             return dict(rows=self.rows[:self.SHOWN], count=len(self.rows), totals=totals, root=os.path.relpath(self.root, ROOT),
+                        removed=os.path.relpath(self.removed, ROOT),
                         exporting=self.exporting if self.busy() else None, error=self.error)
 
     def export(self, name, split):
@@ -830,6 +836,24 @@ class Takes:
             export_training(self.root/name, split)
         except Exception as error:
             self.error = f'{name}: {error}'
+        self.refresh()
+
+    def delete(self, name):
+        """Take a take out of the list and out of the training data, exported or not.
+
+        Its folder moves to ``removed`` and is not erased: a recording on the robot cannot be
+        made again, and this is one click on a web page.
+        """
+        if next((row for row in self.rows if row['id'] == name), None) is None:
+            raise ValueError('This take was not found')
+        source, target = self.root/name, self.removed/name
+        if target.exists():
+            target = target.with_name(f'{target.name}_{datetime.now():%Y%m%d_%H%M%S_%f}')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        source.rename(target)
+        with suppress(OSError):
+            source.parent.rmdir()  # the session folder, once its last take has gone
+        self.error = None
         self.refresh()
 
 
@@ -1060,6 +1084,10 @@ class Panel:
                 if body.get('confirmed') is not True:
                     raise ValueError('Operator confirmation is required')
                 self.takes.export(body.get('take'), body.get('split'))
+            elif action == 'delete-take':
+                if body.get('confirmed') is not True:
+                    raise ValueError('Operator confirmation is required')
+                self.takes.delete(body.get('take'))
             elif action == 'monitor':
                 # Observation only: no arm is taken and nothing is sent, so no confirmation.
                 self.seen = time.monotonic()
