@@ -20,8 +20,24 @@ such as the one the compliance demo loads. That trainer has the same three input
 its `q, qdot` model in that one input and not in the gravity term. To compare inputs on
 equal data, train with `--reuse-split-checkpoint` pointing at an existing checkpoint: it
 keeps exactly that checkpoint's training and validation recordings and ignores recordings
-exported since. The direction checkpoint (schema 5) is for offline scoring: the live
-estimators keep no direction state and refuse it.
+exported since, and copies of its own recordings. The hardware estimator
+(`hexfellow_deploy/next/live.py`) loads the direction checkpoint (schema 5) as well as the
+`q, qdot` one and carries the direction from sample to sample, and the gravity checkpoint
+below (schema 6) with the robot model built from this checkout's assets; see "Model
+contract" in `docs/NEXT_HARDWARE_DEMOS.md`. The simulated push demo still takes
+`q, qdot` only.
+
+`--architecture independent-direction-gravity --plant PLANT.mjb` (schema 6) is C in full:
+the direction inputs, with the networks predicting motor torque minus the gravity torque of
+the robot model (`hexfellow_deploy/next/gravity.py`, measured joint positions only). The
+checkpoint stores that torque at eight fixed poses. Loading it needs the same model
+(`score --plant`, `evaluate --plant`) and fails with any model whose torques differ, so
+no consumer can take the residual for motor torque.
+On the hardware recordings of 2026-12-08 it lowers the free-motion error of the direction
+checkpoint from 0.347 to 0.291 Nm on validation and from 0.399 to 0.320 Nm on the 16 test
+recordings. On the known-weight holds of 2026-12-09 it is no closer to the formula than
+the direction checkpoint (mean distance on J1 to J4 0.66 against 0.63 Nm, five trials at
+one pose): see `runs/next_weight_eval_20261211_gravity/results/summary.md`.
 
 The weight recordings are test data only. They are never used for training, and they are
 **never exported on the Trajectory page**: that button means "no contact" and writes a

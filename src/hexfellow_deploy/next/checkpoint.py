@@ -3,8 +3,13 @@
 Schema 1/2: legacy shared LSTM with [q, qdot, q_cmd-q].
 Schema 3: independent arm LSTMs with [q, qdot].
 Schema 4: independent arm LSTMs with [q, qdot, q-q_cmd].
-Schema 5: independent arm LSTMs with [q, qdot, last motion direction]. Offline
-only: the live consumers accept schema 3, and the push demo schema 2 or 3.
+Schema 5: independent arm LSTMs with [q, qdot, last motion direction].
+Schema 6: the inputs of schema 5; the networks predict motor torque minus the
+gravity torque of the robot model (see gravity.py). load_estimator needs that
+gravity model and returns an estimator of motor torque.
+The hardware estimator (live.py) takes schema 3, 5 or 6: it carries the direction
+itself and builds the gravity model from this checkout's assets. The simulated
+push demo takes schema 2 or 3.
 Motor torque, contact truth and external force are never predictor inputs.
 """
 from __future__ import annotations
@@ -12,6 +17,7 @@ from __future__ import annotations
 import numpy as np
 import torch
 
+from .gravity import NETWORK_OUTPUT, check_gravity
 from .model import IndependentArmTorqueEstimator, TorqueEstimator
 
 
@@ -22,12 +28,14 @@ INDEPENDENT_ARCHITECTURE = "independent_arms_lstm"
 DIRECTION_FEATURE_ORDER = ["q", "qdot", "last_motion_direction"]
 INDEPENDENT_ERROR_ARCHITECTURE = "independent_arms_error_lstm"
 INDEPENDENT_DIRECTION_ARCHITECTURE = "independent_arms_direction_lstm"
+GRAVITY_DIRECTION_ARCHITECTURE = "independent_arms_direction_gravity_lstm"
 # A joint counts as moving above this measured speed. At rest the reported speed stays
 # below 0.0003 rad/s on the hardware recordings, a tenth of this.
 MOTION_DIRECTION_THRESHOLD_RAD_S = .003
 SUITE_SCHEMAS = {3: (INDEPENDENT_ARCHITECTURE, STATE_FEATURE_ORDER),
                  4: (INDEPENDENT_ERROR_ARCHITECTURE, ERROR_FEATURE_ORDER),
-                 5: (INDEPENDENT_DIRECTION_ARCHITECTURE, DIRECTION_FEATURE_ORDER)}
+                 5: (INDEPENDENT_DIRECTION_ARCHITECTURE, DIRECTION_FEATURE_ORDER),
+                 6: (GRAVITY_DIRECTION_ARCHITECTURE, DIRECTION_FEATURE_ORDER)}
 HEXFELLOW_JOINT_NAMES = [
     f"maver_x4_asm_7_urdf_{body}_joint_{joint}"
     for body in ("SLDASM", "SLDASM2") for joint in range(1, 8)
@@ -91,17 +99,40 @@ def make_features(q, qdot, q_cmd, feature_order, direction=None):
     return np.concatenate((position, velocity, error), axis=-1)
 
 
-def load_estimator(checkpoint):
+class GravityResidualEstimator(torch.nn.Module):
+    """Motor torque = network(window) + gravity(q in the window's last row).
+
+    Takes the normalized windows every other estimator takes, so a consumer that has passed
+    load_estimator a gravity model uses the result unchanged.
+    """
+
+    def __init__(self, network, gravity, mean, scale):
+        super().__init__()
+        self.network, self.gravity = network, gravity
+        self.register_buffer("q_mean", mean[:14].to(torch.float64).clone())
+        self.register_buffer("q_scale", scale[:14].to(torch.float64).clone())
+
+    def forward(self, history):
+        residual = self.network(history)
+        q = history[:, -1, :14].detach().cpu().to(torch.float64)*self.q_scale + self.q_mean
+        gravity = torch.from_numpy(np.asarray(self.gravity(q.numpy()), dtype=np.float64))
+        return residual + gravity.to(dtype=residual.dtype, device=residual.device)
+
+
+def load_estimator(checkpoint, gravity=None):
     """Return an evaluated model, mean, scale, feature order from a checked dict.
 
     Consumers load with torch.load(..., weights_only=True, map_location='cpu').
     Dataset identity checks remain in the offline evaluator/trainer; the live
     consumer additionally verifies the model's joint names against the robot.
+    A schema-6 checkpoint needs `gravity`, the callable its labels were made with
+    (gravity.PlantGravity of the same robot model); without it the load fails, so
+    a consumer that knows nothing of gravity cannot mistake the residual for torque.
     """
     if not isinstance(checkpoint, dict):
         raise ValueError("NEXT checkpoint must be a dictionary.")
     schema = checkpoint.get("schema_version", 1)
-    if isinstance(schema, bool) or not isinstance(schema, int) or schema not in (1, 2, 3, 4, 5):
+    if isinstance(schema, bool) or not isinstance(schema, int) or schema not in (1, 2, 3, 4, 5, 6):
         raise ValueError(f"Unsupported NEXT checkpoint schema_version: {schema!r}")
     names = checkpoint.get("joint_names")
     if (checkpoint.get("n_joints") != 14 or not isinstance(names, list)
@@ -118,9 +149,13 @@ def load_estimator(checkpoint):
     feature_order = checkpoint.get("feature_order")
     if schema in SUITE_SCHEMAS:
         expected_architecture, expected_features = SUITE_SCHEMAS[schema]
-        if (schema == 5 and checkpoint.get("motion_direction_threshold_rad_s")
+        if (schema in (5, 6) and checkpoint.get("motion_direction_threshold_rad_s")
                 != MOTION_DIRECTION_THRESHOLD_RAD_S):
-            raise ValueError("Schema 5 requires the motion direction threshold of this code.")
+            raise ValueError(f"Schema {schema} requires the motion direction threshold of this code.")
+        if schema == 6:
+            if checkpoint.get("network_output") != NETWORK_OUTPUT:
+                raise ValueError(f"Schema 6 requires network_output {NETWORK_OUTPUT!r}.")
+            check_gravity(checkpoint.get("gravity_model"), gravity)
         if (checkpoint.get("model_architecture") != expected_architecture
                 or feature_order != expected_features or names != HEXFELLOW_JOINT_NAMES):
             raise ValueError(f"Schema {schema} requires {expected_architecture}, "
@@ -155,5 +190,7 @@ def load_estimator(checkpoint):
         raise ValueError("Checkpoint weights do not match its declared architecture.") from error
     if not all(torch.isfinite(parameter).all() for parameter in model.parameters()):
         raise ValueError("Checkpoint weights overflow the model's floating-point representation.")
+    if schema == 6:
+        model = GravityResidualEstimator(model, gravity, mean, scale)
     model.eval()
     return model, mean, scale, list(feature_order)

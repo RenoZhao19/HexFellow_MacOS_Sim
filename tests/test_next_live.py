@@ -6,7 +6,8 @@ import numpy as np
 import pytest
 import torch
 
-from hexfellow_deploy.next.checkpoint import HEXFELLOW_JOINT_NAMES
+from hexfellow_deploy.next.checkpoint import (DIRECTION_FEATURE_ORDER, HEXFELLOW_JOINT_NAMES,
+                                              MOTION_DIRECTION_THRESHOLD_RAD_S, load_estimator, make_features)
 from hexfellow_deploy.next.live import CausalArmSampler, LiveTorqueEstimator
 from hexfellow_deploy.next.model import IndependentArmTorqueEstimator
 
@@ -73,7 +74,8 @@ def test_arms_and_measured_effort_are_isolated(checkpoint):
 
 
 @pytest.mark.parametrize("mutation", [
-    {"schema_version": 2}, {"schema_version": 4},
+    {"schema_version": 2}, {"schema_version": 4}, {"schema_version": 5}, {"schema_version": 6},
+    {"schema_version": True}, {"model_architecture": "independent_arms_direction_lstm"},
     {"feature_order": ["q", "qdot", "q_cmd_minus_q"]},
     {"joint_names": list(reversed(HEXFELLOW_JOINT_NAMES))},
     {"target_units": "A"}, {"sample_interval_s": .02},
@@ -230,3 +232,100 @@ def test_host_jitter_preserves_contiguous_100hz_history(checkpoint):
     assert len(emitted) > 260
     assert not any(ready[:49])
     assert all(ready[49:])
+
+
+# ----------------------------------------------------------------------------- direction checkpoint (schema 5)
+
+@pytest.fixture
+def direction_checkpoint(tmp_path):
+    torch.manual_seed(5)
+    data = dict(schema_version=5, model_architecture="independent_arms_direction_lstm",
+                feature_order=list(DIRECTION_FEATURE_ORDER), n_joints=14,
+                joint_names=list(HEXFELLOW_JOINT_NAMES), history=4,
+                sample_interval_s=.01, target="tau_motor", target_units="Nm",
+                motion_direction_threshold_rad_s=MOTION_DIRECTION_THRESHOLD_RAD_S,
+                model_state_dict=IndependentArmTorqueEstimator(features_per_joint=3).state_dict(),
+                input_mean=torch.linspace(-.5, .5, 42), input_scale=torch.linspace(.5, 1.5, 42), epoch=1)
+    path = tmp_path/"direction.pt"
+    torch.save(data, path)
+    return path, data
+
+
+def recording(rows=60, seed=3):
+    """Joints that start, stop and reverse at different times, with stretches at rest."""
+    rng = np.random.default_rng(seed)
+    qdot = np.zeros((rows, 14), dtype=np.float32)
+    for joint in range(14):
+        for start in rng.choice(rows-8, 3, replace=False):
+            qdot[start:start+rng.integers(2, 8), joint] = rng.choice((-.2, -.004, .004, .3))
+    qdot += rng.normal(0, 2e-4, qdot.shape).astype(np.float32)  # sensor noise at rest, under the threshold
+    return np.cumsum(qdot, axis=0)*.01, qdot
+
+
+def test_direction_checkpoint_predicts_live_what_it_predicts_offline(direction_checkpoint):
+    path, data = direction_checkpoint
+    estimator = LiveTorqueEstimator(path)
+    assert estimator.schema_version == 5 and estimator.feature_order == DIRECTION_FEATURE_ORDER
+    assert estimator.provenance["motion_direction_threshold_rad_s"] == MOTION_DIRECTION_THRESHOLD_RAD_S
+    assert estimator.provenance["schema_version"] == 5
+    assert estimator.provenance["model_architecture"] == "independent_arms_direction_lstm"
+    q, qdot = recording()
+    results = [estimator.append(time_s=row*.01, q=q[row], qdot=qdot[row], tau_motor=np.zeros(14))
+               for row in range(len(q))]
+    # Offline: the whole recording at once, as the trainer and the evaluator build it.
+    features = make_features(q, qdot, None, DIRECTION_FEATURE_ORDER)
+    assert set(np.unique(features[:, 28:])) == {-1., 0., 1.}  # the recording exercises all three values
+    np.testing.assert_array_equal(np.stack([row["motion_direction"] for row in results]), features[:, 28:])
+    model, mean, scale, _ = load_estimator(data)
+    windows = ((torch.from_numpy(features)-mean)/scale).unfold(0, 4, 1).permute(0, 2, 1)
+    with torch.inference_mode():
+        expected = model(windows).numpy()
+    assert [row["ready"] for row in results] == [False]*3+[True]*(len(q)-3)
+    np.testing.assert_allclose(np.stack([row["prediction"] for row in results[3:]]), expected, atol=1e-6)
+    # The direction is an input: the same window with another direction is another prediction.
+    still = LiveTorqueEstimator(path)
+    moved = LiveTorqueEstimator(path)
+    for row in range(8):
+        a = still.append(time_s=row*.01, q=np.zeros(14), qdot=np.zeros(14), tau_motor=np.zeros(14))
+        b = moved.append(time_s=row*.01, q=np.zeros(14), qdot=np.full(14, .2 if row == 0 else 0.), tau_motor=np.zeros(14))
+    assert np.all(b["motion_direction"] == 1) and np.all(a["motion_direction"] == 0)
+    assert np.abs(a["prediction"]-b["prediction"]).max() > 1e-3  # windows equal in q and qdot
+
+
+def test_direction_outlives_the_window_and_a_short_gap_only(direction_checkpoint):
+    estimator = LiveTorqueEstimator(direction_checkpoint[0])
+    rest = dict(q=np.zeros(14), tau_motor=np.zeros(14))
+    moving = np.r_[np.full(7, .1), np.full(7, -.1)]
+    assert estimator.append(time_s=0., qdot=moving, **rest)["motion_direction"].tolist() == [1]*7+[-1]*7
+    # At rest far longer than the window: the direction stays, and noise under the threshold does not move it.
+    for row in range(1, 40):
+        last = estimator.append(time_s=row*.01, qdot=np.full(14, -.0029*(row % 2)), **rest)
+    assert last["ready"] and last["motion_direction"].tolist() == [1]*7+[-1]*7
+    # A skipped grid within the kept span clears the window, not the direction.
+    last = estimator.append(time_s=.39+.5, qdot=np.zeros(14), **rest)
+    assert last["gap_reset"] and not last["ready"] and last["history_fill"] == 1
+    assert last["motion_direction"].tolist() == [1]*7+[-1]*7
+    # The first row after the gap still updates it.
+    last = estimator.append(time_s=.89+.03, qdot=np.r_[-.1, np.zeros(13)], **rest)
+    assert last["gap_reset"] and last["motion_direction"].tolist() == [-1]+[1]*6+[-1]*7
+    # After a longer gap the joints may have moved unseen: unknown again, as at the start of a recording.
+    last = estimator.append(time_s=.92+.52, qdot=np.zeros(14), **rest)
+    assert last["gap_reset"] and not last["motion_direction"].any()
+    estimator.append(time_s=1.45, qdot=moving, **rest)
+    # A rejected sample and an explicit reset start over as well.
+    with pytest.raises(ValueError):
+        estimator.append(time_s=1.45, qdot=moving, **rest)
+    assert not estimator.direction.any() and estimator.history_fill == 0
+    estimator.append(time_s=2., qdot=moving, **rest)
+    estimator.reset()
+    assert not estimator.direction.any()
+    # The returned direction is a copy: a consumer cannot change the carried state.
+    out = estimator.append(time_s=3., qdot=moving, **rest)["motion_direction"]
+    out[:] = 0
+    assert estimator.direction.tolist() == [1]*7+[-1]*7
+
+
+def test_state_checkpoint_reports_no_direction(checkpoint):
+    estimator = LiveTorqueEstimator(checkpoint[0])
+    assert estimator.schema_version == 3 and "motion_direction_threshold_rad_s" not in estimator.provenance
+    assert all(row["motion_direction"] is None for row in feed(estimator))

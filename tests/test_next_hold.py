@@ -294,7 +294,7 @@ def test_score_keeps_going_and_writes_the_report_after_every_trial(tmp_path, mon
             "too_late": recording("too_late")[0]}
     monkeypatch.setattr(wt, "weight_recordings", lambda paths, cache, log=print: list(made.values()))
     monkeypatch.setattr(wt, "Plant", FakePlant)
-    monkeypatch.setattr(wt, "checkpoint_estimator", lambda path: ESTIMATORS["exact"])
+    monkeypatch.setattr(wt, "checkpoint_estimator", lambda path, plant_path=None: ESTIMATORS["exact"])
     written = []
     report = wt.write_report
     monkeypatch.setattr(wt, "write_report", lambda results, skipped, *rest: written.append((len(results), len(skipped)))

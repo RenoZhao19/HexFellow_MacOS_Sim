@@ -162,8 +162,8 @@ def test_direction_checkpoint_round_trip_reads_no_command():
         load_estimator({**saved, 'schema_version': 4})
 
 
-def test_live_estimators_do_not_take_a_direction_checkpoint(tmp_path):
-    """The live paths keep no direction state, so they must keep refusing this checkpoint."""
+def test_only_the_hardware_estimator_takes_a_direction_checkpoint(tmp_path):
+    """live.LiveTorqueEstimator carries the direction (tests/test_next_live.py); a schema it does not carry it for stays out."""
     from hexfellow_deploy.next import live
     model = IndependentArmTorqueEstimator(features_per_joint=3)
     path = tmp_path/'best.pt'
@@ -172,8 +172,12 @@ def test_live_estimators_do_not_take_a_direction_checkpoint(tmp_path):
                     input_mean=torch.zeros(42), input_scale=torch.ones(42), history=50, sample_interval_s=.01,
                     feature_order=DIRECTION_FEATURE_ORDER, target='tau_motor', target_units='Nm',
                     motion_direction_threshold_rad_s=MOTION_DIRECTION_THRESHOLD_RAD_S), path)
-    with pytest.raises(ValueError, match='requires schema 3'):
-        live.LiveTorqueEstimator(path)
+    assert live.LiveTorqueEstimator(path).schema_version == 5
+    for change in (dict(feature_order=['q', 'qdot']), dict(model_architecture='independent_arms_lstm'),
+                   dict(motion_direction_threshold_rad_s=.02)):
+        torch.save({**torch.load(path, weights_only=True), **change}, tmp_path/'changed.pt')
+        with pytest.raises(ValueError):
+            live.LiveTorqueEstimator(tmp_path/'changed.pt')
 
 
 def test_a_reused_split_ignores_recordings_added_since(tmp_path, monkeypatch):
@@ -195,7 +199,165 @@ def test_a_reused_split_ignores_recordings_added_since(tmp_path, monkeypatch):
     episodes, records, _, audit = train_suite.load_split(tmp_path, 'train', feature_order=STATE_FEATURE_ORDER, only=saved)
     assert {row['sha256'] for row in records} == saved and len(episodes) == 2 and audit['accepted_episodes'] == 2
     assert len(train_suite.load_split(tmp_path, 'train', feature_order=STATE_FEATURE_ORDER)[0]) == 3
+    # A copy of a saved recording made since is that recording, not a second one; unasked, it is still an error.
+    copy = tmp_path/'copy_of_0.npz'
+    copy.write_bytes(paths[0].read_bytes())
+    paths.append(copy)
+    again = train_suite.load_split(tmp_path, 'train', feature_order=STATE_FEATURE_ORDER, only=saved)
+    assert len(again[0]) == 2 and [row['path'] for row in again[1]] == [row['path'] for row in records]
+    with pytest.raises(ValueError, match='Duplicate episode contents'):
+        train_suite.load_split(tmp_path, 'train', feature_order=STATE_FEATURE_ORDER)
+    paths.pop()
     # A saved episode that is gone or changed still fails, in the check the trainer already runs.
     rows = [dict(split='train', sha256=sha) for sha in saved | {'0'*64}]
     with pytest.raises(ValueError, match='missing or changed'):
         train_suite.check_reused_identities(rows, records, [])
+
+
+def arm_model(path, mass=1.):
+    """Two seven-joint chains with the recorded joint names; small enough to check by hand."""
+    def chain(names, x):
+        bodies = ''.join(
+            f'<body pos="{.1 if k else x} 0 {0 if k else 1}"><joint name="{name}" type="hinge" '
+            f'axis="{("0 1 0", "1 0 0", "0 0 1")[k % 3]}"/><geom type="sphere" size=".02" pos=".05 0 0" mass="{mass}"/>'
+            for k, name in enumerate(names))
+        return bodies + '</body>'*len(names)
+    path.write_text(f'<mujoco><worldbody>{chain(HEXFELLOW_JOINT_NAMES[:7], -.2)}'
+                    f'{chain(HEXFELLOW_JOINT_NAMES[7:], .2)}</worldbody></mujoco>')
+    return path
+
+
+def gravity_checkpoint(gravity, model, mean, scale):
+    from hexfellow_deploy.next.checkpoint import GRAVITY_DIRECTION_ARCHITECTURE
+    from hexfellow_deploy.next.gravity import NETWORK_OUTPUT, gravity_contract
+    return dict(schema_version=6, model_architecture=GRAVITY_DIRECTION_ARCHITECTURE, n_joints=14,
+                model_state_dict=model.state_dict(), joint_names=HEXFELLOW_JOINT_NAMES,
+                input_mean=mean, input_scale=scale, history=50, sample_interval_s=.01,
+                feature_order=DIRECTION_FEATURE_ORDER, target='tau_motor', target_units='Nm',
+                motion_direction_threshold_rad_s=MOTION_DIRECTION_THRESHOLD_RAD_S,
+                network_output=NETWORK_OUTPUT, gravity_model=gravity_contract(gravity))
+
+
+def test_gravity_is_the_static_inverse_dynamics_of_the_model(tmp_path):
+    import mujoco
+    from hexfellow_deploy.next.gravity import PlantGravity, check_gravity, gravity_contract
+    gravity = PlantGravity(arm_model(tmp_path/'arm.xml'), HEXFELLOW_JOINT_NAMES)
+    q = np.random.default_rng(0).uniform(-1., 1., (5, 14))
+    torque = gravity(q)
+    model = mujoco.MjModel.from_xml_path(str(tmp_path/'arm.xml'))
+    data = mujoco.MjData(model)
+    for row, position in enumerate(q):  # this model has no passive forces: the inverse is M*0 + C*0 + g
+        data.qpos[:] = position
+        mujoco.mj_inverse(model, data)
+        assert np.allclose(torque[row], data.qfrc_inverse, atol=1e-9)
+    assert np.abs(torque).max() > .5
+    # An arm's gravity does not depend on the other arm, and a second call is unaffected by the first.
+    other = q.copy()
+    other[:, 7:] += .3
+    assert np.array_equal(gravity(other)[:, :7], torque[:, :7]) and np.array_equal(gravity(q), torque)
+    with pytest.raises(ValueError, match='fourteen joint positions'):
+        gravity(q[:, :7])
+    with pytest.raises(ValueError, match='lacks an arm joint'):
+        PlantGravity(tmp_path/'arm.xml', ['missing'] + HEXFELLOW_JOINT_NAMES[1:])
+    # A checkpoint remembers the model by its torques, and another model does not pass for it.
+    contract = gravity_contract(gravity)
+    check_gravity(contract, gravity)
+    check_gravity(contract, PlantGravity(arm_model(tmp_path/'copy.xml'), HEXFELLOW_JOINT_NAMES))
+    with pytest.raises(ValueError, match='differs from the checkpoint'):
+        check_gravity(contract, PlantGravity(arm_model(tmp_path/'heavy.xml', mass=1.1), HEXFELLOW_JOINT_NAMES))
+    with pytest.raises(ValueError, match='supply its gravity model'):
+        check_gravity(contract, None)
+
+
+def test_gravity_checkpoint_gives_motor_torque_and_needs_its_model(tmp_path):
+    from hexfellow_deploy.next import live
+    from hexfellow_deploy.next.gravity import PlantGravity
+    gravity = PlantGravity(arm_model(tmp_path/'arm.xml'), HEXFELLOW_JOINT_NAMES)
+    torch.manual_seed(0)
+    model = IndependentArmTorqueEstimator(features_per_joint=3).eval()
+    mean, scale = torch.randn(42), torch.rand(42)+.5
+    saved = gravity_checkpoint(gravity, model, mean, scale)
+    with pytest.raises(ValueError, match='supply its gravity model'):
+        load_estimator(saved)  # a consumer that knows nothing of gravity cannot take the residual for torque
+    loaded, _, _, order = load_estimator(saved, gravity)
+    window = torch.randn(3, 50, 42)
+    q = (window[:, -1, :14]*scale[:14]+mean[:14]).numpy()  # the positions the normalized window stands for
+    with torch.inference_mode():
+        expected = model(window).numpy() + gravity(q)
+        assert order == DIRECTION_FEATURE_ORDER and np.allclose(loaded(window).numpy(), expected, atol=1e-5)
+    with pytest.raises(ValueError, match='differs from the checkpoint'):
+        load_estimator(saved, PlantGravity(arm_model(tmp_path/'heavy.xml', mass=2.), HEXFELLOW_JOINT_NAMES))
+    with pytest.raises(ValueError, match='network_output'):
+        load_estimator({k: v for k, v in saved.items() if k != 'network_output'}, gravity)
+    with pytest.raises(ValueError, match='direction threshold'):
+        load_estimator({**saved, 'motion_direction_threshold_rad_s': .02}, gravity)
+    with pytest.raises(ValueError, match='Schema 5'):
+        load_estimator({**saved, 'schema_version': 5}, gravity)
+    path = tmp_path/'best.pt'
+    torch.save(saved, path)
+    assert torch.load(path, map_location='cpu', weights_only=True)['gravity_model']['probe_q'].shape == (8, 14)
+    # The hardware estimator builds the robot of this checkout, which this toy model is not.
+    with pytest.raises(ValueError, match='differs from the checkpoint'):
+        live.LiveTorqueEstimator(path)
+
+
+def test_hardware_estimator_adds_gravity_back_with_the_trained_model(tmp_path):
+    from hexfellow_deploy.next import live
+    from hexfellow_deploy.next.checkpoint import make_features
+    from hexfellow_deploy.next.gravity import PlantGravity, robot_gravity
+    gravity = PlantGravity(arm_model(tmp_path/'arm.xml'), HEXFELLOW_JOINT_NAMES)
+    torch.manual_seed(1)
+    model = IndependentArmTorqueEstimator(features_per_joint=3).eval()
+    mean, scale = torch.randn(42)*.1, torch.rand(42)+.5
+    saved = gravity_checkpoint(gravity, model, mean, scale)
+    torch.save(saved, tmp_path/'best.pt')
+    estimator = live.LiveTorqueEstimator(tmp_path/'best.pt', gravity=gravity)
+    assert estimator.schema_version == 6 and estimator.provenance['network_output'] == 'tau_motor_minus_gravity'
+    assert estimator.provenance['gravity_model']['matches_checkpoint_probes'] is True
+    rng = np.random.default_rng(4)
+    qdot = np.where(rng.random((70, 14)) < .3, rng.normal(0, .2, (70, 14)), 0.)
+    q = rng.uniform(-1., 1., 14) + np.cumsum(qdot, axis=0)*.01
+    live_rows = [estimator.append(time_s=row*.01, q=q[row], qdot=qdot[row], tau_motor=np.zeros(14)) for row in range(70)]
+    # Offline: the whole recording at once, as evaluate.py and the weight test score it.
+    loaded, _, _, order = load_estimator(saved, gravity)
+    features = make_features(q, qdot, None, order)
+    windows = ((torch.from_numpy(features)-mean)/scale).unfold(0, 50, 1).permute(0, 2, 1)
+    with torch.inference_mode():
+        expected, network = loaded(windows).numpy(), model(windows).numpy()
+    found = np.stack([row['prediction'] for row in live_rows[49:]])
+    assert [row['ready'] for row in live_rows] == [False]*49+[True]*21
+    np.testing.assert_allclose(found, expected, atol=1e-5)
+    # What is reported is motor torque: the network's output plus gravity at the newest sample.
+    np.testing.assert_allclose(found-network, gravity(q[49:]), atol=1e-4)
+    assert np.abs(gravity(q[49:])).max() > .5
+    np.testing.assert_array_equal(live_rows[-1]['motion_direction'], features[-1, 28:])
+    # A gravity model is for a checkpoint that was trained with one.
+    torch.save({k: v for k, v in {**saved, 'schema_version': 5, 'model_architecture': INDEPENDENT_DIRECTION_ARCHITECTURE}.items()
+                if k not in ('network_output', 'gravity_model')}, tmp_path/'direction.pt')
+    assert live.LiveTorqueEstimator(tmp_path/'direction.pt').schema_version == 5
+    with pytest.raises(ValueError, match='Only a schema 6'):
+        live.LiveTorqueEstimator(tmp_path/'direction.pt', gravity=gravity)
+    # Without one given, the estimator uses the robot built from this checkout's assets.
+    robot = robot_gravity(HEXFELLOW_JOINT_NAMES)
+    pose = rng.uniform(-1., 1., (3, 14))
+    torque = robot(pose)
+    assert torque.shape == (3, 14) and np.isfinite(torque).all() and np.abs(torque).max() > 1.
+    np.testing.assert_array_equal(robot_gravity(HEXFELLOW_JOINT_NAMES)(pose), torque)  # built the same every time
+    torch.save(gravity_checkpoint(robot, model, mean, scale), tmp_path/'robot.pt')
+    default = live.LiveTorqueEstimator(tmp_path/'robot.pt')
+    assert default.provenance['gravity_model']['source'].startswith('hexfellow_deploy assets')
+    out = [default.append(time_s=row*.01, q=q[row], qdot=qdot[row], tau_motor=np.zeros(14)) for row in range(50)][-1]
+    with torch.inference_mode():
+        np.testing.assert_allclose(out['prediction'], model(windows[:1]).numpy()[0]+robot(q[49:50])[0], atol=1e-4)
+
+
+def test_with_a_gravity_model_the_label_is_what_it_leaves_over():
+    from hexfellow_deploy.next.train_suite import WindowDataset
+    rng = np.random.default_rng(1)
+    ep = dict(features=rng.normal(size=(20, 42)).astype(np.float32), qdot=rng.normal(size=(20, 14)).astype(np.float32),
+              torque=rng.normal(size=(20, 14)).astype(np.float32))
+    mean, scale = np.zeros(42, dtype=np.float32), np.ones(42, dtype=np.float32)
+    assert torch.equal(WindowDataset(ep, mean, scale, HISTORY)[5][1], torch.from_numpy(ep['torque'][5+HISTORY-1]))
+    ep['gravity'] = rng.normal(size=(20, 14)).astype(np.float32)
+    assert torch.equal(WindowDataset(ep, mean, scale, HISTORY)[5][1],
+                       torch.from_numpy((ep['torque']-ep['gravity'])[5+HISTORY-1]))

@@ -138,7 +138,7 @@ def dataset_records(checkpoint):
 def resolve_training(checkpoint, override, names, dt, history, validation_override=None):
     """Use a saved suite baseline, or reconstruct our legacy trainer's baseline."""
     schema = checkpoint.get("schema_version", 1)
-    if schema in (2, 3, 4, 5):
+    if schema in (2, 3, 4, 5, 6):
         if override is not None or validation_override is not None:
             raise ValueError("Suite checkpoints already store their baseline and dataset "
                              "identities; omit --train-data and --validation-data.")
@@ -293,6 +293,8 @@ def main():
     parser.add_argument("--train-data", type=Path, help="Original training NPZ if its saved path moved")
     parser.add_argument("--validation-data", type=Path,
                         help="Original separate validation NPZ if its saved path moved")
+    parser.add_argument("--plant", type=Path,
+                        help="MuJoCo model of this robot, for a checkpoint that predicts torque minus gravity")
     parser.add_argument("--output", type=Path)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--moving-threshold", type=float, default=0.02, help="Any-joint speed threshold in rad/s")
@@ -301,14 +303,20 @@ def main():
         parser.error("Batch size must be positive and movement threshold finite and nonnegative.")
     checkpoint = torch.load(args.checkpoint, map_location="cpu", weights_only=True)
     print("Checkpoint:", args.checkpoint.resolve())
-    model, mean, scale, feature_order = load_estimator(checkpoint)
+    gravity = None
+    if isinstance(checkpoint, dict) and checkpoint.get("schema_version") == 6:
+        if args.plant is None:
+            parser.error("This checkpoint predicts motor torque minus gravity: give --plant.")
+        from .gravity import PlantGravity
+        gravity = PlantGravity(args.plant, checkpoint.get("joint_names") or [])
+    model, mean, scale, feature_order = load_estimator(checkpoint, gravity)
     names, history = checkpoint["joint_names"], int(checkpoint["history"])
     dt = float(checkpoint["sample_interval_s"])
     paths, collection = collect_paths(args.data)
     baseline, excluded, baseline_info = resolve_training(
         checkpoint, args.train_data, names, dt, history, args.validation_data)
     excluded_hashes = {digest(path) for path in excluded}
-    if checkpoint.get("schema_version", 1) in (2, 3, 4, 5):
+    if checkpoint.get("schema_version", 1) in (2, 3, 4, 5, 6):
         # File hashes still identify used episodes after moving or deleting sources.
         excluded_hashes.update(row["sha256"] for row in dataset_records(checkpoint))
     episodes = []

@@ -71,7 +71,9 @@ export OPENBLAS_NUM_THREADS=1
   --checkpoint "$NEXT_CHECKPOINT"
 ```
 
-`--check` opens no devices. It verifies schema 3, independent-arm q/qdot LSTMs,
+`--check` opens no devices. It verifies independent-arm LSTMs of schema 3
+(inputs q, qdot), schema 5 (q, qdot and each joint's last motion direction) or
+schema 6 (schema 5 predicting motor torque minus model gravity, with its gravity model),
 14 exact joint names, Nm targets, normalization and a 100 Hz history contract.
 It does **not** test physical accuracy. Shared-arm models, tracking-error-input
 models and other schema versions are deliberately rejected. A replacement model
@@ -581,8 +583,46 @@ The committed hardware ablation (`docs/validation/next_hardware_ablation_2026120
 already shows that q/qdot can fail to explain different motor efforts at similar
 held poses. Tracking-error inputs improve its free-motion RMSE but attenuate a
 constructed contact response. That construction is not a physical push test.
-This active path therefore retains the independent q/qdot model contract; do not
+This active path therefore reads measured q and qdot only, never the command; do not
 choose a contact-feedback model using free-motion RMSE alone.
+
+### Model contract: q, qdot, and optionally the last motion direction and model gravity
+
+The estimator loads a schema-3 checkpoint (q, qdot), a schema-5 one or a schema-6 one.
+Schema 5 adds the sign of each joint's most recent measured motion (above 0.003 rad/s).
+That input says on which side of its friction band a resting joint was left, which q and
+qdot do not. The estimator carries it from sample to sample:
+
+- It starts at 0 for every joint ("not seen moving yet", as at the start of a training
+  recording) and follows every accepted sample, also while the 0.5 s window warms up.
+  Until a joint first moves in a session the model knows no more than the q, qdot model.
+- A skipped grid clears the window as before. The direction is kept if the break is at
+  most 0.5 s and returns to 0 after a longer one, a rejected sample or a new session.
+- Each completed grid in the session trace records it as `motion_direction`.
+
+Schema 6 has the inputs of schema 5; its networks predict motor torque minus the gravity
+torque of the robot model, and the estimator adds that torque back, so the reported free
+torque and residual mean the same for every schema. The gravity model is the robot of
+this checkout, built from its own assets when the session starts (0.8 s; 9 microseconds
+per sample), from measured joint positions only. It gives exactly the torques of the
+`plant.mjb` the checkpoint of 2026-12-11 was trained with. A checkpoint stores those
+torques at eight poses, and loading fails if the assets no longer reproduce them; then
+retrain, or score offline with the recording's own `plant.mjb`. No option selects it:
+`--checkpoint` is all a session needs.
+
+Checked offline on 2026-12-11 by replaying the raw frames of four hardware recordings
+through the sampler and the estimator (`runs/next_live_direction_check_20261211`): the
+live direction differs from the exported recording's in at most 0.03% of joint-samples,
+the live prediction from the offline one by at most 0.006 Nm RMS, and inference takes
+2.4 ms, for all three schemas. `--replay` of a recorded hold runs a schema-6 session end
+to end. **Neither the direction nor the gravity checkpoint has yet run in a session on
+the robot.**
+When a joint reverses, its prediction steps by about the width of that joint's friction
+band (1.3 to 3.1 Nm on J1 to J4 at the pose of the weight test). With compliance on, the
+controller's own motion causes such reversals, so start with low gains and watch for
+chatter. The startup bias is taken while the direction is still 0 and is not retaken when
+a joint first moves. The bias is retaken one second after each Enter, so Space and Enter
+again once the arms have moved if the residual at rest is offset.
 
 The live grid uses **causal host-receive sampling**. The older offline hardware
 exporter uses device-clock interpolation. Align the training exporter with the

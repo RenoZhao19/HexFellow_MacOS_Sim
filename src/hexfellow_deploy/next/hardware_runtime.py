@@ -302,6 +302,9 @@ class DemoEngine:
             sampling="causal host-receive 100 Hz grid; age <=25 ms; inter-arm skew <=10 ms",
             feedback_times=sample.get("feedback_times"), feedback_ages=sample.get("feedback_ages"),
             q=sample["q"], qdot=sample["qdot"], target=target)
+        if last.get("motion_direction") is not None:
+            # The one model input that is not in this row: it depends on the rows before it.
+            status["motion_direction"] = last["motion_direction"]
         for side, sl in PARTS.items():
             status[side] = dict(motor=sample["tau_motor"][sl],
                 free=None if prediction is None else prediction[sl],

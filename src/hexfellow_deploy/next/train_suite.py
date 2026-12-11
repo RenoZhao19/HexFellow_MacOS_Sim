@@ -8,6 +8,11 @@ Use --architecture independent-error to add q-q_cmd to each separate arm model
 Use --architecture independent-direction to add the sign of each joint's most
 recent measured motion instead: it says on which side of its friction band a
 resting joint was left, without reading the command.
+Use --architecture independent-direction-gravity --plant PLANT.mjb for the same
+inputs with the networks predicting motor torque minus the robot model's gravity
+torque (gravity.py). Errors, the baseline and the loss weights stay those of motor
+torque. On the hardware recordings of 2026-12-08 this lowered the validation error
+from 0.35 to 0.29 Nm, most of it on multi-joint motion.
 
 The loss weights each joint's squared error by 1/variance of its training
 torque, which is the MSE of standardized targets: without it J1-J4 (about 1 Nm)
@@ -27,11 +32,12 @@ import numpy as np
 import torch
 from torch.utils.data import ConcatDataset, DataLoader, Dataset
 
-from .checkpoint import (DIRECTION_FEATURE_ORDER, ERROR_FEATURE_ORDER, HEXFELLOW_JOINT_NAMES,
-                         INDEPENDENT_ARCHITECTURE, INDEPENDENT_DIRECTION_ARCHITECTURE,
+from .checkpoint import (DIRECTION_FEATURE_ORDER, ERROR_FEATURE_ORDER, GRAVITY_DIRECTION_ARCHITECTURE,
+                         HEXFELLOW_JOINT_NAMES, INDEPENDENT_ARCHITECTURE, INDEPENDENT_DIRECTION_ARCHITECTURE,
                          INDEPENDENT_ERROR_ARCHITECTURE, LEGACY_FEATURE_ORDER,
                          MOTION_DIRECTION_THRESHOLD_RAD_S, STATE_FEATURE_ORDER)
 from .evaluate import collect_paths, dataset_records, digest, read_episode
+from .gravity import NETWORK_OUTPUT, PlantGravity, gravity_contract
 from .model import IndependentArmTorqueEstimator, TorqueEstimator
 
 
@@ -42,7 +48,8 @@ class WindowDataset(Dataset):
             raise ValueError("Every episode must contain at least one complete history.")
         self.features = torch.from_numpy(
             ((episode["features"] - mean) / scale).astype(np.float32))
-        self.targets = torch.from_numpy(episode["torque"].astype(np.float32))
+        # With a gravity model the network's label is what that model leaves over.
+        self.targets = torch.from_numpy((episode["torque"] - episode.get("gravity", 0.)).astype(np.float32))
         self.moving = torch.from_numpy(
             np.max(np.abs(episode["qdot"]), axis=1) > moving_threshold)
 
@@ -93,7 +100,8 @@ def expand_source(source, role):
 
 def load_split(source, role, names=None, history=50, dt=0.01,
                feature_order=LEGACY_FEATURE_ORDER, only=None):
-    """`only` keeps the episodes with these file hashes: a reused split ignores recordings added since."""
+    """`only` keeps the episodes with these file hashes: a reused split ignores recordings added since,
+    and copies of its own recordings made since (the hash is the recording's identity)."""
     paths, audit = [], dict(accepted_episodes=0, rejected_episodes=[])
     for part in expand_source(source, role):
         info = manifest_info(part)
@@ -114,6 +122,8 @@ def load_split(source, role, names=None, history=50, dt=0.01,
         if only is not None and sha not in only:
             continue
         if sha in hashes:
+            if only is not None:
+                continue
             raise ValueError(f"Duplicate episode contents within {role}: {path}")
         hashes.add(sha)
         ep = read_episode(path, names, dt, feature_order)
@@ -147,8 +157,8 @@ def resolve_sources(args, parser):
     if args.train is not None or args.val is not None:
         parser.error("Use --reuse-split-checkpoint alone, or explicit --train/--val paths.")
     saved = torch.load(args.reuse_split_checkpoint, map_location="cpu", weights_only=True)
-    if saved.get("schema_version") not in (2, 3, 4, 5):
-        parser.error("Reusing a split requires a suite checkpoint (schema 2 to 5).")
+    if saved.get("schema_version") not in (2, 3, 4, 5, 6):
+        parser.error("Reusing a split requires a suite checkpoint (schema 2 to 6).")
     records = dataset_records(saved)
     for key, destination in (("training_source", "train"), ("validation_source", "val")):
         value = saved.get(key)
@@ -224,10 +234,14 @@ def main():
     p.add_argument("--reuse-split-checkpoint", type=Path,
                    help="Reuse an existing suite checkpoint's exact data split; train fresh weights")
     p.add_argument("--architecture",
-                   choices=("independent", "independent-error", "independent-direction", "shared"),
+                   choices=("independent", "independent-error", "independent-direction",
+                            "independent-direction-gravity", "shared"),
                    default="independent",
                    help="Separate q/qdot arm models (default), separate q/qdot/(q-q_cmd) arm models, "
-                        "separate q/qdot/(last motion direction) arm models, or the legacy shared baseline")
+                        "separate q/qdot/(last motion direction) arm models, the same predicting motor "
+                        "torque minus the model's gravity (needs --plant), or the legacy shared baseline")
+    p.add_argument("--plant", type=Path,
+                   help="MuJoCo model of this robot (plant.mjb or .xml) for independent-direction-gravity")
     p.add_argument("--output", type=Path, required=True, help="New folder for best.pt and learning curves")
     p.add_argument("--epochs", type=int, default=50)
     p.add_argument("--batch-size", type=int, default=128)
@@ -250,6 +264,9 @@ def main():
     if not np.isfinite(args.min_delta) or args.min_delta < 0:
         p.error("The minimum improvement must be finite and nonnegative.")
     device = torch.device(args.device)
+    with_gravity = args.architecture == "independent-direction-gravity"
+    if with_gravity != (args.plant is not None):
+        p.error("--plant goes with --architecture independent-direction-gravity, and only with it.")
     if args.output.exists():
         p.error("Output exists; use a new folder to retain previous checkpoints.")
     torch.set_num_threads(args.threads)
@@ -262,6 +279,7 @@ def main():
         "independent": (3, INDEPENDENT_ARCHITECTURE, STATE_FEATURE_ORDER),
         "independent-error": (4, INDEPENDENT_ERROR_ARCHITECTURE, ERROR_FEATURE_ORDER),
         "independent-direction": (5, INDEPENDENT_DIRECTION_ARCHITECTURE, DIRECTION_FEATURE_ORDER),
+        "independent-direction-gravity": (6, GRAVITY_DIRECTION_ARCHITECTURE, DIRECTION_FEATURE_ORDER),
     }[args.architecture]
     saved = {role: None if saved_records is None else
              {row["sha256"] for row in saved_records if row["split"] == role}
@@ -275,6 +293,16 @@ def main():
     validate_split_separation(args.train, args.val, train_records, val_records)
     check_reused_identities(saved_records, train_records, val_records)
     mean, scale, baseline, target_scale = fit_statistics(train_episodes, history)
+    gravity = PlantGravity(args.plant, names) if with_gravity else None
+    if with_gravity:
+        for ep in train_episodes + val_episodes:
+            ep["gravity"] = gravity(ep["q"]).astype(np.float32)
+    # The mean-torque baseline is scored against motor torque, whatever the networks predict.
+    val_torque = np.concatenate([ep["torque"][history-1:] for ep in val_episodes]).astype(np.float64)
+    baseline_rmse = float(np.sqrt(np.mean((baseline - val_torque)**2)))
+
+    def evaluate():
+        return {**validate(model, val_loader, baseline, loss_scale), "baseline_rmse_nm": baseline_rmse}
     weighted = args.loss_weighting == "variance"
     loss_scale = target_scale if weighted else np.ones(14)
     weight = torch.as_tensor(loss_scale ** -2, dtype=torch.float32, device=device)
@@ -295,12 +323,15 @@ def main():
     if independent:
         print(f"Two independent LSTMs: each sees {7*len(feature_order)} inputs "
               f"from its own arm only ({', '.join(feature_order)}).")
+    if with_gravity:
+        print(f"The networks predict motor torque minus the gravity torque of {gravity.path}; "
+              "errors below are those of motor torque.")
     print(f"Training on {device}; each epoch uses every training window.")
     if weighted:
         print("Loss and checkpoint selection weight each joint by 1/variance of its training torque; "
               "torque std (Nm): " + " ".join(f"{value:.3f}" for value in target_scale), flush=True)
 
-    initial = validate(model, val_loader, baseline, loss_scale)
+    initial = evaluate()
     print(f"Initial validation RMSE: {initial['rmse_nm']:.4f} Nm; "
           f"mean-torque baseline: {initial['baseline_rmse_nm']:.4f} Nm", flush=True)
     best, best_rmse, best_epoch, stale, progress = float("inf"), float("inf"), 0, 0, float("inf")
@@ -312,7 +343,7 @@ def main():
         for epoch in range(1, args.epochs + 1):
             started = time.perf_counter()
             train_rmse = train_epoch(model, train_loader, optimizer, weight)
-            val = validate(model, val_loader, baseline, loss_scale)
+            val = evaluate()
             row = dict(epoch=epoch, train_rmse_nm=train_rmse, val_rmse_nm=val["rmse_nm"],
                        val_moving_rmse_nm=val["moving_rmse_nm"],
                        val_normalized_rmse=val["normalized_rmse"], seconds=time.perf_counter()-started)
@@ -334,7 +365,9 @@ def main():
                     history=history, sample_interval_s=dt, feature_order=feature_order,
                     target="tau_motor", target_units="Nm", epoch=epoch, val_mse=best_rmse**2,
                     **({"motion_direction_threshold_rad_s": MOTION_DIRECTION_THRESHOLD_RAD_S}
-                       if schema == 5 else {}),
+                       if schema in (5, 6) else {}),
+                    **({"network_output": NETWORK_OUTPUT, "gravity_model": gravity_contract(gravity)}
+                       if with_gravity else {}),
                     loss_weighting=args.loss_weighting, selection_metric=selection,
                     target_scale_nm=torch.from_numpy(target_scale),
                     baseline_torque_nm=torch.from_numpy(baseline),

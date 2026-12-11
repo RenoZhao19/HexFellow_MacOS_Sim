@@ -17,12 +17,25 @@ import time
 import numpy as np
 import torch
 
-from .checkpoint import (HEXFELLOW_JOINT_NAMES, INDEPENDENT_ARCHITECTURE,
-                         STATE_FEATURE_ORDER, load_estimator, make_features)
+from .checkpoint import (DIRECTION_FEATURE_ORDER, GRAVITY_DIRECTION_ARCHITECTURE, HEXFELLOW_JOINT_NAMES,
+                         INDEPENDENT_ARCHITECTURE, INDEPENDENT_DIRECTION_ARCHITECTURE,
+                         MOTION_DIRECTION_THRESHOLD_RAD_S, STATE_FEATURE_ORDER, last_motion_direction,
+                         load_estimator, make_features)
+from .gravity import NETWORK_OUTPUT, robot_gravity
 
 
 DT = .01
 GRID_TOLERANCE_S = 1e-6
+# Checkpoints the hardware path takes: schema -> (architecture, inputs). All read measured
+# q and qdot only; none reads the command (schema 4), which would predict contact away.
+LIVE_SCHEMAS = {3: (INDEPENDENT_ARCHITECTURE, STATE_FEATURE_ORDER),
+                5: (INDEPENDENT_DIRECTION_ARCHITECTURE, DIRECTION_FEATURE_ORDER),
+                6: (GRAVITY_DIRECTION_ARCHITECTURE, DIRECTION_FEATURE_ORDER)}
+# A joint's last motion direction outlives the window: it says on which side of its friction
+# band the joint was left, however long ago. It is kept over a break in the 100 Hz grid no
+# longer than the model's own window; after a longer one the joint may have moved unseen, and
+# the direction returns to 0, the value the training data has for "not seen moving yet".
+DIRECTION_KEPT_OVER_GAP_S = .5
 
 
 def _timestamp(value, label):
@@ -48,9 +61,18 @@ def _vector(value, size, label, dtype=np.float64):
 
 
 class LiveTorqueEstimator:
-    """Frozen independent-arm q/qdot model with an explicit 100 Hz history.
+    """Frozen independent-arm model with an explicit 100 Hz history.
 
-    ``append`` predicts the torque at the newest complete window's last sample.
+    Takes a schema-3 checkpoint (inputs q, qdot), a schema-5 one (q, qdot and each
+    joint's last motion direction) or a schema-6 one (the same inputs; the networks
+    predict motor torque minus the robot model's gravity torque, which is added back
+    here, so ``prediction`` is motor torque for every schema). ``append`` predicts
+    the torque at the newest complete window's last sample.
+
+    A schema-6 checkpoint needs the gravity model it was trained with. By default
+    that is the robot built from this checkout's assets (gravity.robot_gravity);
+    ``gravity`` replaces it. Either must reproduce the torques stored in the
+    checkpoint, or loading fails.
     Residual sign is measured motor torque minus predicted free-motion torque;
     the corresponding torque *on the robot* has the opposite sign. No persistent
     LSTM state is carried across overlapping windows, matching offline training.
@@ -58,9 +80,15 @@ class LiveTorqueEstimator:
     A skipped grid clears the window and starts a new warm-up. A duplicate or
     regressed timestamp is rejected. Invalid input/output also clears history.
     Model replacement happens between sessions through a different checkpoint.
+
+    The last motion direction is the one state carried from row to row, as
+    checkpoint.last_motion_direction carries it through a recording: it starts at 0
+    and follows every accepted row, also while the window is warming up. A skipped
+    grid of at most DIRECTION_KEPT_OVER_GAP_S leaves it as it was; a longer one, a
+    rejected sample and ``reset`` return it to 0.
     """
 
-    def __init__(self, checkpoint_path, threads=1):
+    def __init__(self, checkpoint_path, threads=1, gravity=None):
         if isinstance(threads, bool) or not isinstance(threads, int) or not 1 <= threads <= 32:
             raise ValueError("Inference CPU threads must be an integer in [1, 32]")
         self.checkpoint_path = Path(checkpoint_path).expanduser().resolve()
@@ -69,24 +97,32 @@ class LiveTorqueEstimator:
         checkpoint = torch.load(BytesIO(payload), map_location="cpu", weights_only=True)
         if not isinstance(checkpoint, dict):
             raise ValueError("NEXT checkpoint must be a dictionary")
-        if (checkpoint.get("schema_version") != 3
-                or checkpoint.get("model_architecture") != INDEPENDENT_ARCHITECTURE
-                or checkpoint.get("feature_order") != STATE_FEATURE_ORDER
+        schema = checkpoint.get("schema_version")
+        if (isinstance(schema, bool) or schema not in LIVE_SCHEMAS
+                or (checkpoint.get("model_architecture"), checkpoint.get("feature_order")) != LIVE_SCHEMAS[schema]
                 or checkpoint.get("joint_names") != HEXFELLOW_JOINT_NAMES):
-            raise ValueError("Hardware NEXT requires schema 3 independent_arms_lstm, "
-                             "[q, qdot], and exact left-then-right model joint names")
+            raise ValueError("Hardware NEXT requires schema 3 independent_arms_lstm with [q, qdot], or "
+                             "schema 5 independent_arms_direction_lstm or schema 6 "
+                             "independent_arms_direction_gravity_lstm with [q, qdot, last_motion_direction], "
+                             "and exact left-then-right model joint names")
         interval = checkpoint.get("sample_interval_s")
         if (isinstance(interval, bool) or not isinstance(interval, (int, float))
                 or not math.isfinite(interval) or not math.isclose(interval, DT, rel_tol=0, abs_tol=1e-12)):
             raise ValueError("Hardware NEXT requires a 100 Hz checkpoint")
         torch.set_num_threads(threads)
-        self.model, self.mean, self.scale, self.feature_order = load_estimator(checkpoint)
+        if schema == 6 and gravity is None:
+            gravity = robot_gravity(HEXFELLOW_JOINT_NAMES)
+        if schema != 6 and gravity is not None:
+            raise ValueError("Only a schema 6 checkpoint takes a gravity model")
+        # For schema 6 this also checks the gravity model against the checkpoint's stored torques.
+        self.model, self.mean, self.scale, self.feature_order = load_estimator(checkpoint, gravity)
         self.history_required = checkpoint["history"]
         self.history = self.history_required
         self.sample_interval_s = float(interval)
         self.joint_names = list(checkpoint["joint_names"])
-        self.schema_version = 3
-        self.model_architecture = INDEPENDENT_ARCHITECTURE
+        self.schema_version = schema
+        self.model_architecture = LIVE_SCHEMAS[schema][0]
+        self.uses_direction = self.feature_order == DIRECTION_FEATURE_ORDER
         self.checkpoint_epoch = checkpoint.get("epoch")
         self.provenance = dict(
             checkpoint=str(self.checkpoint_path), checkpoint_sha256=self.checkpoint_sha256,
@@ -97,9 +133,19 @@ class LiveTorqueEstimator:
             target="tau_motor", target_units="Nm", checkpoint_epoch=self.checkpoint_epoch,
             residual_sign="measured_motor_minus_predicted_free",
         )
+        if self.uses_direction:
+            self.provenance.update(motion_direction_threshold_rad_s=MOTION_DIRECTION_THRESHOLD_RAD_S,
+                                   motion_direction_kept_over_gap_s=DIRECTION_KEPT_OVER_GAP_S)
+        if schema == 6:
+            self.provenance.update(network_output=NETWORK_OUTPUT,
+                                   gravity_model=dict(kind=checkpoint["gravity_model"]["kind"],
+                                                      source=str(getattr(gravity, "path", "")),
+                                                      trained_with=str(checkpoint["gravity_model"].get("source", "")),
+                                                      matches_checkpoint_probes=True))
         self.metadata = dict(self.provenance)
         self.rows = deque(maxlen=self.history_required)
         self.last_time_s = None
+        self.direction = np.zeros(14, dtype=np.float32)
 
     @property
     def history_fill(self):
@@ -108,6 +154,7 @@ class LiveTorqueEstimator:
     def reset(self):
         self.rows.clear()
         self.last_time_s = None
+        self.direction = np.zeros(14, dtype=np.float32)
 
     def append(self, *, time_s, q, qdot, tau_motor):
         try:
@@ -121,14 +168,21 @@ class LiveTorqueEstimator:
                 if elapsed <= 0:
                     raise ValueError("Inference timestamps must increase strictly")
                 if not math.isclose(elapsed, self.sample_interval_s, rel_tol=0, abs_tol=GRID_TOLERANCE_S):
+                    kept = self.direction if elapsed <= DIRECTION_KEPT_OVER_GAP_S+GRID_TOLERANCE_S else None
                     self.reset()
+                    if kept is not None:
+                        self.direction = kept
                     gap_reset = True
             # q_cmd and measured effort are deliberately absent from model inputs.
-            self.rows.append(make_features(position, velocity, None, self.feature_order))
+            direction = None
+            if self.uses_direction:
+                direction = self.direction = last_motion_direction(velocity[None], start=self.direction)[0]
+            self.rows.append(make_features(position, velocity, None, self.feature_order, direction))
             self.last_time_s = stamp
             result = dict(ready=False, prediction=None, residual=None, time_s=stamp,
                           sample_time_s=stamp, history_fill=self.history_fill,
-                          inference_ms=0., gap_reset=gap_reset)
+                          inference_ms=0., gap_reset=gap_reset,
+                          motion_direction=None if direction is None else direction.copy())
             if self.history_fill < self.history_required:
                 return result
             started = time.perf_counter()

@@ -376,13 +376,22 @@ def trained_estimator(model_dir, variant):
     return lambda rec: np.concatenate([predict_free(model_dir, variant, rec, arm) for arm in ARMS], axis=1)
 
 
-def checkpoint_estimator(path):
-    """A NEXT checkpoint from hexfellow_deploy.next.train_suite (schema 1 to 5), on the recorded joint angles."""
+def checkpoint_estimator(path, plant_path=None):
+    """A NEXT checkpoint from hexfellow_deploy.next.train_suite (schema 1 to 6), on the recorded joint angles.
+
+    Schema 6 predicts motor torque minus gravity and needs the plant it was trained with.
+    """
     import torch
     sys.path.insert(0, str(ROOT/'src'))
     from hexfellow_deploy.next.checkpoint import load_estimator, make_features
     checkpoint = torch.load(path, map_location='cpu', weights_only=True)
-    model, mean, scale, order = load_estimator(checkpoint)
+    gravity = None
+    if isinstance(checkpoint, dict) and checkpoint.get('schema_version') == 6:
+        if not plant_path:
+            raise SystemExit(f'{path} predicts motor torque minus gravity: give --plant')
+        from hexfellow_deploy.next.gravity import PlantGravity
+        gravity = PlantGravity(plant_path, checkpoint.get('joint_names') or [])
+    model, mean, scale, order = load_estimator(checkpoint, gravity)
     history, names = int(checkpoint['history']), list(checkpoint['joint_names'])
 
     def predict(rec):
@@ -734,7 +743,7 @@ def cmd_score(args):
         name, _, path = item.partition('=')
         if not name or not path or name in estimators:
             raise SystemExit(f'--checkpoint needs NAME=PATH with a new name, got {item!r}')
-        estimators[name], labels[name] = checkpoint_estimator(Path(path)), f'{name}: {Path(path).parent.name}/{Path(path).name}'
+        estimators[name], labels[name] = checkpoint_estimator(Path(path), plant_path), f'{name}: {Path(path).parent.name}/{Path(path).name}'
     if not estimators:
         raise SystemExit('Nothing to score: give --models and/or --checkpoint NAME=PATH')
     if not plant_path:
