@@ -138,7 +138,7 @@ def dataset_records(checkpoint):
 def resolve_training(checkpoint, override, names, dt, history, validation_override=None):
     """Use a saved suite baseline, or reconstruct our legacy trainer's baseline."""
     schema = checkpoint.get("schema_version", 1)
-    if schema in (2, 3, 4):
+    if schema in (2, 3, 4, 5):
         if override is not None or validation_override is not None:
             raise ValueError("Suite checkpoints already store their baseline and dataset "
                              "identities; omit --train-data and --validation-data.")
@@ -308,7 +308,7 @@ def main():
     baseline, excluded, baseline_info = resolve_training(
         checkpoint, args.train_data, names, dt, history, args.validation_data)
     excluded_hashes = {digest(path) for path in excluded}
-    if checkpoint.get("schema_version", 1) in (2, 3, 4):
+    if checkpoint.get("schema_version", 1) in (2, 3, 4, 5):
         # File hashes still identify used episodes after moving or deleting sources.
         excluded_hashes.update(row["sha256"] for row in dataset_records(checkpoint))
     episodes = []

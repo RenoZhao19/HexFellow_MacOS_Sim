@@ -14,7 +14,14 @@ Three estimators are trained by the test itself, only on free-motion recordings:
 | C | `q, qdot`, last motion direction of each joint | motor torque minus MuJoCo gravity |
 
 `score --checkpoint` also scores a checkpoint from `hexfellow_deploy.next.train_suite`,
-such as the one the compliance demo loads.
+such as the one the compliance demo loads. That trainer has the same three input choices:
+`--architecture independent-error` (A), `independent` (B) and `independent-direction`
+(C's inputs). All three predict motor torque there, so its direction model differs from
+its `q, qdot` model in that one input and not in the gravity term. To compare inputs on
+equal data, train with `--reuse-split-checkpoint` pointing at an existing checkpoint: it
+keeps exactly that checkpoint's training and validation recordings and ignores recordings
+exported since. The direction checkpoint (schema 5) is for offline scoring: the live
+estimators keep no direction state and refuse it.
 
 The weight recordings are test data only. They are never used for training, and they are
 **never exported on the Trajectory page**: that button means "no contact" and writes a

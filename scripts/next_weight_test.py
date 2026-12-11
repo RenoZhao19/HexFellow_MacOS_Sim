@@ -377,7 +377,7 @@ def trained_estimator(model_dir, variant):
 
 
 def checkpoint_estimator(path):
-    """A NEXT checkpoint from hexfellow_deploy.next.train_suite (schema 1 to 4), on the recorded joint angles."""
+    """A NEXT checkpoint from hexfellow_deploy.next.train_suite (schema 1 to 5), on the recorded joint angles."""
     import torch
     sys.path.insert(0, str(ROOT/'src'))
     from hexfellow_deploy.next.checkpoint import load_estimator, make_features
