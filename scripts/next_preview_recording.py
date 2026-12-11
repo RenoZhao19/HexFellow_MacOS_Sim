@@ -18,6 +18,19 @@ RECORD_ENTRY_TOLERANCE_RAD = .045
 LIFT_TOLERANCE_M = .003
 
 
+def same_planner(recorded, current):
+    """Whether a preview was planned by the planner in use now, with the same parameters.
+
+    The planner is known by its file name and content hash. The folder it sits in is not
+    compared: it is the checkout that made the preview, and a gallery is also opened from
+    other checkouts and computers, where the same planner has another path.
+    """
+    if not recorded or not current:
+        return recorded == current
+    plan = lambda entry: dict(entry, planner_source=Path(entry.get('planner_source', '')).name)
+    return plan(recorded) == plan(current)
+
+
 def approach(start, goal):
     """Blend both arm references on the same clock at up to 5 deg/s per joint."""
     delta = goal-start
@@ -145,7 +158,7 @@ class Recorder:
         flip_j5 = bool(recorded_plan.get('j5_offset_rad'))
         rows, provenance = self.sample(path, self.load(path), speed=SPEED_SCALE, flip_j5=flip_j5,
                                        preserve_tool_axes=bool(recorded_plan.get('preserve_tool_axes_after_j5')))
-        if provenance != entry['planner']:
+        if not same_planner(entry['planner'], provenance):
             raise ValueError('The planner or trajectory parameters changed; regenerate the preview')
         if flip_j5:
             frozen = self.args.output/Path(entry['position_plan']).name

@@ -393,7 +393,8 @@ def main():
                     or not (output/old['video']).is_file() or not (output/old['poster']).is_file()):
                 parser.error(f'Resume mismatch for episode {i}; choose a new output')
             if args.planned:
-                if current != old.get('planner'):
+                from next_preview_recording import same_planner
+                if not same_planner(old.get('planner'), current):
                     parser.error(f'Planner changed for episode {i}; choose a new output')
             entries.append(old)
             print(f"Keeping {i}: {row['name']}", flush=True)
