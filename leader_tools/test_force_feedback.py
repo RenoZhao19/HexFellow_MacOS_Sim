@@ -1,4 +1,5 @@
 """Leader force feedback with fake servos, a fake estimator and a fake reader. No port is opened."""
+import contextlib
 import io
 import json
 import multiprocessing as mp
@@ -6,7 +7,9 @@ from pathlib import Path
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
+import unittest.mock
 
 import numpy as np
 
@@ -225,6 +228,10 @@ class ServeTests(unittest.TestCase):
         self.assertEqual(rows[0].split(',')[:2], ['time_s', 'q_l1'])
         self.assertEqual(len(rows[0].split(',')), 29)
         self.assertGreater(len(rows), 5)
+        # Each row keeps its own time, at any size of the host clock.
+        times = [float(row.split(',')[0]) for row in rows[1:]]
+        self.assertEqual(len(set(times)), len(times))
+        self.assertLess(abs(time.monotonic()-times[-1]), 60.)
 
 
 class LawTests(unittest.TestCase):
@@ -463,6 +470,47 @@ class LauncherTests(unittest.TestCase):
         with self.assertRaises(SystemExit), unittest.mock.patch('sys.stderr', io.StringIO()) as error:
             main(['--robot-mapping', 'm.json', '--left-url', 'l', '--right-url', 'r', *argv])
         return error.getvalue()
+
+    def test_a_feedback_session_writes_its_result_with_the_last_view(self):
+        # The view holds arrays; result.json must still be written, or the panel reports that
+        # the control process died without confirming the brake.
+        view = dict(phase='active', reason=None, gain=.1, external_nm=np.arange(14.), leader_nm=np.zeros(14),
+                    level=np.float64(1.))
+
+        class Source:
+            def __init__(self, *args, **kwargs):
+                self.view = view
+
+            def start(self):
+                return self
+
+            def close(self):
+                pass
+
+            def metadata(self):
+                return dict(settings={}, estimator={})
+        nothing = lambda *args, **kwargs: None
+        with tempfile.TemporaryDirectory() as folder, unittest.mock.patch('force_feedback.FeedbackSource', Source), \
+                unittest.mock.patch('leader_source.LeaderSource', nothing), \
+                unittest.mock.patch('hexfellow_deploy.next.hardware_runtime.PositionStreamSource', nothing), \
+                unittest.mock.patch('hexfellow_deploy.robotics.hardware.whole_body.RobotMapping.load',
+                                    lambda path: SimpleNamespace(sha256='revision')), \
+                unittest.mock.patch('hexfellow_deploy.robotics.hardware.position_stream.run_stream_hardware',
+                                    lambda config, source: dict(completed=True, mode='execute')), \
+                contextlib.redirect_stdout(io.StringIO()):
+            output = Path(folder)/'run'
+            (Path(folder)/'best.pt').touch()
+            code = main(['--robot-mapping', 'm.json', '--left-url', 'l', '--right-url', 'r', '--arms', 'both',
+                         '--execute', '--confirm-zero-checked', '--confirm-workspace-clear', '--confirm-estop-ready',
+                         '--feedback', '--checkpoint', str(Path(folder)/'best.pt'), '--output', str(output)],
+                        console=SimpleNamespace(
+                            feedback=Controls(), cancel=threading.Event(), poll=nothing, report=nothing,
+                            cancelled=nothing, start=nothing, close=nothing))
+            result = json.loads((output/'result.json').read_text())
+        self.assertEqual(code, 0)
+        self.assertTrue(result['completed'])
+        self.assertEqual(result['force_feedback']['last']['external_nm'], list(range(14)))
+        self.assertEqual(result['force_feedback']['last']['level'], 1.)
 
     def test_feedback_needs_execution_both_arms_and_a_model(self):
         confirmations = ['--confirm-zero-checked', '--confirm-workspace-clear', '--confirm-estop-ready']

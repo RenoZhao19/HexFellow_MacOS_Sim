@@ -92,7 +92,9 @@ def serve(shared, stop, errors, arms, mappings, ports, open_reader=None, torque=
                 if log is not None:
                     sent = np.concatenate([np.clip(nm[TORQUE_PARTS[side]], -caps, caps) if side in arms
                                            else np.full(7, np.nan) for side in SIDES])
-                    log.write(','.join(f'{x:.5g}' for x in (now, *row[3:], *sent))+'\n')
+                    # The host clock is hundreds of thousands of seconds: five digits made every
+                    # row of a session read the same time (2026-12-10).
+                    log.write(','.join([f'{now:.4f}', *(f'{x:.5g}' for x in (*row[3:], *sent))])+'\n')
     except BaseException as error:
         # The text is queued before the flag, so a reader of the flag finds it.
         errors.send(f'{type(error).__name__}: {error}')

@@ -221,6 +221,16 @@ def build_parser():
     return parser
 
 
+def result_value(value):
+    """For result.json: arrays as lists, numpy numbers as numbers.
+
+    The last force feedback view holds 14-value arrays. Written as numbers they stopped
+    the file from being written at all, and the panel then reported that the control
+    process had died without confirming the brake (every feedback session, 2026-12-10).
+    """
+    return value.tolist() if isinstance(value, np.ndarray) else float(value)
+
+
 def main(argv=None, console=None, default_seconds=120.):
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -330,7 +340,7 @@ def main(argv=None, console=None, default_seconds=120.):
         signal.signal(signal.SIGINT, previous_handler)
     if feedback is not None:
         result['force_feedback'] = dict(source.metadata(), last=source.view)
-    (output/'result.json').write_text(json.dumps(result, indent=2, default=float)+'\n')
+    (output/'result.json').write_text(json.dumps(result, indent=2, default=result_value)+'\n')
     summary = {key: result.get(key) for key in ('completed', 'mode', 'failure', 'stop_errors', 'duration_s',
                                                 'max_tracking_error_rad', 'aligned_samples', 'samples')
                if result.get(key) is not None}
