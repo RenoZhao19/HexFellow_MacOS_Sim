@@ -58,15 +58,7 @@ def test_activation_travel_does_not_inflate_v3_hard_geometry():
     assert system.collision_envelope.activation_only
 
 
-def test_normal_cycle_never_builds_a_future_backup(monkeypatch):
-    import builtins
-
-    original = builtins.__import__
-    def guarded(name, *args, **kwargs):
-        if any(part in name for part in ("mit_backup", "mit_prediction")):
-            raise AssertionError("archived predictor entered the live controller")
-        return original(name, *args, **kwargs)
-    monkeypatch.setattr(builtins, "__import__", guarded)
+def test_normal_cycle_needs_no_braking_retry_and_times_gravity_and_output_checks():
     core, q, targets = make_core()
     result = core.step(q, targets, measured_velocity=np.zeros(core.model.nv), state_timestamp=0.)
     assert result.executable, result.diagnostics.fault

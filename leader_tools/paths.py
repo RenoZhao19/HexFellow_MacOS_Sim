@@ -1,5 +1,4 @@
 """Repository-relative resources shared by all leader tools."""
-import json
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent

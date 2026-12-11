@@ -14,12 +14,11 @@ import statistics
 import sys
 import time
 
-from arms import DEFAULT_IDS, ROBOT_JOINTS, SIDES, joint_by_id
+from arms import DEFAULT_IDS, SIDES, joint_by_id
 from paths import RUNS
 
 # Left-arm defaults kept for existing callers; other sides pass ids explicitly.
 IDS = DEFAULT_IDS['left']
-JOINTS = list(ROBOT_JOINTS['left'])
 JOINT_BY_ID = joint_by_id(DEFAULT_IDS)
 # SDK result codes, kept here so importing this module does not need the SDK.
 COMM_RX_TIMEOUT, COMM_RX_CORRUPT = -3001, -3002

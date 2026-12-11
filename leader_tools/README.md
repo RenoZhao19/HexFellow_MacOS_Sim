@@ -112,7 +112,7 @@ bash scripts/leader.sh teleop --pilot --execute --left-url <left> \
 ```
 
 Enter arms following, Space holds, Q stops and releases, Esc or Ctrl-C brakes at
-once. This path records nothing for NEXT. Read
+once. With `--record FOLDER`, R starts and stops a take for NEXT. Read
 [`docs/LEADER_HARDWARE_TELEOP.md`](../docs/LEADER_HARDWARE_TELEOP.md) for the
 limits, the commissioning order and the second-operator requirement before any
 `--execute` run.

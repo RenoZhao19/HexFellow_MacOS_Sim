@@ -125,7 +125,6 @@ def test_raw_evidence_is_exclusive_and_snapshots_are_copied(tmp_path, writer_pro
 
 
 def test_process_writer_exports_same_events_and_propagates_errors(tmp_path):
-    import json
     import os
     log = EpisodeLog(tmp_path/'raw', JOINTS[1:], backend='simulation', writer_process=True)
     assert log.worker.pid != os.getpid()

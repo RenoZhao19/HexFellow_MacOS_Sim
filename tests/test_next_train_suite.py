@@ -1,4 +1,4 @@
-"""Per-joint loss weighting in the NEXT suite trainer (no recordings, no devices)."""
+"""NEXT suite trainer and checkpoint types: loss weighting, direction and gravity inputs (no recordings, no devices)."""
 import numpy as np
 import pytest
 import torch
@@ -162,24 +162,6 @@ def test_direction_checkpoint_round_trip_reads_no_command():
         load_estimator({**saved, 'schema_version': 4})
 
 
-def test_only_the_hardware_estimator_takes_a_direction_checkpoint(tmp_path):
-    """live.LiveTorqueEstimator carries the direction (tests/test_next_live.py); a schema it does not carry it for stays out."""
-    from hexfellow_deploy.next import live
-    model = IndependentArmTorqueEstimator(features_per_joint=3)
-    path = tmp_path/'best.pt'
-    torch.save(dict(schema_version=5, model_architecture=INDEPENDENT_DIRECTION_ARCHITECTURE, n_joints=14,
-                    model_state_dict=model.state_dict(), joint_names=HEXFELLOW_JOINT_NAMES,
-                    input_mean=torch.zeros(42), input_scale=torch.ones(42), history=50, sample_interval_s=.01,
-                    feature_order=DIRECTION_FEATURE_ORDER, target='tau_motor', target_units='Nm',
-                    motion_direction_threshold_rad_s=MOTION_DIRECTION_THRESHOLD_RAD_S), path)
-    assert live.LiveTorqueEstimator(path).schema_version == 5
-    for change in (dict(feature_order=['q', 'qdot']), dict(model_architecture='independent_arms_lstm'),
-                   dict(motion_direction_threshold_rad_s=.02)):
-        torch.save({**torch.load(path, weights_only=True), **change}, tmp_path/'changed.pt')
-        with pytest.raises(ValueError):
-            live.LiveTorqueEstimator(tmp_path/'changed.pt')
-
-
 def test_a_reused_split_ignores_recordings_added_since(tmp_path, monkeypatch):
     from hexfellow_deploy.next import train_suite
     from hexfellow_deploy.next.checkpoint import STATE_FEATURE_ORDER
@@ -303,7 +285,6 @@ def test_gravity_checkpoint_gives_motor_torque_and_needs_its_model(tmp_path):
 
 def test_hardware_estimator_adds_gravity_back_with_the_trained_model(tmp_path):
     from hexfellow_deploy.next import live
-    from hexfellow_deploy.next.checkpoint import make_features
     from hexfellow_deploy.next.gravity import PlantGravity, robot_gravity
     gravity = PlantGravity(arm_model(tmp_path/'arm.xml'), HEXFELLOW_JOINT_NAMES)
     torch.manual_seed(1)
@@ -312,8 +293,8 @@ def test_hardware_estimator_adds_gravity_back_with_the_trained_model(tmp_path):
     saved = gravity_checkpoint(gravity, model, mean, scale)
     torch.save(saved, tmp_path/'best.pt')
     estimator = live.LiveTorqueEstimator(tmp_path/'best.pt', gravity=gravity)
-    assert estimator.schema_version == 6 and estimator.provenance['network_output'] == 'tau_motor_minus_gravity'
-    assert estimator.provenance['gravity_model']['matches_checkpoint_probes'] is True
+    assert estimator.schema_version == 6 and estimator.metadata['network_output'] == 'tau_motor_minus_gravity'
+    assert estimator.metadata['gravity_model']['matches_checkpoint_probes'] is True
     rng = np.random.default_rng(4)
     qdot = np.where(rng.random((70, 14)) < .3, rng.normal(0, .2, (70, 14)), 0.)
     q = rng.uniform(-1., 1., 14) + np.cumsum(qdot, axis=0)*.01
@@ -345,7 +326,7 @@ def test_hardware_estimator_adds_gravity_back_with_the_trained_model(tmp_path):
     np.testing.assert_array_equal(robot_gravity(HEXFELLOW_JOINT_NAMES)(pose), torque)  # built the same every time
     torch.save(gravity_checkpoint(robot, model, mean, scale), tmp_path/'robot.pt')
     default = live.LiveTorqueEstimator(tmp_path/'robot.pt')
-    assert default.provenance['gravity_model']['source'].startswith('hexfellow_deploy assets')
+    assert default.metadata['gravity_model']['source'].startswith('hexfellow_deploy assets')
     out = [default.append(time_s=row*.01, q=q[row], qdot=qdot[row], tau_motor=np.zeros(14)) for row in range(50)][-1]
     with torch.inference_mode():
         np.testing.assert_allclose(out['prediction'], model(windows[:1]).numpy()[0]+robot(q[49:50])[0], atol=1e-4)

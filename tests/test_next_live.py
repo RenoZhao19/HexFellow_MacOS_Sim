@@ -52,9 +52,9 @@ def test_prediction_matches_offline_and_uses_inference_mode(checkpoint):
         expected = estimator.model(x)[0].numpy()
     np.testing.assert_allclose(result[-1]["prediction"], expected)
     np.testing.assert_allclose(result[-1]["residual"], 1-expected.astype(np.float64))
-    assert result[-1]["sample_time_s"] == .03
+    assert result[-1]["time_s"] == .03
     assert estimator.checkpoint_sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
-    assert estimator.provenance["target_units"] == "Nm"
+    assert estimator.metadata["target_units"] == "Nm"
 
 
 def test_arms_and_measured_effort_are_isolated(checkpoint):
@@ -266,9 +266,9 @@ def test_direction_checkpoint_predicts_live_what_it_predicts_offline(direction_c
     path, data = direction_checkpoint
     estimator = LiveTorqueEstimator(path)
     assert estimator.schema_version == 5 and estimator.feature_order == DIRECTION_FEATURE_ORDER
-    assert estimator.provenance["motion_direction_threshold_rad_s"] == MOTION_DIRECTION_THRESHOLD_RAD_S
-    assert estimator.provenance["schema_version"] == 5
-    assert estimator.provenance["model_architecture"] == "independent_arms_direction_lstm"
+    assert estimator.metadata["motion_direction_threshold_rad_s"] == MOTION_DIRECTION_THRESHOLD_RAD_S
+    assert estimator.metadata["schema_version"] == 5
+    assert estimator.metadata["model_architecture"] == "independent_arms_direction_lstm"
     q, qdot = recording()
     results = [estimator.append(time_s=row*.01, q=q[row], qdot=qdot[row], tau_motor=np.zeros(14))
                for row in range(len(q))]
@@ -327,5 +327,5 @@ def test_direction_outlives_the_window_and_a_short_gap_only(direction_checkpoint
 
 def test_state_checkpoint_reports_no_direction(checkpoint):
     estimator = LiveTorqueEstimator(checkpoint[0])
-    assert estimator.schema_version == 3 and "motion_direction_threshold_rad_s" not in estimator.provenance
+    assert estimator.schema_version == 3 and "motion_direction_threshold_rad_s" not in estimator.metadata
     assert all(row["motion_direction"] is None for row in feed(estimator))

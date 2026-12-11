@@ -85,6 +85,7 @@ def test_zero_effort_stall_pauses_target_without_claiming_contact_then_faults():
         if o.brake:
             break
         assert o.state == 'closing' and not o.effort_regulating
+        assert o.position_rad <= .51  # The target does not wind up against the block.
         if o.tracking_blocked:
             paused = o.position_rad if paused is None else paused
             assert o.position_rad == paused

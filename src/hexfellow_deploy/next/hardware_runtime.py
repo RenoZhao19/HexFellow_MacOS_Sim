@@ -121,10 +121,8 @@ class DemoEngine:
         # joint 2, 2026-12-07). When asked, feedback waits while the bias is retaken.
         self.rezero_after_arming = rezero_after_arming
         self.settle = None
-        self.previous_state = None
         self.was_ready = False
         self.goal_q = None
-        self.last_status = None
         self.packet_started = None
         # Every grid finished in the current packet, and the one being worked on.
         self.completed = []
@@ -313,7 +311,6 @@ class DemoEngine:
                 corrected_norm_nm=None if corrected is None else float(np.linalg.norm(corrected[sl])),
                 gate_active=False, tcp_error_m=None)
             status[side].update(control_status.get(side, {}))
-        self.previous_state, self.last_status = state, status
         return status
 
 

@@ -558,13 +558,14 @@ Replay never sends commands, even with `--mode compliance`; it validates inferen
 and display, not a physical closed loop. Begin with an untouched stationary segment
 if you want the startup-bias-corrected magnitude to become available.
 
-## Frank's collector and the next model
+## Collecting data and the next model
 
-Frank's `teleop` branch has actual teleoperation and scripted hardware recording,
-but does not yet record NEXT episodes from teleoperation. Keep that collector as
-a separate change; this pipeline does not claim to implement it.
+Scripted trajectories are recorded from the panel's Trajectory page and teleoperated
+takes from its Teleop page ([CONTROL_PANEL.md](CONTROL_PANEL.md),
+[LEADER_HARDWARE_TELEOP.md](LEADER_HARDWARE_TELEOP.md)); both export NEXT episodes. The
+models trained on them are in `checkpoints/`, named by their inputs and data.
 
-Ask the collector to retain:
+A recording keeps:
 
 - Every measured q, qdot and SDK effort frame for both arms; host receive and device
   timestamps separately, units, joint order, mapping hash and calibration revision.
@@ -624,15 +625,13 @@ chatter. The startup bias is taken while the direction is still 0 and is not ret
 a joint first moves. The bias is retaken one second after each Enter, so Space and Enter
 again once the arms have moved if the residual at rest is offset.
 
-The live grid uses **causal host-receive sampling**. The older offline hardware
-exporter uses device-clock interpolation. Align the training exporter with the
-live sampling policy before claiming equivalence; preserve raw recordings so
-that this can be corrected without recollecting. Split whole episodes/sessions
+The live grid uses **causal host-receive sampling**; the offline exporter uses
+device-clock interpolation. The replay check above bounds what that changes in the
+prediction (0.006 Nm RMS). Preserve raw recordings. Split whole episodes/sessions
 into train/validation/test, not overlapping windows. Repeated tuning on the old
 two-minute test makes it a development set; retain a fresh final holdout.
 
-Once the collector/exporter produces independent accepted suites with the correct
-sampling contract, the existing trainer and evaluator can be used:
+Train and evaluate on independent accepted suites with:
 
 ```bash
 .venv/bin/python -m hexfellow_deploy.next.train_suite \

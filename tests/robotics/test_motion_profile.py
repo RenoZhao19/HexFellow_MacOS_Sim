@@ -5,7 +5,6 @@ import yaml
 
 from hexfellow_deploy.robotics.control.motion_profile import (
     DEFAULT_MOTION_PROFILE_ID,
-    controller_config_for_profile,
     load_motion_profile,
 )
 from hexfellow_deploy.robotics.control.self_collision import load_collision_envelope

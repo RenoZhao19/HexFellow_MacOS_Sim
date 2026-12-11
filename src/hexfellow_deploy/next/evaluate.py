@@ -17,14 +17,10 @@ import numpy as np
 import torch
 
 from .checkpoint import ERROR_FEATURE_ORDER, LEGACY_FEATURE_ORDER, load_estimator, make_features
-
-
-# Retained for callers of the legacy trainer; new callers pass their feature order.
-FEATURE_ORDER = LEGACY_FEATURE_ORDER
 ROOT = Path(__file__).resolve().parents[3]
 
 
-def read_episode(path, names, dt, feature_order=FEATURE_ORDER):
+def read_episode(path, names, dt, feature_order=LEGACY_FEATURE_ORDER):
     """Read aligned rows; fail on gaps instead of making windows across them."""
     with np.load(path, allow_pickle=False) as data:
         if 'valid_mask' in data and (data['valid_mask'].shape != data['time_s'].shape or not data['valid_mask'].all()):

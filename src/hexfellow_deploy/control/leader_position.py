@@ -8,10 +8,6 @@ from ..robot.joints import JOINTS, LEFT, RIGHT, leader_arm_joints
 from ..robotics.control.mit_command import MitCommand
 
 
-def left_position_servo(servo, overrides):
-    return leader_position_servo(servo, overrides, ('left',))
-
-
 def leader_position_servo(servo, overrides, arms):
     """Apply J1..J7 gain overrides to the same joint of every leader-driven arm.
 

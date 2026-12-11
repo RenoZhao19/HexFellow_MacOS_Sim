@@ -173,7 +173,6 @@ def test_native_camera_recovers_and_retries_without_duplicate_frames(monkeypatch
             self.closed = True
             return self
     monkeypatch.setattr(camera_sync, 'FeedbackSampler', Sampler)
-    monkeypatch.setattr(camera, 'FeedbackSampler', Sampler, raising=False)
     class Stream:
         closed = False
         snapshots = 0

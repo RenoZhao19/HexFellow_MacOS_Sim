@@ -10,10 +10,9 @@ import numpy as np
 import pytest
 import torch
 
-from hexfellow_deploy.next.checkpoint import HEXFELLOW_JOINT_NAMES
 from hexfellow_deploy.next.hardware_runtime import DemoEngine
 from hexfellow_deploy.next.live import CausalArmSampler, LiveTorqueEstimator
-from hexfellow_deploy.next.model import IndependentArmTorqueEstimator
+from next_models import synthetic_checkpoint
 
 
 class VirtualHostClock:
@@ -29,19 +28,8 @@ class VirtualHostClock:
 
 @pytest.fixture
 def synthetic_zero_checkpoint(tmp_path):
-    model = IndependentArmTorqueEstimator()
-    with torch.no_grad():
-        for parameter in model.parameters():
-            parameter.zero_()
     path = tmp_path / "synthetic_zero_schema3.pt"
-    torch.save(dict(
-        schema_version=3, model_architecture="independent_arms_lstm",
-        feature_order=["q", "qdot"], n_joints=14,
-        joint_names=list(HEXFELLOW_JOINT_NAMES), history=50,
-        sample_interval_s=.01, target="tau_motor", target_units="Nm",
-        model_state_dict=model.state_dict(), input_mean=torch.zeros(28),
-        input_scale=torch.ones(28), epoch=0,
-    ), path)
+    torch.save(synthetic_checkpoint(history=50, zero=True), path)
     return path
 
 

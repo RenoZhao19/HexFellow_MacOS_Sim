@@ -168,9 +168,6 @@ class UMIPinkIK:
         self.target_sample_timestamp = sample_timestamp_s
         self.tracking_requested = True
 
-    def configure_left_leader_gain(self, gain_s_inv):
-        self.configure_leader_gain(gain_s_inv, ('left',))
-
     def configure_leader_gain(self, gain_s_inv, arms):
         """Scale the joint objective only on the leader-driven arms."""
         if (isinstance(gain_s_inv, bool) or not isinstance(gain_s_inv, (float, int))

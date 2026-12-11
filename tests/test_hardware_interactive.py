@@ -11,7 +11,7 @@ from hexfellow_deploy.actuation import deployment
 from hexfellow_deploy.workspace import build_shared_executor
 from hexfellow_deploy.manual_tcp import ManualTCPControl
 from hexfellow_deploy.hardware_interactive import make_hardware_display, apply_encoders
-from hexfellow_deploy.interactive import tcp_targets, paired_action
+from hexfellow_deploy.interactive import tcp_targets
 from hexfellow_deploy.simulation import SimulationPlant
 
 ROOT = Path(__file__).resolve().parents[1]

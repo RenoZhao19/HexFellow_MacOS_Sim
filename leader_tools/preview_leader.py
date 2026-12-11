@@ -18,9 +18,9 @@ import tempfile
 import time
 
 from arms import BASE_LINKS, DEFAULT_IDS, ROBOT_JOINTS, SIDES, WRIST_LINKS
-from read_leader import Reader, JOINTS, reference
+from read_leader import Reader, reference
 
-from paths import HERE, ROOT, RUNS, DEFAULT_MAPPING, DEFAULT_MAPPINGS, ensure_local_mapping, require_captured_reference
+from paths import HERE, ROOT, RUNS, DEFAULT_MAPPINGS, ensure_local_mapping, require_captured_reference
 
 
 def load_mapping(path, side=None):

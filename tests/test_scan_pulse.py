@@ -1,5 +1,4 @@
 """Scanning uses the existing constrained hold and bounded base envelope."""
-from types import SimpleNamespace
 import numpy as np
 import pytest
 from hexfellow_deploy.control.executor import PoseExecutor

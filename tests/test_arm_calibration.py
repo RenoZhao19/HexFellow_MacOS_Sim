@@ -177,18 +177,6 @@ def test_every_other_session_still_blocks_calibration():
     assert arm.gate.filter(calibrate()) is None and arm.gate.phase == 'stopping'
 
 
-def test_release_is_unchanged_by_sharing_its_start_and_stop():
-    arm = Arm(gate_type=ZeroTorqueGate, calibrated=True)
-    sleep = arm.sleep
-    def until(seconds):
-        sleep(seconds)
-        arm.stop = arm.now > 101.
-    arm.sleep = until
-    arm.run(release_session)
-    assert 'torque' in arm.wire and 'brake' in arm.wire and 'calibrate' not in arm.wire
-    assert arm.wire[-1] == 'api_control_initialize' and arm.names[-1] == 'stopped' and arm.holder == 0
-
-
 def released_until(arm, time_s):
     sleep = arm.sleep
     def until(seconds):
@@ -217,6 +205,8 @@ def test_an_arm_stopped_past_a_limit_can_still_be_released_to_carry_it_back():
 def test_an_arm_within_its_limits_is_released_without_a_limit_report():
     arm = Arm(gate_type=ZeroTorqueGate, calibrated=True)
     assert released_until(arm, 101.) is None and 'outside_limits' not in arm.names
+    assert 'torque' in arm.wire and 'brake' in arm.wire and 'calibrate' not in arm.wire
+    assert arm.wire[-1] == 'api_control_initialize' and arm.names[-1] == 'stopped' and arm.holder == 0
 
 
 def test_an_uncalibrated_arm_past_a_limit_is_calibrated_where_it_is():

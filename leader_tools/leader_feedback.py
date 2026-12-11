@@ -55,7 +55,6 @@ MODELS = {
     1030: Servo('XM430-W210', .00269, 3.0/2.3, 1.0),
     1220: Servo('XC330-T288', .001, 1.0/.88, .35),
 }
-DEFAULT_MAX_NM = (.6, .6, .25, .25, .15, .15, .15)
 
 
 def torque_to_units(torque_nm, signs, servos, max_nm):

@@ -33,14 +33,13 @@ continues without it.
 ``subtract_bias=False`` passes the raw residual on instead of subtracting the
 bias taken at the start (on two replayed recordings the difference was small).
 """
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass
 import math
 import time
 
 import numpy as np
 
 SIDES = ('left', 'right')
-PARTS = {'left': slice(0, 7), 'right': slice(7, 14)}
 ESTIMATE_TTL_S = .075
 READY_TIMEOUT_S = 30.
 OFF_RAMP_S = .1
@@ -115,7 +114,6 @@ class Controls:
     """What the operator can change during a session; read by the control loop each tick."""
     enabled: bool = True
     gain: float = .1
-    changed: list = field(default_factory=list)
 
     def set(self, enabled=None, gain=None):
         if gain is not None:

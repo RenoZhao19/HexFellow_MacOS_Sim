@@ -151,35 +151,33 @@ class LiveTorqueEstimator:
             raise ValueError("Only a schema 6 checkpoint takes a gravity model")
         # For schema 6 this also checks the gravity model against the checkpoint's stored torques.
         self.model, self.mean, self.scale, self.feature_order = load_estimator(checkpoint, gravity)
-        self.history_required = checkpoint["history"]
-        self.history = self.history_required
+        self.history = checkpoint["history"]
         self.sample_interval_s = float(interval)
         self.joint_names = list(checkpoint["joint_names"])
         self.schema_version = schema
         self.model_architecture = LIVE_SCHEMAS[schema][0]
         self.uses_direction = self.feature_order == DIRECTION_FEATURE_ORDER
         self.checkpoint_epoch = checkpoint.get("epoch")
-        self.provenance = dict(
+        self.metadata = dict(
             checkpoint=str(self.checkpoint_path), checkpoint_sha256=self.checkpoint_sha256,
             schema_version=self.schema_version, model_architecture=self.model_architecture,
             architecture=self.model_architecture,
             feature_order=list(self.feature_order), joint_names=list(self.joint_names),
-            history=self.history_required, sample_interval_s=self.sample_interval_s,
+            history=self.history, sample_interval_s=self.sample_interval_s,
             target="tau_motor", target_units="Nm", checkpoint_epoch=self.checkpoint_epoch,
             residual_sign="measured_motor_minus_predicted_free",
             inputs=INPUT_NAMES[schema], training_data=training_data(checkpoint),
         )
         if self.uses_direction:
-            self.provenance.update(motion_direction_threshold_rad_s=MOTION_DIRECTION_THRESHOLD_RAD_S,
-                                   motion_direction_kept_over_gap_s=DIRECTION_KEPT_OVER_GAP_S)
+            self.metadata.update(motion_direction_threshold_rad_s=MOTION_DIRECTION_THRESHOLD_RAD_S,
+                                 motion_direction_kept_over_gap_s=DIRECTION_KEPT_OVER_GAP_S)
         if schema == 6:
-            self.provenance.update(network_output=NETWORK_OUTPUT,
-                                   gravity_model=dict(kind=checkpoint["gravity_model"]["kind"],
-                                                      source=str(getattr(gravity, "path", "")),
-                                                      trained_with=str(checkpoint["gravity_model"].get("source", "")),
-                                                      matches_checkpoint_probes=True))
-        self.metadata = dict(self.provenance)
-        self.rows = deque(maxlen=self.history_required)
+            self.metadata.update(network_output=NETWORK_OUTPUT,
+                                 gravity_model=dict(kind=checkpoint["gravity_model"]["kind"],
+                                                    source=str(getattr(gravity, "path", "")),
+                                                    trained_with=str(checkpoint["gravity_model"].get("source", "")),
+                                                    matches_checkpoint_probes=True))
+        self.rows = deque(maxlen=self.history)
         self.last_time_s = None
         self.direction = np.zeros(14, dtype=np.float32)
 
@@ -216,10 +214,10 @@ class LiveTorqueEstimator:
             self.rows.append(make_features(position, velocity, None, self.feature_order, direction))
             self.last_time_s = stamp
             result = dict(ready=False, prediction=None, residual=None, time_s=stamp,
-                          sample_time_s=stamp, history_fill=self.history_fill,
+                          history_fill=self.history_fill,
                           inference_ms=0., gap_reset=gap_reset,
                           motion_direction=None if direction is None else direction.copy())
-            if self.history_fill < self.history_required:
+            if self.history_fill < self.history:
                 return result
             started = time.perf_counter()
             window = (torch.from_numpy(np.stack(self.rows))-self.mean)/self.scale
@@ -304,10 +302,8 @@ class CausalArmSampler:
         tick = latest_tick if self.last_grid is None else self.last_grid+1
         if tick > latest_tick:
             return None
-        skipped = 0
         if now-tick*self.dt > self.max_lag_s+1e-12:
-            skipped = latest_tick-tick
-            tick = latest_tick
+            tick = latest_tick  # Too far behind: drop the backlog.
         grid = tick*self.dt
         # Invalid grids also advance: future frames cannot repair their history.
         self.last_grid = tick
@@ -324,6 +320,4 @@ class CausalArmSampler:
                     qdot=np.concatenate([selected[side][2] for side in ("left", "right")]),
                     tau_motor=np.concatenate([selected[side][3] for side in ("left", "right")]),
                     feedback_times={side: row[0] for side, row in selected.items()},
-                    feedback_ages={side: grid-row[0] for side, row in selected.items()},
-                    backlog_skipped_grids=skipped, sample_lag_s=now-grid,
-                    sampling_policy="causal_host_receive_zero_order_hold")
+                    feedback_ages={side: grid-row[0] for side, row in selected.items()})

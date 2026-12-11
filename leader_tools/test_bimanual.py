@@ -1,5 +1,4 @@
 """Right arm and two-arm following. Run with the deployment Python environment; no serial port."""
-import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -8,19 +7,20 @@ from unittest.mock import Mock, patch
 
 import numpy as np
 
-from arms import DEFAULT_IDS, RIGHT_MIRROR_SIGNS, ROBOT_JOINTS, parse_arms
+from arms import DEFAULT_IDS, RIGHT_MIRROR_SIGNS, parse_arms
 from leader_sim_input import TargetMapper, reader_groups
 from paths import HERE, ROOT as DEPLOY
 from preview_leader import load_mapping, positions
 from read_leader import Reader, reference
+from test_leader_sim import make_adapter
 from hexfellow_deploy.robot.joints import JOINTS, LEFT, RIGHT, LIFT, leader_arm_joints
 
 EXAMPLES = HERE/'examples'
 
 
-def both_arm_sample(t=0., right_offset=0):
+def both_arm_sample(t=0.):
     motors = [dict(id=i, position=2048) for i in DEFAULT_IDS['left']]
-    motors += [dict(id=i, position=1000+right_offset+i) for i in DEFAULT_IDS['right']]
+    motors += [dict(id=i, position=1000+i) for i in DEFAULT_IDS['right']]
     motors += [dict(id=8, position=7), dict(id=18, position=9)]  # grip triggers are ignored
     return dict(monotonic_s=t, motors=motors)
 
@@ -151,20 +151,8 @@ class TwoArmTargetTests(unittest.TestCase):
 
 
 class TwoArmControlTests(unittest.TestCase):
-    def make_adapter(self):
-        from hexfellow_deploy.control.umi_ik import UMIPinkIK
-        adapter = UMIPinkIK.__new__(UMIPinkIK)
-        adapter.indices = {n: i for i, n in enumerate(JOINTS)}
-        adapter.control_clock = lambda: 10.
-        adapter.core = SimpleNamespace(model=SimpleNamespace(
-            nv=15, lowerPositionLimit=np.full(15, -10.), upperPositionLimit=np.full(15, 10.)),
-            request_stop=Mock())
-        adapter.initialized = True
-        adapter.joint_hold_reference = dict.fromkeys(JOINTS, .2)
-        return adapter
-
     def test_qp_gain_scales_both_leader_arms_but_not_the_lift(self):
-        adapter = self.make_adapter()
+        adapter = make_adapter()
         adapter.configure_leader_gain(4., ('left', 'right'))
         for name, index in adapter.indices.items():
             self.assertEqual(adapter.leader_posture_gains[index], 1. if name == LIFT else 4.)
@@ -173,7 +161,7 @@ class TwoArmControlTests(unittest.TestCase):
         from hexfellow_deploy.control.executor import PoseExecutor
         import hexfellow_deploy.control.executor as module
         executor = PoseExecutor.__new__(PoseExecutor)
-        executor.ik = self.make_adapter()
+        executor.ik = make_adapter()
         executor.startup = executor.manual_base_command = None
         values = {n: .01*i for i, n in enumerate(LEFT+RIGHT)}
         with patch.object(module, 'validate_sensor_packet'):
@@ -185,7 +173,7 @@ class TwoArmControlTests(unittest.TestCase):
 
     def test_absolute_mode_holds_and_unloads_every_leader_arm(self):
         from hexfellow_deploy.control.leader_position import SimLeaderPosition
-        adapter = self.make_adapter()
+        adapter = make_adapter()
         adapter.core.gravity_model = Mock()
         adapter.core.gravity_model.evaluate.return_value = np.arange(15)*.01+.1
         kp, kd = np.full(14, 2.), np.ones(14)
@@ -203,11 +191,11 @@ class TwoArmControlTests(unittest.TestCase):
         self.assertTrue(all(command['joint_positions'][n] == .21 for n in LEFT+RIGHT))
 
     def test_gain_table_applies_to_the_same_joint_of_each_leader_arm(self):
-        from hexfellow_deploy.control.leader_position import leader_position_servo, left_position_servo
+        from hexfellow_deploy.control.leader_position import leader_position_servo
         servo = SimpleNamespace(kp=[200.]*14, kd=[3.]*14)
         with patch('hexfellow_deploy.control.leader_position.replace', lambda s, **kw: SimpleNamespace(**kw)):
             both = leader_position_servo(servo, dict(J4=dict(kp=120)), ('left', 'right'))
-            left = left_position_servo(servo, dict(J4=dict(kp=120)))
+            left = leader_position_servo(servo, dict(J4=dict(kp=120)), ('left',))
         self.assertEqual((both.kp[3], both.kp[10]), (120, 120))
         self.assertEqual((left.kp[3], left.kp[10]), (120, 200.))
 

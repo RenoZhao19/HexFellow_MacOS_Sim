@@ -9,7 +9,7 @@ from hexfellow_deploy.workspace import activate
 
 WORKSPACE = activate(Path(__file__).resolve().parents[1])
 from hexfellow_deploy.next_log import ARM_DOF, ARM_JOINTS, NextSampleLog, active_command, load_samples
-from hexfellow_deploy.robot.joints import JOINTS, LIFT
+from hexfellow_deploy.robot.joints import LIFT
 
 
 def measured(t, q, qd):

@@ -41,7 +41,8 @@ See [the leader guide](leader_tools/README.md) for calibration and commands.
   not be silently mixed into the existing audited simulation suites.
 
 Local calibration under `configs/local/leader_arm/` and experiment data under
-`runs/` remain local. This module does not enable leader following on hardware.
+`runs/` remain local. `simulate` never opens the robot; following on the real arms is
+`bash scripts/leader.sh teleop`, behind `--execute` and the on-site confirmations.
 
 Deployment runtime for the **Hexfellow Maver X4** mobile manipulator (swerve base, lift,
 two 7-DoF arms, GP80 grippers, ZED 2i head camera): robot model, IK, control stack and a

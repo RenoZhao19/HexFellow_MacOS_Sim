@@ -3,6 +3,21 @@
 Goal: reproduce NEXT on the real HexFellow and drive admittance control with it; leader-arm force feedback comes after admittance.
 This file holds the plan and its evidence only. Results go to `docs/validation/` and the `runs/` directory of each run.
 
+## Status on 2026-12-11
+
+The plan below is as written on 12/09. Since then:
+
+- Step 1: 14 teleoperated takes were recorded on the robot on 12/10 and exported
+  (`runs/next_teleop_eval_20261210/README.md`).
+- Step 2: the static known-weight test was recorded and scored ([NEXT_WEIGHT_TEST.md](NEXT_WEIGHT_TEST.md)).
+- Step 3: the hysteresis input became a checkpoint type, the last motion direction of each joint
+  (`qv_dir`), and a version that predicts torque minus model gravity (`qv_dir_gravity`). Both load
+  in the hardware demo. Models with and without the teleop takes are in `checkpoints/`.
+  Neither new input has run in a session on the robot.
+- Step 5: leader force feedback is implemented; its leader half was checked on 12/09 and sessions
+  ran from the panel on 12/10 ([LEADER_FORCE_FEEDBACK.md](LEADER_FORCE_FEEDBACK.md)).
+- Preparation items 1 and 2 are done.
+
 ## Where things stand
 
 - Models trained on hardware data (validation RMSE, Nm, `runs/next_hw_20261208_overfit/`):
@@ -72,7 +87,6 @@ These records are also the fast-sweep data of step 1 and can go into training on
 
 - Record separate validation and test segments for each kind.
 - Multi-joint data is the scarcest; keep it first if time runs short.
-- Teleoperation recording has not run on the robot yet. Record a short take first and confirm that it exports.
 
 ## Step 2: external-force ground truth from known masses (about 1 hour)
 

@@ -5,7 +5,7 @@
   const $ = id => document.getElementById(id);
   const headers = {'Content-Type':'application/json', 'X-NEXT-Token':window.PANEL_TOKEN};
   const listeners = [];
-  const panel = window.panel = {state:null, error:'', onUpdate: f => listeners.push(f), $, names};
+  const panel = window.panel = {state:null, error:'', onUpdate: f => listeners.push(f), $};
   const current = location.pathname === '/' ? '/connection' : location.pathname;
   document.querySelectorAll('#panel-bar nav a').forEach(a => {
     if (a.getAttribute('href') === current) a.setAttribute('aria-current', 'page');

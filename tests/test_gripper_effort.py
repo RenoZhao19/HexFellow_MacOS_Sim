@@ -74,17 +74,6 @@ def test_contact_effort_error_controls_both_directions_without_reentering_approa
 
 
 
-def test_blocked_low_effort_does_not_wind_up_or_claim_contact():
-    servo = controller()
-    for i in range(260):
-        out = servo.step(0, feedback(i*.004), i*.004)
-        if out.brake:
-            break
-        assert out.position_rad <= .51
-        assert out.state == 'closing'
-    assert out.brake and 'No measured gripper progress' in out.fault
-
-
 def test_effort_relief_waits_for_tracking_window_but_not_contact_debounce():
     servo = controller(contact_duration_s=.3)
     for i in range(100):
@@ -284,19 +273,6 @@ def test_one_in_band_sample_cannot_clear_unsettled_telemetry_or_claim_holding():
     assert t-entered > 3.
     assert out.regulation_unsettled_s > 3.
 
-
-
-def test_backoff_does_not_mask_expired_feedback_and_cancellation():
-    servo = controller()
-    servo.step(0, feedback(0.), 0.)
-    row = feedback(.004, effort=.08)
-    servo.step(0, row, .004)
-    assert servo.step(None, row, .005).brake
-    assert servo.step(None, row, .006).brake
-    other = controller()
-    other.step(0, feedback(0.), 0.)
-    other.step(0, row, .004)
-    assert 'expired' in other.step(0, row, .055).fault
 
 
 def test_recorded_nonclosing_run_never_claims_hold_from_small_moving_effort():

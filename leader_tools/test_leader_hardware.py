@@ -10,7 +10,6 @@ from unittest.mock import patch
 
 import numpy as np
 
-import run_leader_hardware
 from run_leader_hardware import Console, align_tolerance, describe, main
 
 SESSION = 'hexfellow_deploy.robotics.hardware.position_stream.run_stream_hardware'
@@ -217,7 +216,6 @@ class ConsoleTests(unittest.TestCase):
             time.sleep(.2)
             console.close()
         self.assertEqual(text.getvalue(), 'SHADOW | aligned | leader minus robot (deg): all within the start window\n')
-        self.assertTrue(hasattr(run_leader_hardware, 'build_parser'))
 
 
 if __name__ == '__main__':

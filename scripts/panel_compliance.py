@@ -28,7 +28,7 @@ def arm_status(state, side):
         external = [-(r-b) for r, b in zip(residual, bias[SIDES[side]])]
     return dict(external_nm=external, filtered_nm=arm.get('filtered_torque_nm'), deadband_nm=arm.get('deadband_nm'),
                 offset_rad=arm.get('offset'), beyond_nm=arm.get('torque_beyond_deadband_nm'),
-                yielding=bool(arm.get('gate_active')), limited=bool(arm.get('limited')))
+                yielding=bool(arm.get('gate_active')))
 
 
 class ComplianceConsole(PanelConsole):
@@ -46,9 +46,8 @@ class ComplianceConsole(PanelConsole):
         state = self.published
         return json.dumps(dict(
             event='status', state=status['state'], phase=state.get('phase'), ready=bool(state.get('ready')),
-            reason=state.get('reason'), hold_reason=status.get('reason') if status['state'] == 'hold' else None,
-            elapsed_s=status.get('elapsed_s'),
-            mode=state.get('mode'), execute=state.get('execute'), dashboard=state.get('dashboard'),
+            reason=state.get('reason'), elapsed_s=status.get('elapsed_s'),
+            execute=state.get('execute'), dashboard=state.get('dashboard'),
             tracking_error_rad=status.get('tracking_error_rad'), limited=status.get('limited'),
             leashed=status.get('leashed'), motion=self.motion.take(),
             arms={side: arm_status(state, side) for side in SIDES},

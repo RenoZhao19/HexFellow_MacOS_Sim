@@ -12,7 +12,7 @@ import pytest
 import torch
 
 from hexfellow_deploy.next.checkpoint import HEXFELLOW_JOINT_NAMES
-from hexfellow_deploy.next.model import IndependentArmTorqueEstimator
+from next_models import synthetic_checkpoint
 
 
 ROOT = Path(__file__).parents[1]
@@ -22,20 +22,9 @@ cli = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(cli)
 
 
-def synthetic_checkpoint(path, schema=3):
+def save_checkpoint(path, **changes):
     """Zero output is deliberately nonphysical: useful only for pipeline tests."""
-    model = IndependentArmTorqueEstimator()
-    with torch.no_grad():
-        for parameter in model.parameters():
-            parameter.zero_()
-    data = dict(schema_version=schema, model_architecture="independent_arms_lstm",
-                feature_order=["q", "qdot"], n_joints=14,
-                joint_names=list(HEXFELLOW_JOINT_NAMES), history=4,
-                sample_interval_s=.01, target="tau_motor", target_units="Nm",
-                model_state_dict=model.state_dict(), input_mean=torch.zeros(28),
-                input_scale=torch.ones(28), epoch=0,
-                test_fixture="SYNTHETIC ZERO WEIGHTS: NOT FOR ROBOT USE")
-    torch.save(data, path)
+    torch.save(synthetic_checkpoint(zero=True, **changes), path)
     return path
 
 
@@ -85,7 +74,7 @@ log("guard_installed")
 
 @pytest.fixture(scope="module")
 def checkpoint(tmp_path_factory):
-    return synthetic_checkpoint(tmp_path_factory.mktemp("offline_checkpoint") / "SYNTHETIC_NOT_FOR_ROBOT.pt")
+    return save_checkpoint(tmp_path_factory.mktemp("offline_checkpoint") / "SYNTHETIC_NOT_FOR_ROBOT.pt")
 
 
 @pytest.mark.parametrize("route", [[], ["--check", "--hardware"], ["--check", "--replay", "some.npz"]])
@@ -97,12 +86,11 @@ def test_route_required_and_mutually_exclusive(route, checkpoint):
 
 @pytest.mark.parametrize("flags, message", [
     (["--check", "--execute"], "only valid with --hardware"),
-    (["--replay", "some.npz", "--execute"], "only valid with --hardware"),
     (["--hardware"], "Both real arm URLs"),
     (["--replay", "missing.npz"], "existing NPZ recording"),
     (["--hardware", "--left-url", "left", "--right-url", "right", "--robot-mapping", "map.json",
       "--execute", "--confirm-zero-checked", "--confirm-workspace-clear", "--confirm-estop-ready",
-      "--mode", "compliance", "--lift-position", ".4"], "fixed-support and estimator-checked"),
+      "--mode", "compliance"], "fixed-support and estimator-checked"),
     (["--hardware", "--left-url", "left", "--right-url", "right", "--robot-mapping", "map.json", "--execute"], "existing zero-checked"),
     (["--replay", "some.npz", "--mode", "compliance", "--admittance", "hand"], "actual fixed --lift-position"),
     (["--check", "--admittance", "hand", "--reference-speed", "0.2"], "--reference-speed must be within"),
@@ -174,7 +162,7 @@ def test_invalid_replay_rejected_before_any_observation(tmp_path, mutation):
 
 
 def test_check_rejects_invalid_schema_without_loading_hardware(tmp_path):
-    checkpoint = synthetic_checkpoint(tmp_path / "invalid.pt", schema=2)
+    checkpoint = save_checkpoint(tmp_path / "invalid.pt", schema_version=2)
     env, audit = guarded_environment(tmp_path / "guard")
     result = subprocess.run([sys.executable, str(SCRIPT), "--check", "--checkpoint", str(checkpoint)],
                             cwd=ROOT, env=env, text=True, capture_output=True, timeout=30)
@@ -217,9 +205,13 @@ def test_real_offline_check_and_spawned_replay(tmp_path, checkpoint):
     assert all(row["kind"] == "guard_installed" for row in guards)
 
 
-def test_joint_admittance_is_the_default_and_needs_no_lift_coordinate(checkpoint):
+def test_joint_admittance_is_the_default_and_needs_no_lift_coordinate(checkpoint, tmp_path):
     parser = cli.parser()
-    args = parser.parse_args(["--checkpoint", str(checkpoint), "--check", "--mode", "compliance", "--arm", "both"])
+    # A replay, not --check: only then does a compliance session look at the lift coordinate.
+    recording = tmp_path/"recording.npz"
+    recording.write_bytes(b"")
+    args = parser.parse_args(["--checkpoint", str(checkpoint), "--replay", str(recording), "--mode", "compliance",
+                              "--arm", "both"])
     cli.validate(parser, args)
     assert args.admittance == "joint" and args.reference_speed == .30 and args.lift_position is None
     hand = parser.parse_args(["--checkpoint", str(checkpoint), "--check", "--admittance", "hand"])

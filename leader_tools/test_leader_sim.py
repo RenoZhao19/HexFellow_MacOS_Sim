@@ -121,30 +121,33 @@ class JointLimitTests(unittest.TestCase):
             self.assertTrue(np.all(q[1:] > limits['position_lower'][1:]) and np.all(q[1:] < limits['position_upper'][1:]))
 
 
+def make_adapter():
+    """An initialised IK adapter holding every joint at 0.2 rad, without the solver."""
+    from hexfellow_deploy.control.umi_ik import UMIPinkIK
+    adapter = UMIPinkIK.__new__(UMIPinkIK)
+    adapter.indices = {n: i for i, n in enumerate(JOINTS)}
+    adapter.control_clock = lambda: 10.
+    adapter.core = SimpleNamespace(model=SimpleNamespace(
+        nv=15, lowerPositionLimit=np.full(15, -10.), upperPositionLimit=np.full(15, 10.)),
+        request_stop=Mock())
+    adapter.initialized = True
+    adapter.joint_hold_reference = dict.fromkeys(JOINTS, .2)
+    return adapter
+
+
 class JointCommandTests(unittest.TestCase):
-    def make_adapter(self):
-        from hexfellow_deploy.control.umi_ik import UMIPinkIK
-        adapter = UMIPinkIK.__new__(UMIPinkIK)
-        adapter.indices = {n:i for i,n in enumerate(JOINTS)}
-        adapter.control_clock = lambda: 10.
-        adapter.core = SimpleNamespace(model=SimpleNamespace(
-            nv=15, lowerPositionLimit=np.full(15,-10.), upperPositionLimit=np.full(15,10.)),
-            request_stop=Mock())
-        adapter.initialized = True
-        adapter.joint_hold_reference = dict.fromkeys(JOINTS,.2)
-        return adapter
 
     def test_leader_gain_only_scales_left_reference_axes(self):
-        adapter = self.make_adapter()
-        adapter.configure_left_leader_gain(4.)
+        adapter = make_adapter()
+        adapter.configure_leader_gain(4., ('left',))
         for name, index in adapter.indices.items():
             self.assertEqual(adapter.leader_posture_gains[index], 4. if name in LEFT else 1.)
         for invalid in (0., -1., float('nan'), float('inf')):
             with self.subTest(gain=invalid), self.assertRaises(ValueError):
-                adapter.configure_left_leader_gain(invalid)
+                adapter.configure_leader_gain(invalid, ('left',))
 
     def test_joint_target_keeps_each_axis_and_rejects_expired_input(self):
-        adapter = self.make_adapter()
+        adapter = make_adapter()
         target = {n:.01*i for i,n in enumerate(JOINTS)}
         adapter.track_joints(target, expires_s=10.2)
         self.assertEqual(adapter.joint_targets,target)
@@ -162,7 +165,7 @@ class JointCommandTests(unittest.TestCase):
 
     def test_absolute_position_bypasses_solver_and_latches_hold_on_expiry(self):
         from hexfellow_deploy.control.leader_position import SimLeaderPosition
-        adapter = self.make_adapter()
+        adapter = make_adapter()
         adapter.core.gravity_model = Mock()
         adapter.core.gravity_model.evaluate.return_value = np.arange(15) * .01
         kp, kd = np.full(14, 2.), np.ones(14)
@@ -195,11 +198,11 @@ class JointCommandTests(unittest.TestCase):
         import hexfellow_deploy.control.executor as module
         from unittest.mock import patch
         executor=PoseExecutor.__new__(PoseExecutor)
-        executor.ik=self.make_adapter()
+        executor.ik=make_adapter()
         executor.startup=executor.manual_base_command=None
         values={n:.03*i for i,n in enumerate(LEFT)}
         with patch.object(module,'validate_sensor_packet'):
-            executor.submit_left_joints(values,{},expires_s=10.2)
+            executor.submit_leader_joints(values,{},expires_s=10.2,arms=('left',))
         self.assertEqual({n:executor.ik.joint_targets[n] for n in LEFT},values)
         self.assertTrue(all(executor.ik.joint_targets[n]==.2 for n in (*RIGHT,LIFT)))
         self.assertIsNone(executor.target)

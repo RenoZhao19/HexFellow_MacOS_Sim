@@ -71,12 +71,9 @@ def test_stalled_publication_does_not_reset_prior_command_deadline():
             return row(time.monotonic()-.055)
     proxy = proxy_for(StaleTopic())
     deadline = proxy.command_deadline = time.monotonic()+.02
-    owner = ReferenceOwner()
     with pytest.raises(RuntimeError, match='health deadline; IK not advanced'):
-        measured = proxy.read_for_control(timeout_s=.1, min_validity_s=.006)
-        owner.generate(lambda: measured)
+        proxy.read_for_control(timeout_s=.1, min_validity_s=.006)
     assert proxy.command_deadline == deadline
-    assert owner.generated == 0
 
 
 @pytest.mark.parametrize('condition', ['stop', 'backend_fault', 'future_clock'])

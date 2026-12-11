@@ -17,7 +17,7 @@ import feedback_check
 from force_feedback import Controls, FeedbackLaw, FeedbackSettings, FeedbackSource, READY_TIMEOUT_S
 from leader_feedback import (BUS_WATCHDOG, CURRENT_MODE, CurrentWriter, GOAL_CURRENT, MODELS, OPERATING_MODE,
                              SETTLE_S, TORQUE_ENABLE, WATCHDOG_UNITS, torque_to_units)
-from leader_source import TORQUE_PARTS, serve
+from leader_source import serve
 from panel_teleop import PanelConsole, feedback_line
 from run_leader_hardware import build_parser, describe_feedback, main
 from test_leader_source import FakeReader, write_mappings
@@ -566,8 +566,6 @@ class CheckTests(unittest.TestCase):
         self.assertAlmostEqual(feedback_check.profile(1., 2., .1), .1)
         self.assertEqual(feedback_check.profile(2., 2., .1), 0.)
 
-
-import unittest.mock  # noqa: E402
 
 if __name__ == '__main__':
     unittest.main()

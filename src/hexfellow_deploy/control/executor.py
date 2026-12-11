@@ -98,9 +98,6 @@ class PoseExecutor:
         self.best_arm_error = float("inf")
         self.last_progress_s = measured["timestamp_s"]
 
-    def submit_left_joints(self, values, measured, *, expires_s):
-        self.submit_leader_joints(values, measured, expires_s=expires_s, arms=('left',))
-
     def submit_leader_joints(self, values, measured, *, expires_s, arms):
         """Leader joint target; non-leader arms and the lift stay anchored to startup encoders."""
         validate_sensor_packet(measured)

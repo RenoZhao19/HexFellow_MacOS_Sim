@@ -9,7 +9,8 @@ pb = pytest.importorskip('hex_device.generated.public_api_down_pb2')
 from hexfellow_deploy.robotics.hardware import manual_release
 from hexfellow_deploy.robotics.hardware.arm_clear_stop import (ClearStopGate, clear_session, clear_stop_api_type,
                                                                CLEAR_TIMEOUT_S)
-from test_arm_calibration import calibrate, initialize, keep_alive, targets
+# identity: the autouse fixture that gives every fake device its joint names and limits.
+from test_arm_calibration import calibrate, identity, initialize, keep_alive, targets  # noqa: F401
 
 
 def stop(category=5, clearable=True):
@@ -62,12 +63,6 @@ class Arm:
                               clock=lambda: self.now, sleep=self.sleep)
         self.names = [name for name, _ in self.events]
         return error
-
-
-@pytest.fixture(autouse=True)
-def identity(monkeypatch):
-    names = tuple(f'joint_{i}' for i in range(1, 8))
-    monkeypatch.setattr(manual_release, '_device_identity', lambda device: (names, np.full(7, -3.), np.full(7, 3.)))
 
 
 def test_sends_one_clear_command_and_nothing_else():

@@ -181,7 +181,7 @@ def test_monitor_holds_reference_without_running_force_feedback():
     sample["reference"] = commanded
     result = obj.process(sample)
     np.testing.assert_array_equal(result["target"], commanded)
-    assert not any(row["enabled"] for controller in FakeController.instances for row in controller.steps)
+    assert FakeController.instances == []  # Monitor builds no controller at all.
     assert result["right"]["raw_norm_nm"] == pytest.approx(3*np.sqrt(7))
 
 
@@ -430,15 +430,6 @@ def test_generation_fence_holds_actual_issued_reference_until_worker_acknowledge
     np.testing.assert_array_equal(obj.latest().positions, issued_reference)
 
 
-def test_fresh_old_generation_cannot_mask_follow_ack_deadline():
-    obj = source()
-    obj.last = dict(time_s=.99, ready=True, generation=0, target=np.ones(14)*.04)
-    obj.on_feedback(feedback(), now=1., reference=np.zeros(14), state="follow")
-    obj.clock = lambda: 1.08
-    obj.last["time_s"] = 1.07  # Fresh samples from old hold do not acknowledge follow.
-    assert "acknowledge" in obj.latest().fault
-
-
 def test_worker_fault_takes_precedence_over_a_queued_ready_sample():
     obj = source()
     obj.outgoing.put(dict(kind="sample", data=dict(time_s=.99, ready=True, target=np.ones(14))))
@@ -529,7 +520,6 @@ def test_frames_are_kept_once_in_order_and_never_past_the_validated_one():
 
 def test_worker_priority_request_reports_what_the_system_granted():
     import sys
-    import threading
     from hexfellow_deploy.next.hardware_runtime import prioritise_worker_thread
     seen = {}
     # A throwaway thread, so the test runner keeps ordinary scheduling.

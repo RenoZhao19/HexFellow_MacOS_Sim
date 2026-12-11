@@ -91,15 +91,10 @@ def test_invalid_port(port):
         ui.start_server(ui.Shared(), port)
 
 
-@pytest.mark.parametrize("phase", ["warming", "ready", "holding", "following", "fault", "finished"])
-def test_runtime_phase_packets_preserved(phase):
+def test_the_published_phase_is_kept_and_the_page_reads_it():
     shared = ui.Shared()
     assert shared.snapshot()["phase"] == "warming"
-    shared.publish({"phase": phase, "state": "following", "left": {"raw_norm_nm": .3}})
-    result = shared.snapshot()
-    assert result["phase"] == phase
-    assert result["state"] == "following"
-    # Browser prefers runtime phase; legacy state is only a fallback.
-    assert "const state=data.phase??data.state??'warming'" in ui.PAGE
+    shared.publish({"phase": "following", "left": {"raw_norm_nm": .3}})
+    assert shared.snapshot()["phase"] == "following"
     assert "fault=state==='fault'" in ui.PAGE
     assert "stopped=['stopped','finished','cancelled'].includes(state)" in ui.PAGE

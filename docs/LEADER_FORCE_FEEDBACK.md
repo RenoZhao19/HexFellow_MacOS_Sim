@@ -1,8 +1,10 @@
 # Leader force feedback
 
-Status (2026-12-09): implemented and tested offline (mocked servos, a mocked session, and
-real recordings replayed through the real estimator). **Not yet run on the leader or the
-robot.** Follow the commissioning order below.
+Status (2026-12-11): implemented and tested offline (mocked servos, a mocked session, and
+real recordings replayed through the real estimator). On the leader, the zero-torque
+write/read cycle and the direction check of all 14 joints passed on 12/09. Sessions with
+feedback were run from the panel on 12/10; **which of stages 3 to 5 below passed is not
+recorded here.** Follow the commissioning order below.
 
 ## What it does
 
@@ -157,9 +159,9 @@ bash scripts/leader.sh teleop --execute --arms both --left-url <left> --right-ur
 - **Options:** `--feedback-max-nm`, `--feedback-deadband` and `--feedback-speed-deadband` take
   seven values, J1..J7, for both arms. `--feedback-no-bias` skips the startup bias.
 
-**Model.** Any checkpoint the Compliance monitor accepts: schema 3, independent q/qdot LSTMs at
-100 Hz. Models with the tracking-error input are refused, as there: that input explains a
-push away.
+**Model.** Any model the Compliance page lists (`checkpoints/<name>/best.pt`): independent
+LSTMs per arm at 100 Hz with inputs `qv`, `qv_dir` or `qv_dir_gravity`. Models with the
+tracking-error input are refused, as there: that input explains a push away.
 
 **Output.** Each run folder also holds:
 - `leader_feedback.csv`: about 80 Hz; leader angles and the torque sent, both arms;

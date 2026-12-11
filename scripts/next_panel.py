@@ -1045,7 +1045,6 @@ class Panel:
         return dict(activity=self.activity(), connection=self.connection.status(), zero=self.zero.status(),
                     home=self.home.status(), teleop=self.teleop.status(), takes=self.takes.status(),
                     compliance=self.compliance.status(),
-                    recording_phase=self.recorder.status()['phase'],
                     poses={name: np.degrees(pose).round(1).tolist() for name, pose in self.poses.items()})
 
     def require_idle(self):

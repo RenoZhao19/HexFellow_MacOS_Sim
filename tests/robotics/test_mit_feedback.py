@@ -15,6 +15,7 @@ from hexfellow_deploy.robotics.control.ik_core import (
 )
 from hexfellow_deploy.robotics.control.mit import GravityPayload, MitServoConfig
 from hexfellow_deploy.robotics.control.motion_profile import controller_config_for_profile
+from test_mit_lightweight import make_core as make_v5_core  # The x7-mit-highspeed-v10 profile.
 
 
 def make_core():
@@ -28,18 +29,6 @@ def make_core():
         for side, frame in TCP_FRAMES.items()
     }
     core.reset(q, targets, measured_velocity=np.zeros(core.model.nv), state_timestamp=0.)
-    return core, q, targets
-
-
-def make_v5_core():
-    core = PinkIKCore(config=controller_config_for_profile("x7-mit-highspeed-v10"))
-    q = core.home_q.copy()
-    core.configuration.update(q)
-    targets = {
-        side: core.configuration.get_transform_frame_to_world(frame).copy()
-        for side, frame in TCP_FRAMES.items()
-    }
-    core.reset(q, targets, measured_velocity=np.zeros(core.model.nv), state_timestamp=0.0)
     return core, q, targets
 
 
@@ -185,7 +174,6 @@ def test_hold_requires_two_hundred_ms_of_continuous_rest():
 
 @pytest.mark.parametrize("scale", [1.05, 1.2])
 def test_infeasible_overspeed_braking_faults_without_dispatch(scale):
-    from hexfellow_deploy.robotics.control.motion_profile import controller_config_for_profile
     core = PinkIKCore(config=controller_config_for_profile("x7-mit-highspeed-v10"))
     q = core.home_q.copy()
     targets = {side: core.configuration.get_transform_frame_to_world(frame).copy()
@@ -226,7 +214,6 @@ def test_requested_brake_does_not_replan_a_cartesian_target(monkeypatch):
 
 
 def test_infeasible_cartesian_segment_attempts_a_constrained_stop(monkeypatch):
-    from hexfellow_deploy.robotics.control.motion_profile import controller_config_for_profile
     from hexfellow_deploy.robotics.control.target_motion import TargetTrajectoryError
     core = PinkIKCore(config=controller_config_for_profile("x7-mit-highspeed-v10"))
     q = core.home_q.copy()
@@ -282,7 +269,6 @@ def test_integration_profile_motion_then_physical_stop(tmp_path, physics_hz):
     import mujoco
 
     from hexfellow_deploy.robotics.control.ik import MaverX4PinkController, snap_targets_to_tcp
-    from hexfellow_deploy.robotics.control.motion_profile import controller_config_for_profile
     from hexfellow_deploy.robotics.scene.builder import build_tabletop_scene
 
     scene = build_tabletop_scene(

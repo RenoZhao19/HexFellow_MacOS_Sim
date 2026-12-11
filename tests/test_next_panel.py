@@ -138,7 +138,6 @@ def test_scan_does_not_tell_controllers_apart_by_their_ports(panel, monkeypatch,
     hosts, roles = dict(a='fe80::a', b='fe80::b', l='fe80::c'), dict(a='arms', b=None, l='lift')
     urls = {f'ws://[{address}%27]:8439': name for name, address in hosts.items()}
     monkeypatch.setattr(next_panel.socket, 'if_nametoindex', lambda name: 27)
-    monkeypatch.setattr(next_panel, 'check_port', lambda *args: dict(ok=True, ms=1.))
     def run_text(command, timeout_s):
         if command[1] == '-B':
             return ''.join(f'1 Add 3 27 local. _hexfellow._tcp. hexfellow-{name}\n' for name in hosts)
@@ -225,7 +224,7 @@ def test_zero_check_tells_locked_refused_and_lost_apart(panel):
         FakeChild.last.exit()
         return state, panel.zero.status()
     q = [.01]*7
-    during, after = run(('initializing', {}), ('active', {}), ('sample', dict(position_rad=q)), ('stopping', {}),
+    _, after = run(('initializing', {}), ('active', {}), ('sample', dict(position_rad=q)), ('stopping', {}),
                         ('stopped', dict(stop_confirmed=True, error=None)), ('done', dict(error=None, acquired=True)))
     assert (after['phase'], after['position_rad'], after['error']) == ('stopped', q, None)
     _, after = run(('fault', dict(error='release precheck: calibrated=False')),
@@ -296,7 +295,7 @@ def test_clearing_a_timeout_updates_only_that_arm(panel):
     assert (zero['phase'], zero['error']) == ('not_cleared', 'last words')
 
 
-def test_teleop_command_and_result(panel, tmp_path):
+def test_teleop_command_and_result(panel):
     connect(panel)
     panel.submit(dict(TELEOP, arms='left', max_speed=.2))
     child = FakeChild.last
@@ -544,7 +543,7 @@ def test_home_already_there_sends_nothing(panel, monkeypatch):
     assert panel.home.status()['phase'] == 'done'
 
 
-def test_real_child_gets_heartbeats_only_while_the_page_is_open(monkeypatch):
+def test_real_child_gets_heartbeats_only_while_the_page_is_open():
     script = ("import sys\nprint('plain text', flush=True)\n"
               "for line in sys.stdin:\n print('{\"event\": \"got\", \"line\": \"%s\"}' % line.strip(), flush=True)\n"
               "print('{\"event\": \"eof\"}', flush=True)\n")
@@ -741,16 +740,9 @@ COMPLIANCE = dict(action='compliance', arm='both', checkpoint='checkpoints/model
 def save_model(folder, schema=3, train=('sweeps/000_record/replay/training/episode_0000.npz',)):
     """A checkpoint the hardware estimator takes (schema 3 or 5), or one it refuses (4), as folder/best.pt."""
     import torch
-    from hexfellow_deploy.next.checkpoint import HEXFELLOW_JOINT_NAMES, SUITE_SCHEMAS
-    from hexfellow_deploy.next.model import IndependentArmTorqueEstimator
-    architecture, order = SUITE_SCHEMAS[schema]
+    from next_models import synthetic_checkpoint
     folder.mkdir(parents=True)
-    torch.save(dict(schema_version=schema, model_architecture=architecture, feature_order=list(order), n_joints=14,
-                    joint_names=list(HEXFELLOW_JOINT_NAMES), history=4, sample_interval_s=.01,
-                    target='tau_motor', target_units='Nm', epoch=1, motion_direction_threshold_rad_s=.003,
-                    model_state_dict=IndependentArmTorqueEstimator(features_per_joint=len(order)).state_dict(),
-                    input_mean=torch.zeros(14*len(order)), input_scale=torch.ones(14*len(order)),
-                    dataset_splits=dict(train=[dict(path=path, sha256='') for path in train])), folder/'best.pt')
+    torch.save(synthetic_checkpoint(schema, train=train), folder/'best.pt')
     return folder/'best.pt'
 
 
@@ -782,7 +774,7 @@ def test_the_model_list_is_what_the_estimator_runs_with_inputs_and_training_data
     # Every listed model is one a session can load, with the inputs the list names.
     for row in listed['models']:
         estimator = LiveTorqueEstimator(tmp_path/row['path'])
-        assert estimator.provenance['inputs'] == row['inputs'] and estimator.provenance['training_data'] == row['data']
+        assert estimator.metadata['inputs'] == row['inputs'] and estimator.metadata['training_data'] == row['data']
         assert estimator.feature_order == dict(qv=['q', 'qdot'], qv_dir=['q', 'qdot', 'last_motion_direction'])[row['inputs']]
     # A model that is not listed cannot be started, whatever the request says.
     connect(panel)
@@ -797,7 +789,7 @@ def test_the_model_list_is_what_the_estimator_runs_with_inputs_and_training_data
 
 def demo_arguments(command):
     import next_hardware_demo
-    assert command[1] == str(ROOT/'scripts/panel_compliance.py') or command[1].endswith('scripts/panel_compliance.py')
+    assert command[1].endswith('scripts/panel_compliance.py')
     return next_hardware_demo.parser().parse_args(command[2:])
 
 
@@ -883,14 +875,9 @@ def test_compliance_needs_a_connection(panel, tmp_path):
             panel.submit(body)
 
 
-def compliance_console(text=''):
-    sys.path.insert(0, str(ROOT/'leader_tools'))
-    import panel_compliance
-    return panel_compliance.ComplianceConsole(io.StringIO(text), io.StringIO(), clock=lambda: 100.)
-
-
 def test_compliance_console_arms_nothing_by_itself_and_reports_the_estimate():
-    console = compliance_console()
+    import panel_compliance
+    console = panel_compliance.ComplianceConsole(io.StringIO(), io.StringIO(), clock=lambda: 100.)
     assert console.poll() == []  # teleoperation's console starts armed; this one waits for the operator
     console.command('resume')
     console.command('cancel')
@@ -908,8 +895,6 @@ def test_compliance_console_arms_nothing_by_itself_and_reports_the_estimate():
     assert line['arms']['right']['external_nm'][:2] == [-2., 0.] and line['arms']['left']['external_nm'] is None
     assert line['arms']['right']['yielding'] and line['arms']['right']['offset_rad'][0] == .01
     assert line['leashed'] == ['RJ2'] and line['dashboard'].endswith(':5000') and not line['panel_lost']
-    held = json.loads(console.line(dict(state='hold', reason='operator', elapsed_s=5.)))
-    assert held['hold_reason'] == 'operator' and line['hold_reason'] is None
 
 
 # --- teleop with force feedback -------------------------------------------------------

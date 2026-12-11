@@ -12,6 +12,15 @@ preview = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(preview)
 
 
+def recording_page():
+    """scripts/next_preview_recording.py, loaded afresh for one test."""
+    spec = importlib.util.spec_from_file_location(
+        'next_preview_recording', Path(__file__).resolve().parents[1]/'scripts/next_preview_recording.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def test_replay_never_selects_future_sample():
     times = np.array([.01, .02, .04])
     assert [preview.sample_index(times, t) for t in [-1, .01, .019, .02, .039, 1]] == [0, 0, 0, 1, 1, 2]
@@ -46,7 +55,6 @@ def test_recorded_reference_is_preserved(tmp_path):
 
 
 def test_direct_plan_uses_planner_and_zero_based_time_not_old_feedback(tmp_path):
-    import json
     from hexfellow_deploy.robot.joints import JOINTS
     episode = tmp_path/'episode'
     (episode/'plant').mkdir(parents=True)
@@ -67,7 +75,6 @@ def test_direct_plan_uses_planner_and_zero_based_time_not_old_feedback(tmp_path)
 
 
 def test_j5_half_turn_preserves_downstream_local_references(tmp_path):
-    import json
     from hexfellow_deploy.robot.joints import JOINTS
 
     episode = tmp_path/'episode'
@@ -112,7 +119,6 @@ def test_gallery_is_titled_with_its_directory(tmp_path):
 
 def make_collection(tmp_path):
     import hashlib
-    import json
     (tmp_path/'collection.json').write_text(json.dumps(dict(completed=True, split_seconds={'train':60,'validation':60})))
     for split in ('train', 'validation'):
         root = tmp_path/split
@@ -146,10 +152,7 @@ def test_collection_rejects_changed_or_mismatched_plan(tmp_path, target):
 
 
 def test_hardware_gallery_admits_alignment_and_recording_separately(tmp_path, monkeypatch):
-    module_path = Path(__file__).resolve().parents[1]/'scripts/next_preview_recording.py'
-    spec = importlib.util.spec_from_file_location('next_preview_recording', module_path)
-    hardware = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(hardware)
+    hardware = recording_page()
     from hexfellow_deploy.robotics.hardware.whole_body import RobotMapping
 
     initial = np.zeros(14)
@@ -217,10 +220,7 @@ def test_hardware_gallery_admits_alignment_and_recording_separately(tmp_path, mo
 
 
 def test_only_recordings_cut_short_by_host_timing_stay_reviewable(tmp_path, monkeypatch):
-    module_path = Path(__file__).resolve().parents[1]/'scripts/next_preview_recording.py'
-    spec = importlib.util.spec_from_file_location('next_preview_recording', module_path)
-    hardware = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(hardware)
+    hardware = recording_page()
     from hexfellow_deploy.robotics.hardware import next_position
 
     late = dict(completed=False, failure='HostTimingFault: late', recorded_until_fault=True)
@@ -238,10 +238,7 @@ def test_only_recordings_cut_short_by_host_timing_stay_reviewable(tmp_path, monk
 
 
 def test_recordings_pass_the_panel_replay_limits(tmp_path, monkeypatch):
-    module_path = Path(__file__).resolve().parents[1]/'scripts/next_preview_recording.py'
-    spec = importlib.util.spec_from_file_location('next_preview_recording', module_path)
-    hardware = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(hardware)
+    hardware = recording_page()
     from hexfellow_deploy.robotics.hardware import next_position
 
     seen = []
@@ -276,10 +273,7 @@ def test_sweep_wrist_flip_matches_the_gallery_convention():
 
 
 def test_a_preview_made_in_another_checkout_is_the_same_plan():
-    module_path = Path(__file__).resolve().parents[1]/'scripts/next_preview_recording.py'
-    spec = importlib.util.spec_from_file_location('next_preview_recording', module_path)
-    hardware = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(hardware)
+    hardware = recording_page()
     recorded = dict(planner_source='/elsewhere/checkout/scripts/collect_next_varied.py', planner_sha256='a'*64,
                     parameters=dict(duration_s=2.), parameters_sha256='b'*64, j5_offset_rad=[-np.pi, np.pi])
     # The same planner file in the checkout the panel runs from (2026-12-10: Align pose was

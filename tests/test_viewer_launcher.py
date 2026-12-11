@@ -1,5 +1,4 @@
 """Mac CLI must use MuJoCo's UI dispatcher, without requiring X11."""
-from pathlib import Path
 import pickle
 import sys
 from types import SimpleNamespace

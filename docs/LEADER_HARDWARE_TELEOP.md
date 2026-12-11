@@ -3,7 +3,8 @@
 Status (2026-12-07): control is implemented and has followed with both physical arms
 in three sessions at the default limits (see Verification). Motion stays behind
 `--execute` and the three on-site confirmations; the default mode only observes.
-NEXT recording is optional and has not been run on the robot yet.
+NEXT recording is optional. On 2026-12-10, 14 takes were recorded on the robot from the
+panel's Teleop page and exported for training (`runs/next_teleop_eval_20261210/README.md`).
 
 ## What it does
 
@@ -253,7 +254,7 @@ Record the outcome of each stage in `docs/validation/`.
   frames.
 
 Not verified on the robot: any speed above 0.5 rad/s.
-No take has been recorded on the robot, so the delay from leader to robot has not been measured.
+The delay from leader to robot has not been measured from the takes recorded on 2026-12-10.
 
 ## Deferred
 
