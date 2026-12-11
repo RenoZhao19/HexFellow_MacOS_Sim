@@ -12,8 +12,10 @@ case "$command" in
   preview) entry=preview_leader.py ;;
   simulate) entry=run_leader_sim.py ;;
   teleop) entry=run_leader_hardware.py ;;
+  feedback-check) entry=feedback_check.py ;;
+  feedback-replay) entry=feedback_replay.py ;;
   test) exec "$python" -m unittest discover -s "$repo_root/leader_tools" -p 'test_*.py' "$@" ;;
-  help|-h|--help) echo 'Usage: bash scripts/leader.sh {read|reset|preview|simulate|teleop|test} [options]'; exit 0 ;;
+  help|-h|--help) echo 'Usage: bash scripts/leader.sh {read|reset|preview|simulate|teleop|feedback-check|feedback-replay|test} [options]'; exit 0 ;;
   *) echo "Unknown leader command: $command" >&2; exit 2 ;;
 esac
 if [ ! -x "$python" ]; then

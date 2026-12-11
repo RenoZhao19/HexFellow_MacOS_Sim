@@ -435,6 +435,17 @@ def export_episode(directory, output, *, hz=100., max_age_s=.025, max_skew_s=.01
     return quality
 
 
+def plans_external_load(metadata):
+    """True when the recorded plan says a load is applied on purpose (the known-weight hold test)."""
+    plan = metadata.get('plan') if isinstance(metadata.get('plan'), dict) else {}
+    planner = plan.get('planner') if isinstance(plan.get('planner'), dict) else {}
+    for spec in (planner.get('parameters'), metadata.get('trajectory_spec')):
+        hold = spec.get('hold_test') if isinstance(spec, dict) else None
+        if isinstance(hold, dict) and hold.get('contains_external_load'):
+            return True
+    return False
+
+
 def export_training(recording, split, **export):
     """Export ``recording/next_raw`` to ``recording/training`` as reviewed, contact-free data.
 
@@ -442,6 +453,10 @@ def export_training(recording, split, **export):
     """
     if split not in ('train', 'validation', 'test'):
         raise ValueError('The split must be train, validation or test')
+    if plans_external_load(json.loads((Path(recording)/'next_raw'/'metadata.json').read_text())):
+        raise ValueError('This recording follows a known-weight hold plan, so it is not contact-free and is not '
+                         'exported as training data. Score it with scripts/next_weight_test.py score, which '
+                         'reads next_raw itself.')
     target = Path(recording)/'training'
     quality = export_episode(Path(recording)/'next_raw', target, **export)
     if not quality['episodes']:

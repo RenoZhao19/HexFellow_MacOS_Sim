@@ -3,8 +3,10 @@ import numpy as np
 import pytest
 import torch
 
-from hexfellow_deploy.next.checkpoint import (ERROR_FEATURE_ORDER, HEXFELLOW_JOINT_NAMES,
-                                              INDEPENDENT_ERROR_ARCHITECTURE, load_estimator, make_features)
+from hexfellow_deploy.next.checkpoint import (DIRECTION_FEATURE_ORDER, ERROR_FEATURE_ORDER, HEXFELLOW_JOINT_NAMES,
+                                              INDEPENDENT_DIRECTION_ARCHITECTURE, INDEPENDENT_ERROR_ARCHITECTURE,
+                                              MOTION_DIRECTION_THRESHOLD_RAD_S, last_motion_direction,
+                                              load_estimator, make_features)
 from hexfellow_deploy.next.model import IndependentArmTorqueEstimator
 from hexfellow_deploy.next.train_suite import fit_statistics, train_epoch, validate
 
@@ -116,3 +118,84 @@ def test_separate_arm_tracking_error_checkpoint_round_trip():
     assert not torch.equal(model(other)[:, 7:], model(window)[:, 7:])
     with pytest.raises(ValueError, match='Schema 3'):
         load_estimator({**saved, 'schema_version': 3})
+
+
+def test_motion_direction_is_the_sign_of_the_last_measured_motion():
+    speed = np.zeros((8, 14), dtype=np.float32)
+    # Joint 0: at rest, forward, rest, a twitch under the threshold, back, rest. Joint 1 never moves.
+    speed[:, 0] = [0., .01, 0., -.002, -.01, 0., .0029, 0.]
+    direction = last_motion_direction(speed)
+    assert direction[:, 0].tolist() == [0, 1, 1, 1, -1, -1, -1, -1] and not direction[:, 1:].any()
+    # Carrying the last row on gives the same as one pass: live use can keep one row of state.
+    assert np.array_equal(np.concatenate((last_motion_direction(speed[:3]),
+                                          last_motion_direction(speed[3:], start=direction[2]))), direction)
+    assert MOTION_DIRECTION_THRESHOLD_RAD_S == .003
+    with pytest.raises(ValueError, match='-1, 0 or 1'):
+        last_motion_direction(speed, start=np.full(14, .5))
+
+
+def test_direction_checkpoint_round_trip_reads_no_command():
+    rng = np.random.default_rng(0)
+    q, v = (rng.normal(size=(6, 14)).astype(np.float32) for _ in range(2))
+    features = make_features(q, v, None, DIRECTION_FEATURE_ORDER)
+    assert features.shape == (6, 42) and np.array_equal(features[:, 28:], last_motion_direction(v))
+    # The command is not an input, so changing it changes nothing.
+    assert np.array_equal(make_features(q, v, q+1., DIRECTION_FEATURE_ORDER), features)
+    carried = np.sign(rng.normal(size=14)).astype(np.float32)
+    assert np.array_equal(make_features(q[0], v[0], None, DIRECTION_FEATURE_ORDER, carried)[28:], carried)
+    with pytest.raises(ValueError, match='carried direction'):
+        make_features(q[0], v[0], None, DIRECTION_FEATURE_ORDER)
+    with pytest.raises(ValueError, match='-1, 0 or 1'):
+        make_features(q, v, None, DIRECTION_FEATURE_ORDER, np.full((6, 14), .5))
+    model = IndependentArmTorqueEstimator(features_per_joint=3).eval()
+    saved = dict(schema_version=5, model_architecture=INDEPENDENT_DIRECTION_ARCHITECTURE, n_joints=14,
+                 model_state_dict=model.state_dict(), joint_names=HEXFELLOW_JOINT_NAMES,
+                 input_mean=torch.zeros(42), input_scale=torch.ones(42), history=50, sample_interval_s=.01,
+                 feature_order=DIRECTION_FEATURE_ORDER, target='tau_motor', target_units='Nm',
+                 motion_direction_threshold_rad_s=MOTION_DIRECTION_THRESHOLD_RAD_S)
+    loaded, _, _, order = load_estimator(saved)
+    window = torch.randn(3, 50, 42)
+    assert order == DIRECTION_FEATURE_ORDER and torch.equal(loaded(window), model(window))
+    with pytest.raises(ValueError, match='direction threshold'):
+        load_estimator({**saved, 'motion_direction_threshold_rad_s': .02})
+    with pytest.raises(ValueError, match='Schema 4'):
+        load_estimator({**saved, 'schema_version': 4})
+
+
+def test_live_estimators_do_not_take_a_direction_checkpoint(tmp_path):
+    """The live paths keep no direction state, so they must keep refusing this checkpoint."""
+    from hexfellow_deploy.next import live
+    model = IndependentArmTorqueEstimator(features_per_joint=3)
+    path = tmp_path/'best.pt'
+    torch.save(dict(schema_version=5, model_architecture=INDEPENDENT_DIRECTION_ARCHITECTURE, n_joints=14,
+                    model_state_dict=model.state_dict(), joint_names=HEXFELLOW_JOINT_NAMES,
+                    input_mean=torch.zeros(42), input_scale=torch.ones(42), history=50, sample_interval_s=.01,
+                    feature_order=DIRECTION_FEATURE_ORDER, target='tau_motor', target_units='Nm',
+                    motion_direction_threshold_rad_s=MOTION_DIRECTION_THRESHOLD_RAD_S), path)
+    with pytest.raises(ValueError, match='requires schema 3'):
+        live.LiveTorqueEstimator(path)
+
+
+def test_a_reused_split_ignores_recordings_added_since(tmp_path, monkeypatch):
+    from hexfellow_deploy.next import train_suite
+    from hexfellow_deploy.next.checkpoint import STATE_FEATURE_ORDER
+    from hexfellow_deploy.next.evaluate import digest
+
+    paths = []
+    for index in range(3):
+        rng = np.random.default_rng(index)
+        path = tmp_path/f'episode_{index}.npz'
+        np.savez(path, joint_names=np.array(HEXFELLOW_JOINT_NAMES), time_s=np.arange(60)*.01,
+                 **{key: rng.normal(size=(60, 14)) for key in ('q', 'qdot', 'tau_motor')})
+        paths.append(path)
+    monkeypatch.setattr(train_suite, 'expand_source', lambda source, role: [source])
+    monkeypatch.setattr(train_suite, 'collect_paths',
+                        lambda source: (list(paths), dict(accepted_episodes=3, rejected_episodes=[])))
+    saved = {digest(path) for path in paths[:2]}
+    episodes, records, _, audit = train_suite.load_split(tmp_path, 'train', feature_order=STATE_FEATURE_ORDER, only=saved)
+    assert {row['sha256'] for row in records} == saved and len(episodes) == 2 and audit['accepted_episodes'] == 2
+    assert len(train_suite.load_split(tmp_path, 'train', feature_order=STATE_FEATURE_ORDER)[0]) == 3
+    # A saved episode that is gone or changed still fails, in the check the trainer already runs.
+    rows = [dict(split='train', sha256=sha) for sha in saved | {'0'*64}]
+    with pytest.raises(ValueError, match='missing or changed'):
+        train_suite.check_reused_identities(rows, records, [])

@@ -86,7 +86,21 @@ function plot(side){const canvas=$(side+'-plot'),rect=canvas.getBoundingClientRe
 function render(data,networkLost=false){lastPayload=data;const publicationStale=!finite(data.update_age_s)||data.update_age_s>.5,estimatorStale=finite(data.estimator_age_s)&&data.estimator_age_s>.15;const stale=networkLost||publicationStale||estimatorStale;const state=data.phase??data.state??'warming',fault=state==='fault',stopped=['stopped','finished','cancelled'].includes(state);const warm=state==='warming'||state==='warmup';const usable=!stale&&!fault&&!stopped;let label=networkLost?'Disconnected':publicationStale?'Data stale':estimatorStale?'Estimate stale':state.replaceAll('_',' ');if(data.revision===0&&!networkLost)label='Waiting for data';$('phase').className='badge '+(fault?'fault':stale||warm||stopped?'warn':'live');$('phase').lastElementChild.textContent=label.charAt(0).toUpperCase()+label.slice(1);$('session').textContent=data.execute?'Hardware command session':'Read-only observations';$('mode').textContent=data.mode==='compliance'?'Fixed-goal compliance':'Fixed-goal torque monitor';$('reason').textContent=networkLost?'The display lost its connection. Use the terminal for robot control.':publicationStale&&data.revision>0?'No fresh publication. Last history retained; live readings unavailable.':data.reason||'';$('clock').textContent=finite(data.elapsed_s)?data.elapsed_s.toFixed(1)+' s':'—';$('model').textContent='Checkpoint: '+(data.checkpoint||'—');$('timing').textContent=warm?`History ${data.history_fill??0} / ${data.history_required??'—'}`:`Estimate age: ${finite(data.estimator_age_s)?(data.estimator_age_s*1000).toFixed(0)+' ms':'—'}`;
 for(const side of arms){const a=data[side]||{};$(side).classList.toggle('unavailable',!usable);$(side+'-raw').textContent=fmt(usable?a.raw_norm_nm:null);$(side+'-corrected').textContent=fmt(usable?a.corrected_norm_nm:null);const gate=$(side+'-gate');gate.classList.toggle('active',usable&&!!a.gate_active);gate.textContent=usable&&a.gate_active?'Feedback active':'Feedback inactive';$(side+'-error').textContent=usable&&finite(a.tcp_error_m)?(a.tcp_error_m*1000).toFixed(1)+' mm':'—';for(let i=0;i<7;i++)for(const [key,field]of[['m','motor'],['f','free'],['r','residual']])$(side+'-'+key+'-'+i).textContent=fmt(usable&&Array.isArray(a[field])?a[field][i]:null);}
 if(data.revision!==revision){revision=data.revision;const t=data.elapsed_s;if(finite(t)&&t!==lastPlotTime){if(lastPlotTime!==null&&t<lastPlotTime)for(const side of arms)histories[side]=[];lastPlotTime=t;for(const side of arms){const a=data[side]||{};histories[side].push({t,raw:usable?a.raw_norm_nm:null,corrected:usable?a.corrected_norm_nm:null});while(histories[side].length>600||histories[side].length&&histories[side][0].t<t-30)histories[side].shift();plot(side);}}}}
-async function poll(){try{const response=await fetch('/state',{cache:'no-store'});if(!response.ok)throw new Error('HTTP '+response.status);const data=await response.json();render(data);}catch(error){if(lastPayload)render(lastPayload,true);else render({phase:'warming',left:{},right:{}},true);}setTimeout(poll,100);}new ResizeObserver(()=>arms.forEach(plot)).observe($('arms'));poll();
+async function poll(){
+  const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),2000);
+  try{
+    const response=await fetch('/state',{cache:'no-store',signal:controller.signal});
+    if(!response.ok)throw new Error('HTTP '+response.status);
+    render(await response.json());
+  }catch(error){
+    if(lastPayload)render(lastPayload,true);
+    else render({phase:'warming',left:{},right:{}},true);
+  }finally{
+    clearTimeout(timeout);
+    setTimeout(poll,100);
+  }
+}
+new ResizeObserver(()=>arms.forEach(plot)).observe($('arms'));poll();
 </script></body></html>'''
 
 

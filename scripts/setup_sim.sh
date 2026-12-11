@@ -55,8 +55,9 @@ uv pip install --python .venv/bin/python \
   'cmeel-boost==1.83.0' 'eigenpy==3.5.1' 'numpy>=1.26,<2'
 uv pip install --python .venv/bin/python --no-build-isolation -e '.[sim,dev]'
 .venv/bin/python - <<'PY'
-import _hexfellow_collision_kernel
+import qpsolvers
 import hppfcl
+import _hexfellow_collision_kernel
 import mujoco
 import pinocchio
 print(f"Native imports OK: MuJoCo {mujoco.__version__}, Pinocchio {pinocchio.__version__}, HPP-FCL {hppfcl.__version__}")

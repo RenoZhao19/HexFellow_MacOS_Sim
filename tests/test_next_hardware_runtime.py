@@ -412,6 +412,23 @@ def test_future_result_faults_and_stale_snapshot_is_not_ready():
     assert result["phase"] == "stale"
 
 
+@pytest.mark.parametrize("age,fresh", [(-.001, False), (0., True), (.074, True), (.076, False)])
+def test_snapshot_marks_aged_evidence_stale_without_changing_bias_or_last_result(age, fresh):
+    obj = source()
+    bias = np.linspace(.1, .4, 14)
+    obj.last = dict(time_s=1.-age, ready=True, phase="ready", reason=None,
+                    target=np.zeros(14), bias_nm=bias.copy())
+    snapshot = obj.snapshot()
+    assert snapshot["estimator_age_s"] == pytest.approx(age)
+    assert snapshot["ready"] is fresh
+    assert snapshot["phase"] == ("ready" if fresh else "stale")
+    assert snapshot["reason"] == (None if fresh else "Waiting for fresh model feedback")
+    np.testing.assert_array_equal(snapshot["bias_nm"], bias)
+    # A display snapshot does not rewrite the timestamp or history evidence.
+    assert obj.last["ready"] and obj.last["phase"] == "ready"
+    assert obj.last["time_s"] == 1.-age
+
+
 def test_generation_fence_holds_actual_issued_reference_until_worker_acknowledges():
     obj = source()
     previous_worker_target = np.ones(14)*.04

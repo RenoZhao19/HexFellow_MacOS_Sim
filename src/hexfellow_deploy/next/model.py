@@ -43,8 +43,9 @@ class IndependentArmTorqueEstimator(nn.Module):
     """Two independent LSTMs using each arm's own feature blocks.
 
     Input shape is (batch, history, 14 * features_per_joint), ordered
-    [q_left, q_right, qdot_left, qdot_right, optional error_left, error_right].
-    The checkpoint contract specifies the error sign. Output is (batch, 14).
+    [q_left, q_right, qdot_left, qdot_right, optional third_left, third_right].
+    The checkpoint contract names the third block (tracking error and its sign,
+    or last motion direction). Output is (batch, 14).
     There are no shared parameters or hidden states between arms. Joint
     interactions within an arm are retained by its seven-joint predictor.
     """
