@@ -1,5 +1,40 @@
 # HexFellow_MacOS_Sim
 
+Code for **NEXT on Hexfellow**, our EECS C106A/206A final project (UC Berkeley, Fall 2026):
+reproducing FACTR 2's NEXT external-torque estimator on the Hexfellow Maver X4 two-arm
+mobile manipulator, and using it for compliant control and leader-arm teleoperation.
+
+**Project page:** <https://h-paperbox.github.io/hexfellow-factr2/>
+
+**Team:** Reno Zhao, Jiangshan (Frank) Gong, Zihe Liu
+
+## Final project at a glance
+
+The Hexfellow has no force sensors, but its motors report torque. NEXT learns, from
+contact-free motion only, the motor torque each arm needs to move (one LSTM per arm,
+inputs q and q̇), and subtracts that prediction from the measured motor torque; what
+remains is the external torque. This repository holds the robot runtime and simulator,
+the recording and training pipeline, and the demos built on the estimate.
+
+| What | Where |
+| --- | --- |
+| Control panel: connect to the robot, record trajectories, teleoperate, run compliance | [docs/CONTROL_PANEL.md](docs/CONTROL_PANEL.md), `scripts/panel.sh` |
+| Leader-arm teleoperation of the real robot | [docs/LEADER_HARDWARE_TELEOP.md](docs/LEADER_HARDWARE_TELEOP.md) |
+| Leader arms: calibration, simulation following, NEXT recording in simulation | [leader_tools/README.md](leader_tools/README.md) |
+| NEXT on the real robot: plan and evidence | [docs/NEXT_FINAL_PROJECT_PLAN.md](docs/NEXT_FINAL_PROJECT_PLAN.md) |
+| Torque monitor and compliance demos | [docs/NEXT_HARDWARE_DEMOS.md](docs/NEXT_HARDWARE_DEMOS.md) |
+| Training-data collection in simulation | [docs/NEXT_DIRECT_RECORDING.md](docs/NEXT_DIRECT_RECORDING.md) |
+| Trajectory preview (also the recording galleries of the control panel) | [docs/NEXT_TRAJECTORY_PREVIEW.md](docs/NEXT_TRAJECTORY_PREVIEW.md) |
+| NEXT model, training, evaluation and compliance code | `src/hexfellow_deploy/next/` |
+| Simulator and robot runtime | [Quick start](#quick-start-simulation) and the sections after it |
+
+Related repositories:
+
+- [philiphan0109/factr2_next](https://github.com/philiphan0109/factr2_next): official NEXT training code
+- [gong208/hexfellow_FACTR2](https://github.com/gong208/hexfellow_FACTR2): origin of the leader tools; simulation check on the `bimanual-leader` branch
+- [RenoZhao19/Hexfellow-Teleop-Leader-Arm-Design](https://github.com/RenoZhao19/Hexfellow-Teleop-Leader-Arm-Design): leader-arm CAD and tripod mount
+- [ZiWang1105/hexfellow-deploy-106](https://github.com/ZiWang1105/hexfellow-deploy-106): the Hexfellow runtime this repository is based on
+
 ## NEXT hardware push demos
 
 See [NEXT hardware demos](docs/NEXT_HARDWARE_DEMOS.md) for the independent-arm
@@ -41,7 +76,8 @@ See [the leader guide](leader_tools/README.md) for calibration and commands.
   not be silently mixed into the existing audited simulation suites.
 
 Local calibration under `configs/local/leader_arm/` and experiment data under
-`runs/` remain local. This module does not enable leader following on hardware.
+`runs/` remain local. Following the leader on the real robot is a separate session:
+see [docs/LEADER_HARDWARE_TELEOP.md](docs/LEADER_HARDWARE_TELEOP.md).
 
 Deployment runtime for the **Hexfellow Maver X4** mobile manipulator (swerve base, lift,
 two 7-DoF arms, GP80 grippers, ZED 2i head camera): robot model, IK, control stack and a
@@ -192,6 +228,9 @@ need the optional SDK (`uv pip install --python .venv/bin/python -e '.[hardware]
 machine-local deployment config and the explicit flags `--execute --confirm-onsite-ready`.
 The configs in this repository are uncommissioned templates; simulation results do not
 qualify hardware safety.
+
+Leader teleoperation, the control panel and the NEXT demos drive the real arms through the
+SDK's native POSITION mode instead; see [Final project at a glance](#final-project-at-a-glance).
 
 ## Tests
 
