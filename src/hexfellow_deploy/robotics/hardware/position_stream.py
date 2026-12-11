@@ -535,17 +535,24 @@ def run_stream_hardware(config, source):
             until = time.monotonic()+2
             while tap.value is None and time.monotonic() < until:
                 time.sleep(.004)
-            if on_frame is not None:
-                tap.on_update = lambda side=side, tap=tap: on_frame(side, tap.value)
 
             def decode(raw, device=device, side=side):
                 pulse = device.get_motor_pulse_per_rotations()
                 sdk_q = device.convert_positions_to_rad(raw, pulse)
                 return mapping.arm_state(side, sdk_q, np.zeros(7))[0]
             gate.decode = decode
-            if config.recording is not None:
-                # Every accepted frame, on the SDK receive thread; dropped unless a take is open.
-                tap.on_update = lambda side=side, tap=tap: config.recording.push(side, tap.value)
+            # Every accepted frame, on the SDK receive thread, goes to the source and to the take
+            # recorder (which drops it unless a take is open). The tap has one hook: when the
+            # recorder's replaced the source's, a force-feedback session started from the panel
+            # gave its estimator only the control loop's frames, and it never became ready.
+            listeners = tuple(listener for listener in (
+                on_frame, None if config.recording is None else config.recording.push) if listener is not None)
+            if listeners:
+                def on_update(side=side, tap=tap):
+                    frame = tap.value
+                    for listener in listeners:
+                        listener(side, frame)
+                tap.on_update = on_update
             if config.execute:
                 install_position_validator(device)
             arms.append(dict(side=side, device=device, gate=gate, tap=tap,
