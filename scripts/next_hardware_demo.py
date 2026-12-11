@@ -100,6 +100,9 @@ def parser():
     p.add_argument("--reach-tool-offset", type=float, nargs=3, default=(0., 0., 0.), metavar=("X", "Y", "Z"),
         help="The tool point that reaches the target, from the model TCP in TCP axes (m)")
     p.add_argument("--reach-speed", type=float, default=.05, help="Peak hand speed along the path, m/s (0.01-0.10)")
+    p.add_argument("--reach-lift", type=float, default=0., metavar="M",
+        help="After the arrival and 4.5 s, in which a gripper closes: straight up by this much and back down, "
+             "feedback off (0-0.15 m; next_grasp.py)")
     p.add_argument("--reach-bias", type=Path, metavar="RUN",
         help="An untouched run of this same reach: its estimate along the path is subtracted, so the "
              "arm yields to a light push without the estimator's posture error moving it")
@@ -162,9 +165,12 @@ def validate(p, args):
                    *(args.reach_via or ())]
         if not all(math.isfinite(x) for x in numbers) or not .01 <= args.reach_speed <= .10:
             p.error("Reach points must be finite and --reach-speed within [0.01, 0.10] m/s")
+        if not 0. <= args.reach_lift <= .15:
+            p.error("--reach-lift must be within [0, 0.15] m")
         args.reach_plan = dict(target_m=args.reach, move_m=args.reach_move, approach_m=list(args.reach_approach),
                                tool_offset_m=list(args.reach_tool_offset), hand_speed=args.reach_speed,
-                               via_rad=None if args.reach_via is None else list(args.reach_via))
+                               via_rad=None if args.reach_via is None else list(args.reach_via),
+                               **(dict(lift_m=args.reach_lift) if args.reach_lift else {}))
         if args.reach_bias is not None:
             import json
             from hexfellow_deploy.next.reach import path_bias

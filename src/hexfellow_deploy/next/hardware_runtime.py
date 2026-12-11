@@ -115,6 +115,9 @@ class DemoEngine:
         # arming, or at via_rad, the selected arm's posture to move to first, joint by joint.
         self.reach, self.plan, self.kinematics, self.reach_target = reach, None, None, None
         self.reach_bias = None  # 7 Nm, what is subtracted from the estimate at this point of the path
+        # With lift_m in the reach: lift_after_s (4.5 s) after the arrival, in which a gripper closes,
+        # the tool point goes straight up by lift_m and back down. stage 0 is the reach, 1 the lift.
+        self.stage, self.arrived_s = 0, 0.
         if reach is not None:
             if not joint or arm == "both" or lift_position is None:
                 raise ValueError("A reach needs joint admittance on one arm and the lift position")
@@ -152,6 +155,7 @@ class DemoEngine:
             self.goal_q = None
             self.settle = None
             self.plan = None  # arming again plans a new reach from where the arm then is
+            self.stage, self.arrived_s = 0, 0.
         self.generation = generation
         for side in SIDES:
             received = self.sampler.frames[side]
@@ -251,6 +255,23 @@ class DemoEngine:
                           joint_speed=.5*self.controller.reference_speed,
                           via=via, via_speed=.65*self.controller.reference_speed, **edges)
 
+    def _plan_lift(self, q14, bounds):
+        """Straight up by lift_m and back down, from where the measured tool point is.
+
+        The feedback stays off: the weight of what the hand now holds is not a push."""
+        from .reach import Reach
+        reach, here = self.reach, self._tool(q14)
+        edges = {}
+        if all(side in bounds for side in SIDES):
+            edges = {name+"14": np.r_[bounds["left"][name], bounds["right"][name]] for name in ("low", "high")}
+        plan = Reach.plan(self.kinematics, self.arm, self.lift_position, q14, self.goal_q,
+                          [here+[0., 0., float(reach["lift_m"])], here],
+                          tool_offset=reach.get("tool_offset_m") or (0., 0., 0.),
+                          hand_speed=reach.get("hand_speed") or .05,
+                          joint_speed=.65*self.controller.reference_speed, **edges)
+        plan.feedback_off = True
+        return plan
+
     def _tool(self, q14):
         """The measured tool point, base metres."""
         from hexfellow_deploy.robot.joints import JOINTS
@@ -315,8 +336,13 @@ class DemoEngine:
                     self.controller.set_bounds(*(np.r_[bounds["left"][edge], bounds["right"][edge]]
                                                  for edge in ("low", "high")))
                 if self.plan is not None and not settling:
+                    elapsed = sample["time_s"]-self.controller_time
+                    if self.plan.done and self.stage == 0 and self.reach.get("lift_m"):
+                        self.arrived_s += elapsed
+                        if self.arrived_s >= self.reach.get("lift_after_s", 4.5):
+                            self.plan, self.stage = self._plan_lift(sample["q"], bounds), 1
                     self.goal_q = self.controller.goal = self.plan.step(
-                        sample["time_s"]-self.controller_time, self.controller.offset, sample["q"])
+                        elapsed, self.controller.offset, sample["q"])
                 # Motor-minus-free is reaction torque; negate for on-robot load.
                 torque = -corrected
                 if self.plan is not None and self.reach.get("bias_nm") is not None:
@@ -358,6 +384,7 @@ class DemoEngine:
             q=sample["q"], qdot=sample["qdot"], target=target)
         if self.plan is not None:
             status["reach"] = dict(progress=self.plan.progress, done=self.plan.done,
+                                   stage="lift" if self.stage else "reach",
                                    bias_nm=None if self.reach_bias is None else self.reach_bias.tolist(),
                                    tool_error_m=float(np.linalg.norm(self._tool(sample["q"])-self.reach_target)))
         if last.get("motion_direction") is not None:

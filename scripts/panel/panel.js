@@ -1,7 +1,7 @@
 // Shared by every page: status polling, actions and the stop button. The open page
 // is also the operator heartbeat that live control depends on.
 (() => {
-  const names = {connection:'Connection check', zero:'Arm check', trajectory:'Trajectory', home:'Return to zero', teleop:'Teleop', compliance:'Compliance', export:'Export'};
+  const names = {connection:'Connection check', zero:'Arm check', trajectory:'Trajectory', home:'Return to zero', teleop:'Teleop', compliance:'Compliance', grasp:'Grasp', export:'Export'};
   const $ = id => document.getElementById(id);
   const headers = {'Content-Type':'application/json', 'X-NEXT-Token':window.PANEL_TOKEN};
   const listeners = [];
@@ -48,6 +48,6 @@
   };
   $('panel-stop').onclick = () => panel.send('stop');
   panel.online = true;
-  const loop = async () => { await refresh(); setTimeout(loop, panel.state && ['teleop','zero','compliance'].includes(panel.state.activity) ? 150 : 500); };
+  const loop = async () => { await refresh(); setTimeout(loop, panel.state && ['teleop','zero','compliance','grasp'].includes(panel.state.activity) ? 150 : 500); };
   document.addEventListener('DOMContentLoaded', loop);
 })();

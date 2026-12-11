@@ -41,6 +41,7 @@ SERVICE = '_hexfellow._tcp'
 # Live control (a limp arm or a following robot) needs an open panel page.
 OPERATOR_TIMEOUT_S = 3.
 ACTIVITIES = {'connection': 'Connection check', 'zero': 'Arm check', 'trajectory': 'Trajectory', 'home': 'Return to zero',
+              'grasp': 'Grasp',
               'teleop': 'Teleop', 'compliance': 'Compliance', 'export': 'Export'}
 
 
@@ -797,6 +798,140 @@ class Compliance:
         self.child.send(name)
 
 
+class Grasp:
+    """The Grasp page: the head camera with the detector's boxes, and one run of scripts/next_grasp.py.
+
+    The camera process (scripts/next_grasp_camera.py, in the detector's own environment) runs
+    while the page is open; it holds no arm. ``start`` reaches for the grasp point it last
+    gave, with the model last chosen on the Compliance page: the arm starts hanging at home,
+    yields to a push on the way, the jaws close, the hand lifts the bottle and sets it down.
+    """
+
+    CONFIRMATIONS = Compliance.CONFIRMATIONS
+    FRESH_S = 3.
+
+    def __init__(self, args, present, settings, checkpoints):
+        self.args, self.present, self.settings, self.checkpoints = args, present, settings, checkpoints
+        self.child = self.camera = None
+        self.lock = threading.Lock()
+        self.state = dict(phase='idle', status=None, error=None, output=None)
+        self.view, self.watched, self.asked = None, -math.inf, False
+        self.opening = threading.Lock()
+        self.frame = ROOT/'runs/next_grasp/panel_live.jpg'
+
+    def busy(self):
+        return self.child is not None and self.child.alive
+
+    def tools(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import next_grasp
+        return next_grasp
+
+    def watch(self):
+        """The page is open: keep the camera running. It stops 5 s after the last call."""
+        self.watched = time.monotonic()
+        with self.opening:
+            if self.camera is None or not self.camera.alive:
+                self.open_camera()
+
+    def open_camera(self):
+        tools = self.tools()
+        missing = [shown(path) for path in (tools.FACTORY, tools.VISION_PYTHON, tools.WEIGHTS) if not path.exists()]
+        if missing:
+            raise ValueError(f'{", ".join(missing)} missing: see docs/NEXT_GRASP.md')
+        import next_reach
+        from hexfellow_deploy.next import target_camera
+        pose = target_camera.base_from_optical(next_reach.kinematics(), tools.LIFT)
+        self.frame.parent.mkdir(parents=True, exist_ok=True)
+        self.frame.unlink(missing_ok=True)
+        replay = [word for word in os.environ.get('NEXT_GRASP_IMAGES', '').split(':') if word]
+        with self.lock:
+            self.view = None
+        self.camera = Child([str(tools.VISION_PYTHON), str(ROOT/'scripts/next_grasp_camera.py'),
+                             '--factory', str(tools.FACTORY), '--pose', json.dumps(pose.tolist()),
+                             '--weights', str(tools.WEIGHTS), '--frame', str(self.frame),
+                             '--offset', json.dumps(list(tools.CAMERA_OFFSET)), *(['--images', *replay] if replay else [])],
+                            self.saw, self.camera_exited, lambda: time.monotonic()-self.watched < 4.)
+        if self.busy():
+            self.camera.send('pause')
+
+    def saw(self, event):
+        with self.lock:
+            self.view = dict(event, received=time.monotonic())
+
+    def camera_exited(self, child):
+        with self.lock:
+            if not (self.view or {}).get('problem') and time.monotonic()-self.watched < 4.:
+                self.view = dict(problem='The camera process stopped. '+' '.join(list(child.log)[-2:]), target=None,
+                                 boxes=[], received=time.monotonic())
+
+    def status(self):
+        with self.lock:
+            view = None if self.view is None else dict(
+                {key: value for key, value in self.view.items() if key != 'received'},
+                age_s=time.monotonic()-self.view['received'])
+            return dict(self.state, camera=view, checkpoint=self.settings.get('checkpoint'))
+
+    def start(self, urls, soft=False, travel=None):
+        # How far a push may move a joint off the path, rad: the session's own 0.35 unless the page says.
+        travel = .35 if travel is None else travel
+        if type(travel) not in (int, float) or not .02 <= travel <= .6:
+            raise ValueError('The largest travel must be between 0.02 and 0.6 rad')
+        with self.lock:
+            view = self.view or {}
+        if view.get('target') is None or time.monotonic()-view['received'] > self.FRESH_S:
+            raise ValueError('The camera has no grasp point right now')
+        checkpoint = self.settings.get('checkpoint')
+        if checkpoint not in self.checkpoints():
+            raise ValueError('Choose a model on the Compliance page first')
+        tools = self.tools()
+        try:  # an unreachable point stops here, before any process starts
+            tools.check_reach(view['target'], tools.LIFT, tools.PICK_UP)
+        except SystemExit as refusal:
+            raise ValueError(str(refusal)) from None
+        output = ROOT/'runs/next_grasp'/f'panel_{datetime.now():%Y%m%d_%H%M%S_%f}'
+        output.parent.mkdir(parents=True, exist_ok=True)
+        with self.lock:
+            self.asked = False
+            self.state = dict(phase='starting', status=None, error=None, output=shown(output), target=view['target'],
+                              soft=soft, travel=travel)
+        if self.camera is not None:
+            self.camera.send('pause')  # picture only while the arm moves
+        self.child = Child([sys.executable, str(ROOT/'scripts/next_grasp.py'), 'run', '--panel', *(['--soft'] if soft else []),
+                            '--target', *(repr(float(x)) for x in view['target']), '--output', str(output),
+                            '--checkpoint', str(ROOT/checkpoint), '--robot-mapping', str(self.args.mapping),
+                            '--left-url', urls['left'], '--right-url', urls['right'], '--hardware', '--execute',
+                            *(f'--confirm-{name}' for name in self.CONFIRMATIONS),
+                            '--max-excursion', repr(float(travel)), '--seconds', '150', '--port', '0', '--no-browser'],
+                           self.received, self.exited, self.present)
+
+    def received(self, event):
+        if event['event'] == 'status':
+            with self.lock:
+                self.state.update(phase=event['state'], status=event)
+
+    def exited(self, child):
+        output = ROOT/self.state['output']
+        with self.lock:
+            # Before the session has a folder nothing was connected: the script's own words say why.
+            error = (session_error(output, child, self.asked) if output.exists()
+                     else ' '.join(list(child.log)[-2:]) or 'The run did not start')
+            self.state.update(phase='error' if error else 'stopped', error=error)
+        if self.camera is not None:
+            self.camera.send('detect')
+
+    def send(self, name):
+        if not self.busy():
+            raise ValueError('No grasp is running')
+        if name == 'cancel':
+            self.asked = True
+        self.child.send(name)
+
+    def close(self):
+        if self.camera is not None:
+            self.camera.hang_up()
+
+
 class Takes:
     """Teleoperation takes on disk. A take trains nothing until it is confirmed and exported."""
 
@@ -998,6 +1133,7 @@ class Panel:
         self.galleries = Galleries(args)
         self.compliance = Compliance(args, self.present, self.connection.settings, self.remember)
         self.teleop = Teleop(args, self.present, self.takes, self.compliance.checkpoints, self.remember)
+        self.grasp = Grasp(args, self.present, self.connection.settings, self.compliance.checkpoints)
 
     def remember(self, **values):
         self.connection.settings.update(values)
@@ -1038,13 +1174,13 @@ class Panel:
             return 'home'
         if self.takes.busy():
             return 'export'
-        return next((name for name in ('connection', 'zero', 'teleop', 'compliance')
+        return next((name for name in ('connection', 'zero', 'teleop', 'compliance', 'grasp')
                      if getattr(self, name).busy()), None)
 
     def status(self):
         return dict(activity=self.activity(), connection=self.connection.status(), zero=self.zero.status(),
                     home=self.home.status(), teleop=self.teleop.status(), takes=self.takes.status(),
-                    compliance=self.compliance.status(),
+                    compliance=self.compliance.status(), grasp=self.grasp.status(),
                     poses={name: np.degrees(pose).round(1).tolist() for name, pose in self.poses.items()})
 
     def require_idle(self):
@@ -1069,7 +1205,7 @@ class Panel:
 
     def stop(self):
         """Stop whatever is running. Never refused."""
-        for part in (self.teleop, self.compliance):
+        for part in (self.teleop, self.compliance, self.grasp):
             if part.busy():
                 part.child.send('finish')
         self.zero.stop()
@@ -1088,6 +1224,10 @@ class Panel:
             return self.teleop.feedback(body)
         if action in ('compliance-finish', 'compliance-cancel', 'compliance-hold', 'compliance-resume'):
             return self.compliance.send(action.removeprefix('compliance-'))
+        if action == 'grasp-watch':  # the camera only: it holds no arm, so it runs beside anything
+            return self.grasp.watch()
+        if action in ('grasp-finish', 'grasp-cancel'):
+            return self.grasp.send(action.removeprefix('grasp-'))
         with self.lock:
             self.require_idle()
             if action == 'scan':
@@ -1112,7 +1252,7 @@ class Panel:
                 # Observation only: no arm is taken and nothing is sent, so no confirmation.
                 self.seen = time.monotonic()
                 self.compliance.start(dict(body, mode='monitor'), self.require_connection())
-            elif action in ('zero', 'calibrate', 'clear-stop', 'home', 'teleop', 'compliance'):
+            elif action in ('zero', 'calibrate', 'clear-stop', 'home', 'teleop', 'compliance', 'grasp'):
                 if body.get('confirmed') is not True:
                     raise ValueError('Operator confirmation is required')
                 # A page must be open before anything that depends on it moves.
@@ -1129,6 +1269,9 @@ class Panel:
                     self.home.start(body.get('pose'))
                 elif action == 'compliance':
                     self.compliance.start(dict(body, mode='compliance'), self.require_connection())
+                elif action == 'grasp':
+                    self.grasp.start(self.require_connection(), soft=body.get('soft') is True,
+                                     travel=body.get('travel'))
                 else:
                     self.teleop.start(body, self.require_connection(), self.connection.leader_port)
             else:
@@ -1136,13 +1279,15 @@ class Panel:
 
     def close(self):
         self.stop()
-        for part in (self.zero, self.teleop, self.compliance):
+        for part in (self.zero, self.teleop, self.compliance, self.grasp):
             if part.busy():
                 part.child.hang_up()
+        self.grasp.close()
         for part in (self.recorder, self.home):
             if part.worker:
                 part.worker.join()
-        for part, name in ((self.zero, 'Arm check'), (self.teleop, 'Teleop'), (self.compliance, 'Compliance')):
+        for part, name in ((self.zero, 'Arm check'), (self.teleop, 'Teleop'), (self.compliance, 'Compliance'),
+                           (self.grasp, 'Grasp')):
             if part.busy() and not part.child.ended.wait(10.):
                 print(f'{name} process {part.child.process.pid} is still confirming the brake. Check the arms; E-stop if needed.', flush=True)
 
@@ -1223,7 +1368,8 @@ def serve(args, gallery, sample, load):
         pages['/'] = trajectory
     else:
         pages.update({'/': lambda: page('connection'), '/connection': lambda: page('connection'),
-                      '/teleop': lambda: page('teleop'), '/compliance': lambda: page('compliance')})
+                      '/teleop': lambda: page('teleop'), '/compliance': lambda: page('compliance'),
+                      '/grasp': lambda: page('grasp')})
 
     class Handler(SimpleHTTPRequestHandler):
         def translate_path(self, path):
@@ -1263,6 +1409,11 @@ def serve(args, gallery, sample, load):
                 self.send_json(panel.status())
             elif path == '/api/recording' and panel:
                 self.send_json(panel.recorder.status())
+            elif path == '/grasp/frame.jpg' and panel:
+                try:
+                    self.send_data(panel.grasp.frame.read_bytes(), 'image/jpeg')
+                except OSError:
+                    self.send_error(404)
             elif path in files:
                 super().do_GET()
             else:

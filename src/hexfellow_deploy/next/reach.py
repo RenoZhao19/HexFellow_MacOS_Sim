@@ -219,7 +219,8 @@ class Reach:
         self.clock = min(last, self.clock + dt / DT * max(0., 1. - pushed / self.pause))
         self.settled = self.settled + dt if self.clock >= last and pushed < SETTLE_RAD else 0.
         self.feedback_off = self.feedback_off or self.settled >= SETTLE_S
-        self.done = self.done or (self.feedback_off and pushed < DONE_RAD)
+        # A plan that starts with the feedback off (a lift, see hardware_runtime) is done at its end.
+        self.done = self.done or (self.feedback_off and pushed < DONE_RAD and self.clock >= last)
         low = min(int(self.clock), last - 1)
         if self.done and q14 is not None and self.end is not None:
             error = self.end - np.asarray(q14, dtype=float)[_ARM14[self.side]]

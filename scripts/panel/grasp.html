@@ -1,0 +1,108 @@
+<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>HexFellow · Grasp</title>
+<style>
+.grasp{display:grid;grid-template-columns:minmax(0,3fr) minmax(300px,2fr);gap:18px;align-items:start}
+.grasp .card{margin:0}
+#live{display:block;width:100%;aspect-ratio:16/9;border-radius:8px;background:#060b14;object-fit:contain}
+#facts td:first-child{color:var(--soft);width:42%}
+#progress{margin:14px 0 6px;height:10px}
+@media(max-width:900px){.grasp{grid-template-columns:1fr}}
+</style>
+<body>__SHELL__
+<main class="panel"><h1>Grasp</h1>
+<div class="grasp">
+<section class="card">
+  <img id="live" alt="Head camera, left eye, with the detector's boxes and the grasp point">
+  <p id="camera" role="status" aria-live="polite"></p>
+</section>
+<section class="card">
+  <p id="state" class="big" role="status" aria-live="polite"></p>
+  <div class="meter" id="progress"><i></i></div>
+  <p id="detail"></p>
+  <div class="row"><button id="execute" class="go" disabled>Execute</button>
+    <button id="finish" class="stop" disabled>Stop</button><button id="cancel" class="brake" disabled>Brake now (Esc)</button>
+    <label>Push <select id="feel"><option value="firm">Firm</option><option value="soft">Soft (untested)</option></select></label>
+    <label>Largest travel <input id="travel" class="num" type="number" min="0.02" max="0.6" step="0.05" value="0.35"> rad</label></div>
+  <div class="alert" id="error" role="alert"></div>
+  <table id="facts"><tbody>
+    <tr><td>Grasp point</td><td id="point">—</td></tr>
+    <tr><td>Bottle</td><td id="bottle">—</td></tr>
+    <tr><td>Table</td><td id="table">—</td></tr>
+    <tr><td>Model</td><td id="model">—</td></tr>
+  </tbody></table>
+  <p class="quiet">Execute moves the right arm: from home to the bottle, yielding to a push on the way; the jaws close, the hand lifts the bottle 10 cm, sets it down and lets go. Both arms must hang at home. Stay at this page and the E-stop. Firm is the setting of the runs of 2026-12-11; Soft lets a lighter push move the arm further and has not been tried on the robot. Largest travel is how far a push may move a joint off the path: 0.35 rad is about 17 cm at the hand, and near the bottle the hand is 8 cm above the table.</p>
+</section>
+</div></main>
+<script>
+(() => {
+  const {$} = panel, headers = {'Content-Type':'application/json', 'X-NEXT-Token':window.PANEL_TOKEN};
+  let local = '';
+  // The open page keeps the camera running; the picture is the file it rewrites.
+  async function watch() {
+    try {
+      const result = await fetch('/api/panel', {method:'POST', headers, body:JSON.stringify({action:'grasp-watch'})});
+      local = result.ok ? '' : (await result.json()).error || '';
+    } catch {}
+  }
+  watch(); setInterval(watch, 2000);
+  setInterval(() => {
+    const next = new Image();
+    next.onload = () => { $('live').src = next.src; };
+    next.src = '/grasp/frame.jpg?' + Date.now();
+  }, 200);
+  const m = (x, digits = 3) => x.toFixed(digits);
+  function headline(s, g, running) {
+    const st = g.status, cam = g.camera, reach = st && st.reach;
+    if (!running || !st) {
+      if (g.phase === 'starting' && running) return 'Opening the gripper, loading the model, connecting to the arms';
+      if (!s.connection.confirmed) return 'Confirm the connection on the Connection page first';
+      if (g.phase === 'error') return 'Stopped by a fault';
+      if (g.phase === 'stopped') return 'Done';
+      return cam && cam.target ? 'Ready' : 'Waiting for a bottle';
+    }
+    if (st.phase === 'fault') return 'Estimator fault';
+    if (st.state === 'finishing') return 'Finishing';
+    if (!st.ready) return 'Keep both arms still and untouched';
+    if (!reach || !reach.stage) return 'Starting: keep the arms untouched';
+    if (reach.stage === 'reach' && !reach.done)
+      return (st.arms.right.yielding ? 'Yielding to a push' : 'Reaching') + ` · ${Math.round(100*reach.progress)}%`;
+    if (reach.stage === 'reach') return st.gripper ? 'Holding the bottle' : 'Closing the jaws';
+    return reach.done ? 'Set down and released' : 'Lifting and setting down';
+  }
+  function show(s) {
+    if (!s) return;
+    const g = s.grasp, cam = g.camera, running = s.activity === 'grasp', st = running && g.status, reach = st && st.reach;
+    const fresh = cam && cam.target && cam.age_s < 3;
+    $('state').textContent = headline(s, g, running);
+    $('camera').textContent = !cam ? 'Starting the camera and the detector'
+      : cam.problem ? cam.problem
+      : !cam.detecting ? 'Picture only while the arm moves'
+      : `${cam.label} ${Math.round(100*cam.confidence)}% · looked ${m(cam.seconds, 1)} s`;
+    $('point').textContent = fresh ? `x ${m(cam.target[0])}  y ${m(cam.target[1])}  z ${m(cam.target[2])} m`
+      : running && g.target ? `x ${m(g.target[0])}  y ${m(g.target[1])}  z ${m(g.target[2])} m` : '—';
+    const o = fresh && cam.object;
+    $('bottle').textContent = o ? `${Math.round(1000*o.height_m)} mm tall, ${Math.round(1000*o.width_m)} mm wide` : '—';
+    $('table').textContent = o ? `${m(o.table_m)} m high, edge at x ${m(o.edge_m)} m` : '—';
+    $('model').textContent = g.checkpoint ? g.checkpoint.split('/').slice(-2, -1)[0] : 'Choose one on the Compliance page';
+    const share = !reach || !reach.stage ? 0 : reach.stage === 'reach' ? .7*reach.progress : .7 + .3*reach.progress;
+    $('progress').querySelector('i').style.width = (running ? 100*share : 0) + '%';
+    $('detail').textContent = st ? [st.gripper, reach && reach.tool_error_m != null && reach.stage === 'reach'
+        ? `tool point ${Math.round(1000*reach.tool_error_m)} mm from the grasp point` : '', st.reason].filter(Boolean).join(' · ')
+      : g.output && g.phase !== 'idle' ? g.output : '';
+    $('error').textContent = local || panel.error || (!running && g.error) || '';
+    $('execute').disabled = !!s.activity || !s.connection.confirmed || !fresh || !g.checkpoint;
+    $('finish').disabled = $('cancel').disabled = !running;
+    $('feel').disabled = $('travel').disabled = !!s.activity;
+  }
+  panel.onUpdate(show);
+  $('feel').value = localStorage.getItem('grasp-feel') === 'soft' ? 'soft' : 'firm';
+  $('feel').onchange = () => localStorage.setItem('grasp-feel', $('feel').value);
+  const kept = Number(localStorage.getItem('grasp-travel'));
+  if (kept >= 0.02 && kept <= 0.6) $('travel').value = kept;
+  $('travel').onchange = () => localStorage.setItem('grasp-travel', $('travel').value);
+  $('execute').onclick = () => panel.send('grasp', {confirmed:true, soft:$('feel').value === 'soft', travel:Number($('travel').value)});
+  $('finish').onclick = () => panel.send('grasp-finish');
+  $('cancel').onclick = () => panel.send('grasp-cancel');
+  document.addEventListener('keydown', event => { if (event.key === 'Escape' && !$('cancel').disabled) $('cancel').click(); });
+})();
+</script>

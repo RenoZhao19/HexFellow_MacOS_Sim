@@ -1,7 +1,8 @@
 # Control panel
 
 One local web page for connecting to the robot, recording planned trajectories,
-teleoperating the arms with the leader and running the NEXT compliance demo. It
+teleoperating the arms with the leader, running the NEXT compliance demo and grasping
+a bottle the head camera sees. It
 replaces typing endpoint URLs before launch.
 
 ```bash
@@ -222,6 +223,41 @@ lift and not the leader.
 Each session is saved in `runs/next_compliance/panel_<time>_<mode>` with the same files
 as a terminal session. Started from the panel it has run only against recorded
 feedback, not on the robot.
+
+## Grasp
+
+The head camera's picture with the detector's boxes, and one button: see
+[NEXT_GRASP.md](NEXT_GRASP.md) for what it runs and what it needs (the ZED's factory
+file, the detector's environment, the UMI gripper on USB).
+
+- While the page is open, `scripts/next_grasp_camera.py` runs in the detector's
+  environment: the picture is refreshed seven times a second, and about twice a second
+  the bottle is looked for and its grasp point shown (red cross; the numbers include
+  the constant correction of `next_grasp.py`). It holds no arm, so the other pages stay
+  free. It stops 5 s after the page is closed. The first start asks macOS for the
+  camera, for the terminal `panel.sh` runs in.
+- **Execute** is enabled when the connection is confirmed, a grasp point less than 3 s
+  old is shown and a model has been chosen on the Compliance page. It plans the reach
+  first and refuses a point the arm cannot reach; then it runs
+  `next_grasp.py run --panel`: the gripper opens, the model loads, and as soon as the
+  estimator is ready the right arm goes from home to the bottle, yielding to a push on
+  the way; the jaws close, the hand lifts the bottle 10 cm, sets it down and lets go,
+  and the session ends. There is no second button and no checklist: Execute is the
+  operator's statement that both arms hang at home, the workspace is clear and the
+  E-stop is in reach.
+- **Push** is how the arm answers a push on the way: Firm is the setting of the runs of
+  2026-12-11; Soft (`next_grasp.py run --soft`) lets a lighter push move it further and
+  has not been tried on the robot. **Largest travel** is the session's `--max-excursion`:
+  how far a push may move a joint off the path, 0.02 to 0.6 rad, 0.35 unless changed
+  (about 17 cm at the hand; near the bottle the hand is 8 cm above the table, and a
+  joint also stops at its own range). Both are kept by the browser.
+- While the arm moves the camera only shows the picture: the detector would take
+  processor time from the 100 Hz control loop.
+- **Stop** ends the session where the arm is; **Brake now** (Esc) brakes. If the jaws
+  are still closed then, they open when the session has ended.
+
+`NEXT_GRASP_IMAGES=a_raw.png:b_raw.png bash scripts/panel.sh` shows saved frames in
+place of the camera, to look at the page without one.
 
 ## Stopping
 

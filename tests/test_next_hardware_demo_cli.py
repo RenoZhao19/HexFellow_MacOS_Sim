@@ -238,6 +238,17 @@ def test_reach_options_become_the_plan_given_to_the_session(checkpoint):
     assert plain.reach_plan is None
 
 
+def test_reach_lift_joins_the_plan_only_when_given_and_is_at_most_15_cm(checkpoint):
+    parser = cli.parser()
+    words = ["--checkpoint", str(checkpoint), "--check", "--mode", "compliance", "--arm", "right",
+             "--lift-position", ".3", "--reach", ".45", "-.1", ".64"]
+    args = parser.parse_args([*words, "--reach-lift", ".1"])
+    cli.validate(parser, args)
+    assert args.reach_plan["lift_m"] == .1
+    with pytest.raises(SystemExit):
+        cli.validate(parser, parser.parse_args([*words, "--reach-lift", ".2"]))
+
+
 def test_reach_bias_is_the_estimate_along_the_path_of_an_earlier_run_of_the_same_reach(checkpoint, tmp_path):
     import json
     reach = ["--checkpoint", str(checkpoint), "--check", "--mode", "compliance", "--arm", "left",
