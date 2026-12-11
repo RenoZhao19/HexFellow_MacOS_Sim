@@ -84,7 +84,7 @@ bound what the robot does.
 
 ```bash
 bash scripts/leader.sh feedback-replay --recording <free-motion episode.npz> \
-    --checkpoint runs/<model>/best.pt --push-joint 2 --push-nm 8
+    --checkpoint checkpoints/<model>/best.pt --push-joint 2 --push-nm 8
 ```
 
 This replays the recording in real time through the real estimator worker. The robot is held
@@ -149,7 +149,7 @@ The card shows, for each joint:
 ```bash
 bash scripts/leader.sh teleop --execute --arms both --left-url <left> --right-url <right> \
     --robot-mapping <verified mapping.json> --confirm-zero-checked --confirm-workspace-clear \
-    --confirm-estop-ready --feedback --checkpoint runs/<model>/best.pt --feedback-gain 0.05
+    --confirm-estop-ready --feedback --checkpoint checkpoints/<model>/best.pt --feedback-gain 0.05
 ```
 
 - **Keys:** F switches feedback off and on; + and − change the gain by 0.025.

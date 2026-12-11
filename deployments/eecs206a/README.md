@@ -10,7 +10,7 @@ uncommissioned until these files are copied into place.
 | `configs/local/panel.json` | Panel settings: controller names (`arm_host`, `lift_host`), last endpoints, mapping and checkpoint. The network interface is left out: it differs per computer, and the Connection page saves it. |
 | `configs/local/position_mapping_review.json` | Reviewed POSITION mapping of this robot |
 | `configs/local/leader_arm/` | Leader calibration (`*_mapping_draft.json` and the references they name) |
-| `runs/next_hw_20261208_qv/best.pt` | NEXT checkpoint for Compliance, with its training summary |
+| `checkpoints/qv_script_1208/best.pt` | NEXT model (inputs q, qdot; scripted recordings of 2026-12-08) for Compliance and force feedback, with its training summary. The panel lists the models in `checkpoints/`. |
 
 No trajectory folder is included: the panel starts without one, with Connection,
 Teleop (Return to zero included) and Compliance.
@@ -18,7 +18,7 @@ Teleop (Return to zero included) and Compliance.
 Copy without overwriting anything already there, from the repository root:
 
 ```bash
-cp -Rn deployments/eecs206a/configs deployments/eecs206a/runs .
+cp -Rn deployments/eecs206a/configs deployments/eecs206a/checkpoints .
 ```
 
 On macOS, an exit status of 1 with no message means a file already existed and was

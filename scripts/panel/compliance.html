@@ -136,11 +136,11 @@
   function show(s) {
     if (!s) return;
     const c = s.compliance, running = s.activity === 'compliance', idle = !s.activity, ready = idle && s.connection.confirmed, st = c.status;
-    const key = c.checkpoints.join('\n');
+    const key = JSON.stringify(c.models);
     if (key !== listKey) {
       listKey = key;
       const chosen = $('checkpoint').value || c.checkpoint;
-      $('checkpoint').replaceChildren(...c.checkpoints.map(path => new Option(path.replace(/^runs\//, '').replace(/\/best\.pt$/, ''), path)));
+      $('checkpoint').replaceChildren(...c.models.map(m => new Option(`${m.name} — ${m.inputs}, ${m.data}`, m.path)));
       if (c.checkpoints.includes(chosen)) $('checkpoint').value = chosen;
     }
     if (!running) armed = false;

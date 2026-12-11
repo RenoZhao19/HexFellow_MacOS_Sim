@@ -37,7 +37,7 @@ ignored):
 | `configs/local/panel.json` (optional, below) | all pages |
 | The position mapping, `configs/local/position_mapping_review.json` by default | Trajectory, Teleop |
 | A completed trajectory preview ([NEXT_TRAJECTORY_PREVIEW.md](NEXT_TRAJECTORY_PREVIEW.md)) | Trajectory only; without one the panel starts with the other pages |
-| A NEXT checkpoint, `runs/*/best.pt` | Compliance |
+| A NEXT model, `checkpoints/<name>/best.pt` | Compliance, Teleop force feedback |
 
 For the EECS 206A robot all but the preview are kept in
 [deployments/eecs206a](../deployments/eecs206a/README.md), which says how to copy them
@@ -182,8 +182,18 @@ by `scripts/panel_compliance.py`, which is `next_hardware_demo.py` with the pane
 place of the keyboard. It needs both arms confirmed on the Connection page; not the
 lift and not the leader.
 
-- **Model** lists `runs/*/best.pt`. The model's contract is checked before any
-  endpoint opens; a model trained with the tracking-error input cannot estimate a push.
+- **Model** lists the models in `checkpoints/`, one folder each
+  (`checkpoints/<name>/best.pt`, not tracked), with their inputs (`qv`: q, qdot; `qv_dir`:
+  plus each joint's last motion direction; `qv_dir_gravity`: the same, predicting torque
+  minus model gravity) and what they were trained on (`script`, `teleop`,
+  `script+teleop`). The Teleop page's force feedback has the same list. A model is chosen
+  before a session starts and loaded by that session; there is no switching inside one,
+  because a new model needs its window, its direction state and the bias at rest again.
+  A folder whose name starts with `_` holds a model the hardware estimator does not run
+  (a tracking-error or shared-arm model) and is not listed. After training into
+  `checkpoints/`, `.venv/bin/python scripts/next_checkpoints.py --mark` loads every model
+  as a session does and sets those names. The model's contract is checked again before
+  any endpoint opens.
 - **Start monitor** observes only: no arm is taken and nothing is sent, so it asks for
   no confirmation. The page shows, per joint, the torque the model estimates from
   outside. Use it first, with the arms still and then moved by hand through the

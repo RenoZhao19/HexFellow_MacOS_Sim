@@ -732,18 +732,67 @@ def test_a_pose_hold_survives_switching_folders(folders, tmp_path):
 
 # --- compliance ---------------------------------------------------------------------
 
-COMPLIANCE = dict(action='compliance', arm='both', checkpoint='runs/model_a/best.pt', seconds=120, confirmed=True,
+COMPLIANCE = dict(action='compliance', arm='both', checkpoint='checkpoints/model_a/best.pt', seconds=120, confirmed=True,
                   joint_stiffness=[30, 30, 20, 20, 3, 3, 3], joint_deadband=[3, 3, 2, 2, .3, .3, .3],
                   joint_speed_deadband=[5, 5, 5, 5, 1.5, 1.5, 1.5], contact_damping=4, max_excursion=.35,
                   reference_speed=.3, rezero=True)
 
 
+def save_model(folder, schema=3, train=('sweeps/000_record/replay/training/episode_0000.npz',)):
+    """A checkpoint the hardware estimator takes (schema 3 or 5), or one it refuses (4), as folder/best.pt."""
+    import torch
+    from hexfellow_deploy.next.checkpoint import HEXFELLOW_JOINT_NAMES, SUITE_SCHEMAS
+    from hexfellow_deploy.next.model import IndependentArmTorqueEstimator
+    architecture, order = SUITE_SCHEMAS[schema]
+    folder.mkdir(parents=True)
+    torch.save(dict(schema_version=schema, model_architecture=architecture, feature_order=list(order), n_joints=14,
+                    joint_names=list(HEXFELLOW_JOINT_NAMES), history=4, sample_interval_s=.01,
+                    target='tau_motor', target_units='Nm', epoch=1, motion_direction_threshold_rad_s=.003,
+                    model_state_dict=IndependentArmTorqueEstimator(features_per_joint=len(order)).state_dict(),
+                    input_mean=torch.zeros(14*len(order)), input_scale=torch.ones(14*len(order)),
+                    dataset_splits=dict(train=[dict(path=path, sha256='') for path in train])), folder/'best.pt')
+    return folder/'best.pt'
+
+
 @pytest.fixture
 def model(panel, tmp_path):
-    (tmp_path/'runs/model_a').mkdir(parents=True)
-    (tmp_path/'runs/model_a/best.pt').write_bytes(b'model')
+    save_model(tmp_path/'checkpoints/model_a')
     connect(panel)
     return panel
+
+
+def test_the_model_list_is_what_the_estimator_runs_with_inputs_and_training_data(panel, tmp_path):
+    from hexfellow_deploy.next.live import LiveTorqueEstimator
+    take = 'data/teleop/20261210_205305_189512_take_006/training/episode_0000.npz'
+    script = 'sweeps/000_record/replay/training/episode_0000.npz'
+    save_model(tmp_path/'checkpoints/qv_script')
+    save_model(tmp_path/'checkpoints/qv_dir_mixed', schema=5, train=(script, take))
+    save_model(tmp_path/'checkpoints/qv_dir_teleop', schema=5, train=(take,))
+    save_model(tmp_path/'checkpoints/_marked', schema=3)            # runs, but its folder says it does not
+    save_model(tmp_path/'checkpoints/qv_te_unmarked', schema=4)     # does not run, and nobody marked it
+    (tmp_path/'checkpoints/not_a_model').mkdir()
+    (tmp_path/'checkpoints/not_a_model/best.pt').write_bytes(b'model')
+    save_model(tmp_path/'runs/elsewhere')                           # only checkpoints/ is a model folder
+    listed = panel.status()['compliance']
+    assert listed['models'] == [
+        dict(path='checkpoints/qv_dir_mixed/best.pt', name='qv_dir_mixed', inputs='qv_dir', data='script+teleop'),
+        dict(path='checkpoints/qv_dir_teleop/best.pt', name='qv_dir_teleop', inputs='qv_dir', data='teleop'),
+        dict(path='checkpoints/qv_script/best.pt', name='qv_script', inputs='qv', data='script')]
+    assert listed['checkpoints'] == [row['path'] for row in listed['models']]
+    # Every listed model is one a session can load, with the inputs the list names.
+    for row in listed['models']:
+        estimator = LiveTorqueEstimator(tmp_path/row['path'])
+        assert estimator.provenance['inputs'] == row['inputs'] and estimator.provenance['training_data'] == row['data']
+        assert estimator.feature_order == dict(qv=['q', 'qdot'], qv_dir=['q', 'qdot', 'last_motion_direction'])[row['inputs']]
+    # A model that is not listed cannot be started, whatever the request says.
+    connect(panel)
+    for hidden in ('checkpoints/_marked/best.pt', 'checkpoints/qv_te_unmarked/best.pt', 'runs/elsewhere/best.pt'):
+        with pytest.raises(ValueError, match='listed models'):
+            panel.submit(dict(action='monitor', checkpoint=hidden, seconds=60))
+    # A model trained since appears without restarting the panel.
+    save_model(tmp_path/'checkpoints/qv_new')
+    panel.compliance.listed_at = -math.inf
+    assert 'checkpoints/qv_new/best.pt' in panel.status()['compliance']['checkpoints']
 
 
 def demo_arguments(command):
@@ -753,14 +802,14 @@ def demo_arguments(command):
 
 
 def test_monitor_observes_without_confirmation_or_ownership(model, tmp_path):
-    assert model.status()['compliance']['checkpoints'] == ['runs/model_a/best.pt']
-    model.submit(dict(action='monitor', checkpoint='runs/model_a/best.pt', seconds=60))
+    assert model.status()['compliance']['checkpoints'] == ['checkpoints/model_a/best.pt']
+    model.submit(dict(action='monitor', checkpoint='checkpoints/model_a/best.pt', seconds=60))
     parsed = demo_arguments(FakeChild.last.command)
     assert parsed.hardware and parsed.mode == 'monitor' and not parsed.execute and parsed.no_browser and parsed.port == 0
     assert (parsed.left_url, parsed.right_url, parsed.seconds) == ('ws://left', 'ws://right', 60.)
     assert not any(getattr(parsed, 'confirm_'+name) for name in ('zero_checked', 'fixed_support', 'estimator_checked'))
     assert model.activity() == 'compliance' and model.status()['compliance']['phase'] == 'starting'
-    assert json.loads((tmp_path/'panel.json').read_text())['checkpoint'] == 'runs/model_a/best.pt'
+    assert json.loads((tmp_path/'panel.json').read_text())['checkpoint'] == 'checkpoints/model_a/best.pt'
     with pytest.raises(ValueError, match='Compliance is running'):
         model.submit(TELEOP)
     model.stop()
@@ -778,7 +827,7 @@ def test_compliance_command_and_result(model, tmp_path):
         'zero_checked', 'workspace_clear', 'estop_ready', 'fixed_support', 'estimator_checked'))
     assert parsed.joint_deadband == COMPLIANCE['joint_deadband'] and parsed.joint_speed_deadband[0] == 5.
     assert (parsed.contact_damping, parsed.max_excursion, parsed.reference_speed) == (4., .35, .3)
-    assert parsed.rezero_after_arming and parsed.checkpoint == tmp_path/'runs/model_a/best.pt'
+    assert parsed.rezero_after_arming and parsed.checkpoint == tmp_path/'checkpoints/model_a/best.pt'
     # Yielding starts only on request, and only once the estimator is ready.
     child.on_event(dict(event='status', state='hold', ready=False, motion=None))
     with pytest.raises(ValueError, match='not ready'):
@@ -817,7 +866,7 @@ def test_compliance_that_dies_without_a_result_is_reported(model):
 
 
 @pytest.mark.parametrize('name,value', [
-    ('arm', 'elbow'), ('checkpoint', 'runs/other/best.pt'), ('checkpoint', '../best.pt'), ('seconds', 5), ('seconds', 900),
+    ('arm', 'elbow'), ('checkpoint', 'checkpoints/other/best.pt'), ('checkpoint', '../best.pt'), ('seconds', 5), ('seconds', 900),
     ('seconds', 'nan'), ('contact_damping', 20), ('max_excursion', 1.), ('reference_speed', .5),
     ('joint_stiffness', [30]*6), ('joint_stiffness', [0]*7), ('joint_deadband', [3, 3, 2, 2, .3, .3, -1]),
     ('joint_speed_deadband', 'x'), ('joint_deadband', [3, 3, 2, 2, .3, .3, None])])
@@ -828,9 +877,8 @@ def test_compliance_settings_outside_the_limits_start_nothing(model, name, value
 
 
 def test_compliance_needs_a_connection(panel, tmp_path):
-    (tmp_path/'runs/model_a').mkdir(parents=True)
-    (tmp_path/'runs/model_a/best.pt').write_bytes(b'model')
-    for body in (COMPLIANCE, dict(action='monitor', checkpoint='runs/model_a/best.pt', seconds=60)):
+    save_model(tmp_path/'checkpoints/model_a')
+    for body in (COMPLIANCE, dict(action='monitor', checkpoint='checkpoints/model_a/best.pt', seconds=60)):
         with pytest.raises(ValueError, match='Connection page'):
             panel.submit(body)
 
@@ -867,14 +915,14 @@ def test_compliance_console_arms_nothing_by_itself_and_reports_the_estimate():
 # --- teleop with force feedback -------------------------------------------------------
 
 def test_teleop_with_force_feedback_passes_the_model_and_gain(model, tmp_path):
-    model.submit(dict(TELEOP, feedback=True, checkpoint='runs/model_a/best.pt', feedback_gain=.15))
+    model.submit(dict(TELEOP, feedback=True, checkpoint='checkpoints/model_a/best.pt', feedback_gain=.15))
     child = FakeChild.last
     sys.path.insert(0, str(ROOT/'leader_tools'))
     from run_leader_hardware import build_parser
     parsed = build_parser().parse_args(child.command[2:])
     assert parsed.feedback and parsed.arms == 'both' and parsed.feedback_gain == .15
-    assert parsed.checkpoint == tmp_path/'runs/model_a/best.pt'
-    assert json.loads((tmp_path/'panel.json').read_text())['checkpoint'] == 'runs/model_a/best.pt'
+    assert parsed.checkpoint == tmp_path/'checkpoints/model_a/best.pt'
+    assert json.loads((tmp_path/'panel.json').read_text())['checkpoint'] == 'checkpoints/model_a/best.pt'
     model.submit(dict(action='teleop-feedback', gain=.2))
     model.submit(dict(action='teleop-feedback', enabled=False))
     assert child.sent == ['feedback-gain 0.2', 'feedback-off']
@@ -882,11 +930,11 @@ def test_teleop_with_force_feedback_passes_the_model_and_gain(model, tmp_path):
         model.submit(dict(action='teleop-feedback', gain=.9))
 
 
-@pytest.mark.parametrize('extra,message', [(dict(arms='left'), 'both arms'), (dict(checkpoint='runs/other/best.pt'), 'model'),
+@pytest.mark.parametrize('extra,message', [(dict(arms='left'), 'both arms'), (dict(checkpoint='checkpoints/other/best.pt'), 'model'),
                                            (dict(feedback_gain=.6), 'gain'), (dict(feedback_gain='x'), 'gain')])
 def test_force_feedback_needs_both_arms_a_listed_model_and_a_gain_in_range(model, extra, message):
     with pytest.raises(ValueError, match=message):
-        model.submit({**TELEOP, 'feedback': True, 'checkpoint': 'runs/model_a/best.pt', 'feedback_gain': .1, **extra})
+        model.submit({**TELEOP, 'feedback': True, 'checkpoint': 'checkpoints/model_a/best.pt', 'feedback_gain': .1, **extra})
     assert model.activity() is None
 
 

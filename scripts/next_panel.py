@@ -674,26 +674,43 @@ class Compliance:
         self.lock = threading.Lock()
         self.state = dict(phase='idle', status=None, error=None, output=None)
         self.asked = False
-        self.found, self.listed_at = [], -math.inf
+        self.found, self.listed_at, self.described = [], -math.inf, {}
 
     def busy(self):
         return self.child is not None and self.child.alive
 
-    def checkpoints(self):
-        """Trained models in runs/, and the one used last."""
+    def models(self):
+        """The models in checkpoints/ that the hardware estimator runs, with their inputs and training data.
+
+        One folder each, checkpoints/<name>/best.pt. A folder whose name starts with "_" holds a
+        model the estimator does not run (scripts/next_checkpoints.py --mark names them) and is
+        not listed; neither is a file whose own record the estimator would refuse.
+        """
         if time.monotonic()-self.listed_at > 3.:
-            self.listed_at = time.monotonic()
-            found = {shown(path) for path in ROOT.glob('runs/*/best.pt')}
-            saved = self.settings.get('checkpoint')
-            if saved and (ROOT/saved).is_file():
-                found.add(saved)
-            self.found = sorted(found)
+            from hexfellow_deploy.next.live import checkpoint_summary
+            found, described = [], {}
+            for path in sorted(ROOT.glob('checkpoints/*/best.pt')):
+                if path.parent.name.startswith('_'):
+                    continue
+                with suppress(OSError):
+                    stat = path.stat()
+                    key = (str(path), stat.st_mtime_ns, stat.st_size)
+                    summary = described[key] = (self.described[key] if key in self.described
+                                                else checkpoint_summary(path))
+                    if summary is not None:
+                        found.append(dict(path=shown(path), name=path.parent.name,
+                                          inputs=summary['inputs'], data=summary['data']))
+            self.found, self.described, self.listed_at = found, described, time.monotonic()
         return self.found
 
+    def checkpoints(self):
+        return [model['path'] for model in self.models()]
+
     def status(self):
-        choices = self.checkpoints()
+        models = self.models()
         with self.lock:
-            return dict(self.state, checkpoints=choices, checkpoint=self.settings.get('checkpoint'))
+            return dict(self.state, models=models, checkpoints=[model['path'] for model in models],
+                        checkpoint=self.settings.get('checkpoint'))
 
     def command(self, body, urls, output):
         """The child's arguments, checked by the demo script's own parser before anything starts."""

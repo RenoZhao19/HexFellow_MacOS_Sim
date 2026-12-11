@@ -12,6 +12,7 @@ import hashlib
 from io import BytesIO
 import math
 from pathlib import Path
+import re
 import time
 
 import numpy as np
@@ -36,6 +37,52 @@ LIVE_SCHEMAS = {3: (INDEPENDENT_ARCHITECTURE, STATE_FEATURE_ORDER),
 # longer than the model's own window; after a longer one the joint may have moved unseen, and
 # the direction returns to 0, the value the training data has for "not seen moving yet".
 DIRECTION_KEPT_OVER_GAP_S = .5
+# What a model list calls each schema's inputs.
+INPUT_NAMES = {3: "qv", 5: "qv_dir", 6: "qv_dir_gravity"}
+# A teleop take is exported as <stamp>_take_<n>/training/...; scripted recordings are replays.
+TELEOP_RECORDING = re.compile(r"_take_\d+(/|$)")
+
+
+def live_schema(checkpoint):
+    """The schema of a checkpoint dictionary the hardware path takes; ValueError for any other."""
+    if not isinstance(checkpoint, dict):
+        raise ValueError("NEXT checkpoint must be a dictionary")
+    schema = checkpoint.get("schema_version")
+    if (isinstance(schema, bool) or schema not in LIVE_SCHEMAS
+            or (checkpoint.get("model_architecture"), checkpoint.get("feature_order")) != LIVE_SCHEMAS[schema]
+            or checkpoint.get("joint_names") != HEXFELLOW_JOINT_NAMES):
+        raise ValueError("Hardware NEXT requires schema 3 independent_arms_lstm with [q, qdot], or "
+                         "schema 5 independent_arms_direction_lstm or schema 6 "
+                         "independent_arms_direction_gravity_lstm with [q, qdot, last_motion_direction], "
+                         "and exact left-then-right model joint names")
+    interval = checkpoint.get("sample_interval_s")
+    if (isinstance(interval, bool) or not isinstance(interval, (int, float))
+            or not math.isfinite(interval) or not math.isclose(interval, DT, rel_tol=0, abs_tol=1e-12)):
+        raise ValueError("Hardware NEXT requires a 100 Hz checkpoint")
+    return schema
+
+
+def training_data(checkpoint):
+    """'script', 'teleop' or 'script+teleop': the kinds of recordings a checkpoint was trained on."""
+    rows = (checkpoint.get("dataset_splits") or {}).get("train") or []
+    kinds = {"teleop" if TELEOP_RECORDING.search(str(row.get("path", ""))) else "script"
+             for row in rows if isinstance(row, dict)}
+    return "+".join(sorted(kinds)) or "unknown"
+
+
+def checkpoint_summary(path):
+    """What a model list shows for a file the hardware estimator takes, or None for any other file.
+
+    Reads the file's own record only (inputs, training recordings); it does not load the
+    weights or a gravity model. scripts/next_checkpoints.py and a session's start do.
+    """
+    try:
+        checkpoint = torch.load(Path(path), map_location="cpu", weights_only=True)
+        schema = live_schema(checkpoint)
+    except Exception:
+        return None
+    return dict(inputs=INPUT_NAMES[schema], data=training_data(checkpoint), schema_version=schema,
+                epoch=checkpoint.get("epoch"))
 
 
 def _timestamp(value, label):
@@ -95,20 +142,8 @@ class LiveTorqueEstimator:
         payload = self.checkpoint_path.read_bytes()
         self.checkpoint_sha256 = hashlib.sha256(payload).hexdigest()
         checkpoint = torch.load(BytesIO(payload), map_location="cpu", weights_only=True)
-        if not isinstance(checkpoint, dict):
-            raise ValueError("NEXT checkpoint must be a dictionary")
-        schema = checkpoint.get("schema_version")
-        if (isinstance(schema, bool) or schema not in LIVE_SCHEMAS
-                or (checkpoint.get("model_architecture"), checkpoint.get("feature_order")) != LIVE_SCHEMAS[schema]
-                or checkpoint.get("joint_names") != HEXFELLOW_JOINT_NAMES):
-            raise ValueError("Hardware NEXT requires schema 3 independent_arms_lstm with [q, qdot], or "
-                             "schema 5 independent_arms_direction_lstm or schema 6 "
-                             "independent_arms_direction_gravity_lstm with [q, qdot, last_motion_direction], "
-                             "and exact left-then-right model joint names")
-        interval = checkpoint.get("sample_interval_s")
-        if (isinstance(interval, bool) or not isinstance(interval, (int, float))
-                or not math.isfinite(interval) or not math.isclose(interval, DT, rel_tol=0, abs_tol=1e-12)):
-            raise ValueError("Hardware NEXT requires a 100 Hz checkpoint")
+        schema = live_schema(checkpoint)
+        interval = checkpoint["sample_interval_s"]
         torch.set_num_threads(threads)
         if schema == 6 and gravity is None:
             gravity = robot_gravity(HEXFELLOW_JOINT_NAMES)
@@ -132,6 +167,7 @@ class LiveTorqueEstimator:
             history=self.history_required, sample_interval_s=self.sample_interval_s,
             target="tau_motor", target_units="Nm", checkpoint_epoch=self.checkpoint_epoch,
             residual_sign="measured_motor_minus_predicted_free",
+            inputs=INPUT_NAMES[schema], training_data=training_data(checkpoint),
         )
         if self.uses_direction:
             self.provenance.update(motion_direction_threshold_rad_s=MOTION_DIRECTION_THRESHOLD_RAD_S,

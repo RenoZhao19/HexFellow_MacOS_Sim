@@ -8,7 +8,7 @@ This file holds the plan and its evidence only. Results go to `docs/validation/`
 - Models trained on hardware data (validation RMSE, Nm, `runs/next_hw_20261208_overfit/`):
   - q, q̇, TE: 0.15, but the tracking-error input predicts the external force away, so it cannot be used to estimate it.
   - q, q̇ + hysteresis states: 0.39–0.42 (3 seeds); exists only in the experiment script, there is no checkpoint.
-  - q, q̇: 0.48, `runs/next_hw_20261208_qv/best.pt`, the only one the hardware demo can load today.
+  - q, q̇: 0.48, `checkpoints/qv_script_1208/best.pt` (was `runs/next_hw_20261208_qv`). On 12/08 it was the only one the hardware demo could load; since 12/11 the demo also loads the direction and gravity models in `checkpoints/`.
 - In multi-joint motion the shoulder and elbow error is 1–3 Nm. It is a slow drift (a 1 s average does not remove it) and largest at rest. External force has not been checked against a ground truth yet.
 - Speed range of the collected data: about 0.33 rad/s on J1/J2, about 0.62 rad/s on J3–J7. The demo will exceed it.
 - Admittance: all 8 compliance sessions of 12/7 stopped on an error, with the simulation-trained model. Joint-space admittance has since run on the robot (12/9); see step 4.

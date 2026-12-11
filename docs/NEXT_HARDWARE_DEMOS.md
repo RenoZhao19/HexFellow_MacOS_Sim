@@ -637,13 +637,13 @@ sampling contract, the existing trainer and evaluator can be used:
 ```bash
 .venv/bin/python -m hexfellow_deploy.next.train_suite \
   --architecture independent --train runs/teleop_free_train --val runs/teleop_free_val \
-  --epochs 50 --batch-size 128 --output runs/teleop_qv_model_01
+  --epochs 50 --batch-size 128 --output checkpoints/qv_teleop_01
 
 .venv/bin/python -m hexfellow_deploy.next.evaluate \
-  --checkpoint runs/teleop_qv_model_01/best.pt --data runs/teleop_free_test \
-  --output runs/teleop_qv_model_01/test_evaluation
+  --checkpoint checkpoints/qv_teleop_01/best.pt --data runs/teleop_free_test \
+  --output runs/qv_teleop_01_test_evaluation
 
-export NEXT_CHECKPOINT="$PWD/runs/teleop_qv_model_01/best.pt"
+export NEXT_CHECKPOINT="$PWD/checkpoints/qv_teleop_01/best.pt"
 .venv/bin/python scripts/next_hardware_demo.py --check --checkpoint "$NEXT_CHECKPOINT"
 ```
 

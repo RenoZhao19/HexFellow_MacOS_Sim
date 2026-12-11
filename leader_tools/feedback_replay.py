@@ -12,7 +12,7 @@ torque is added to the measured motor torque of --push-joint (1-14: left J1..J7,
 J1..J7) from --push-at for 5 s; the outside torque is then about minus that.
 
     bash scripts/leader.sh feedback-replay --recording runs/.../episode_0000.npz \\
-        --checkpoint runs/<model>/best.pt --push-joint 2 --push-nm 8
+        --checkpoint checkpoints/<model>/best.pt --push-joint 2 --push-nm 8
 
 The recording must be in the model's own coordinates, as for next_hardware_demo.py --replay.
 """

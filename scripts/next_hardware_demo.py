@@ -216,6 +216,9 @@ def main(argv=None, console=None):
     args.output.mkdir(parents=True, exist_ok=False)
     (args.output / "invocation.json").write_text(json.dumps({k: str(v) if isinstance(v, Path) else v
         for k, v in vars(args).items()}, indent=2)+"\n")
+    # A model is one folder, checkpoints/<name>/best.pt: the folder is its name.
+    model_label = (args.checkpoint.resolve().parent.name if args.checkpoint.name == "best.pt"
+                   else args.checkpoint.name)
     source = PositionStreamSource(args.checkpoint, mapping, args.output, mode=args.mode, arm=args.arm,
         lift_position=args.lift_position, gate_on=args.gate_on, gate_off=args.gate_off,
         stiffness=args.stiffness, max_translation=args.max_translation, reference_speed=args.reference_speed,
@@ -241,7 +244,7 @@ def main(argv=None, console=None):
         report_at = now+.1
         current = source.snapshot()
         current.update(execute=args.execute, mode=args.mode, elapsed_s=status.get("elapsed_s", 0.),
-                       checkpoint=args.checkpoint.name, transport_state=status.get("state"),
+                       checkpoint=model_label, transport_state=status.get("state"),
                        environment="physical robot" if args.hardware else "offline replay; no robot commands")
         if status.get("state") == "hold" and current.get("ready"):
             current["phase"] = "holding"
@@ -253,7 +256,7 @@ def main(argv=None, console=None):
         source.start()  # Invalid checkpoint fails before any hardware endpoint opens.
         (args.output / "model_contract.json").write_text(json.dumps(plain(source.metadata), indent=2)+"\n")
         shared.publish(dict(phase="warming", execute=args.execute, mode=args.mode,
-            checkpoint=args.checkpoint.name, reason="Keep both arms stationary and untouched during startup"))
+            checkpoint=model_label, reason="Keep both arms stationary and untouched during startup"))
         server = start_server(shared, args.port)
         url = f"http://127.0.0.1:{server.server_port}"
         print(f"Read-only torque dashboard: {url}", flush=True)

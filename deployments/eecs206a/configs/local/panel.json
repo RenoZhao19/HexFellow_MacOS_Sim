@@ -16,5 +16,5 @@
       "port": 8439
     }
   },
-  "checkpoint": "runs/next_hw_20261208_qv/best.pt"
+  "checkpoint": "checkpoints/qv_script_1208/best.pt"
 }

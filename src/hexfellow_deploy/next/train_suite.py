@@ -252,7 +252,7 @@ def main():
                         "torque minus the model's gravity (needs --plant), or the legacy shared baseline")
     p.add_argument("--plant", type=Path,
                    help="MuJoCo model of this robot (plant.mjb or .xml) for independent-direction-gravity")
-    p.add_argument("--output", type=Path, required=True, help="New folder for best.pt and learning curves")
+    p.add_argument("--output", type=Path, required=True, help="New folder for best.pt and learning curves; checkpoints/<name> puts it in the panel's model list")
     p.add_argument("--epochs", type=int, default=50)
     p.add_argument("--batch-size", type=int, default=128)
     p.add_argument("--learning-rate", type=float, default=1e-3)

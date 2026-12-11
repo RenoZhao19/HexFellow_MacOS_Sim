@@ -4,6 +4,8 @@ __pycache__/
 .pytest_cache/
 .venv/
 runs/
+# Trained NEXT models, one folder each: checkpoints/<name>/best.pt (docs/CONTROL_PANEL.md).
+/checkpoints/
 configs/local/
 
 # Generated trajectory galleries (videos, plans and machine-local paths).
@@ -13,6 +15,7 @@ configs/local/
 *.so
 build/
 
-# Site bundles copied into configs/local/ and runs/ by hand (docs/CONTROL_PANEL.md).
+# Site bundles copied into configs/local/, runs/ and checkpoints/ by hand (docs/CONTROL_PANEL.md).
 !/deployments/*/configs/local/
 !/deployments/*/runs/
+!/deployments/*/checkpoints/
