@@ -272,8 +272,9 @@ def test_matching_or_omitted_mapping_revision_preserves_dispatch(monkeypatch, ex
 
 
 @pytest.mark.parametrize('execute', [False, True])
+@pytest.mark.parametrize('records', [False, True])
 @pytest.mark.parametrize('listens', [False, True])
-def test_every_telemetry_frame_reaches_a_listening_source(monkeypatch, execute, listens):
+def test_every_telemetry_frame_reaches_a_listening_source(monkeypatch, tmp_path, execute, records, listens):
     mapping = SimpleNamespace(sha256='revision', effective_review={'mapping_checked': True},
                               data=dict(arms={side: dict(sdk_joint_names=[]) for side in PARTS}))
 
@@ -292,7 +293,11 @@ def test_every_telemetry_frame_reaches_a_listening_source(monkeypatch, execute, 
     monkeypatch.setattr(position_stream, 'install_position_validator', lambda device: None)
     monkeypatch.setattr(position_stream, 'TelemetryTap',
                         lambda side, device: SimpleNamespace(value=f'{side} connected', on_update=None))
-    seen = []
+    seen, recorded = [], []
+    # The panel always starts a both-arm session with a take recorder; it must not take the
+    # source's place on the tap (2026-12-10: the force feedback estimator never became ready).
+    monkeypatch.setattr(position_stream, 'TakeRecorder', lambda *args, **kwargs: SimpleNamespace(
+        push=lambda side, row: recorded.append((side, row)), close=lambda: []))
 
     def session(arms, *args):
         for arm in arms:
@@ -304,8 +309,12 @@ def test_every_telemetry_frame_reaches_a_listening_source(monkeypatch, execute, 
     monkeypatch.setattr(position_stream, 'stream', session)
     monkeypatch.setattr(position_stream, 'shadow', session)
     source = SimpleNamespace(on_frame=lambda side, row: seen.append((side, row))) if listens else SimpleNamespace()
-    assert position_stream.run_stream_hardware(hardware_config(execute=execute), source)['completed']
-    assert seen == ([(side, frame) for side in ('left', 'right') for frame in ('first', 'second')] if listens else [])
+    config = hardware_config(execute=execute, record_dir=tmp_path/'takes' if records else None)
+    assert position_stream.run_stream_hardware(config, source)['completed']
+    frames = [(side, frame) for side in ('left', 'right') for frame in ('first', 'second')]
+    assert seen == (frames if listens else [])
+    # Takes are recorded only while commanding the arms.
+    assert recorded == (frames if records and execute else [])
 
 
 def next_source_with_delayed_worker(rig, *, acknowledge=True):

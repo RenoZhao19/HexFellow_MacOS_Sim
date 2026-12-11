@@ -86,8 +86,14 @@ three of `--left-url`, `--right-url` and `--theta-url` skips that step, as befor
 zero-torque session in `manual_release.py` rather than the vendor's
 `arm_release.py`: no download, no gripper command, no calibration, and refusal when
 the arm is owned, moving, uncalibrated or stopped. Support the arm until the page
-says it is locked again. If the page says the brake is not confirmed, do not let go;
-use the E-stop.
+says it is locked again. It is also the way back for an arm that stopped past a joint limit
+(a fast teleop motion into a limit can end there): Teleop and Trajectory refuse to start
+within 0.07 rad of a limit and nothing else lets the arm be moved, so Release starts there
+too, records `outside_limits`, and the page lists how far each joint still is from clear.
+Carry those joints back before locking, then run **Check**. If that arm also reads
+*Communication timeout* or *Not calibrated*, clear the timeout or calibrate it first: both
+accept an arm past a limit for the same reason, and Release refuses a stopped or
+uncalibrated arm. If the page says the brake is not confirmed, do not let go; use the E-stop.
 
 **Calibrate left/right arm** is for an arm that reads *Not calibrated*. The vendor SDK
 sends `calibrate` by itself whenever it holds such an arm, which is how running the
@@ -150,6 +156,16 @@ keeps blocking motion after the switch.
 - **Confirm no contact and export** turns a take into training data, as train or
   validation, while teleop is stopped. A take that is not exported is never trained on.
   See [Recording takes](LEADER_HARDWARE_TELEOP.md#recording-takes).
+- **Delete** takes a take out of the list and out of the training data, exported or
+  not, while teleop is stopped. Its folder moves to `runs/next_teleop_removed/`, where
+  training does not look; nothing is erased until that folder is deleted by hand.
+- **Force feedback** (both arms, a model from the Compliance page's list, a gain) pushes
+  the leader with the outside torque the model estimates on the robot
+  ([LEADER_FORCE_FEEDBACK.md](LEADER_FORCE_FEEDBACK.md)). Following waits until the model
+  is ready, about 3 s with both arms still. While teleop runs, the switch and the gain
+  act at once, and a Force feedback card shows, per joint, the estimated outside torque
+  on the robot (the shaded zone is the deadband) and the torque sent to the leader (a
+  full bar is its cap).
 
 Each joint shows measured speed and acceleration. A full bar is the limit set for the
 session, the notch is the commanded value. From 80% the joint is marked near its

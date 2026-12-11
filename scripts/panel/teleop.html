@@ -1,5 +1,14 @@
 <!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>HexFellow · Teleop</title>
+<style>
+/* Signed bars: zero in the middle, the fill grows toward the sign. */
+.signed{position:relative;height:10px;min-width:110px;border-radius:4px;background:var(--track)}
+.signed::after{content:'';position:absolute;left:50%;top:-3px;bottom:-3px;width:1px;background:#8aa0bf}
+.signed s{position:absolute;top:0;bottom:0;background:#26405f}
+.signed i{position:absolute;top:1px;bottom:1px;border-radius:3px;background:var(--accent)}
+.signed.leader i{background:#c9a3ff}.signed.capped i{background:var(--warning)}
+#feedback-joints{margin-bottom:18px}#feedback-joints td:last-child{white-space:normal;min-width:120px}
+</style>
 <body>__SHELL__
 <main class="panel"><h1>Teleop</h1>
 <section class="card">
@@ -11,6 +20,9 @@
     <label>Max accel <input id="max_accel" class="num" type="number" min="0.05" max="4" step="0.1" value="0.5"> rad/s²</label>
     <label>J6 start window <input id="align_j6_deg" class="num" type="number" min="1" max="30" step="1" value="25"> °</label>
     <label>J7 start window <input id="align_j7_deg" class="num" type="number" min="1" max="30" step="1" value="5"> °</label></div>
+  <div class="row"><label><input id="feedback" type="checkbox"> Force feedback</label>
+    <label>Model <select id="checkpoint"></select></label>
+    <label>Gain <input id="feedback_gain" class="num" type="number" min="0" max="0.5" step="0.025" value="0.1"> leader Nm per robot Nm</label></div>
   <p id="state" class="big" role="status" aria-live="polite"></p><p id="detail"></p>
   <div class="alert" id="error" role="alert"></div>
   <p class="quiet">A second person must stay at this page and the E-stop. Teleop stops by itself if this panel closes.</p>
@@ -22,9 +34,15 @@
   <p id="record-detail"></p>
   <div class="alert" id="record-error" role="alert"></div>
   <p class="quiet">Recording starts and stops on its own while teleop runs; each recording is a separate take. Stop teleop keeps the take being recorded, Brake now or a fault does not.</p>
-  <div class="wide" id="takes" hidden><table><thead><tr><th>Take</th><th>Recorded</th><th>Length</th><th>Training data</th></tr></thead><tbody id="take-rows"></tbody></table>
+  <div class="wide" id="takes" hidden><table><thead><tr><th>Take</th><th>Recorded</th><th>Length</th><th>Training data</th><th></th></tr></thead><tbody id="take-rows"></tbody></table>
     <p class="quiet" id="take-totals"></p></div>
 </section>
+<section class="card" id="feedback-card" hidden>
+  <h2>Force feedback</h2>
+  <p id="feedback-state" class="big" role="status" aria-live="polite"></p><p id="feedback-detail"></p>
+  <p class="quiet">The leader is pushed the way the robot is pushed: leader torque = gain × (outside torque on the robot − deadband), up to the leader's cap. The deadband hides the model's own error and widens with joint speed. The switch and the gain above act at once while teleop runs.</p>
+</section>
+<div class="arms" id="feedback-joints" hidden></div>
 <div class="arms" id="joints"></div>
 <p class="quiet" id="legend"></p></main>
 <script>
@@ -34,6 +52,18 @@
   const labels = {idle:'Not started', starting:'Connecting to the leader and the arms', hold:'Holding', align:'Match the leader to the robot', follow:'Following', finishing:'Stopping', stopped:'Stopped', error:'Stopped by a fault'};
   const homeLabels = {measuring:'Reading the current pose', screening:'Screening for collisions', moving:'Returning to zero', done:'At zero', stopped:'Return to zero stopped', error:'Return to zero failed'};
   const fields = ['max_speed', 'max_accel', 'align_j6_deg', 'align_j7_deg'];
+  const feedbackCells = {left:[], right:[]};
+  for (const side of ['left', 'right']) {
+    const card = document.createElement('section'); card.className = 'card wide';
+    card.innerHTML = `<h2>${sides[side]}: force feedback</h2><table><thead><tr><th></th><th colspan="2">Outside torque on the robot, Nm</th><th colspan="2">Torque on the leader, Nm</th><th>Status</th></tr></thead><tbody></tbody></table>`;
+    for (let i = 0; i < 7; i++) {
+      const tr = card.querySelector('tbody').insertRow();
+      tr.innerHTML = `<td>J${i+1}</td><td style="width:28%"><div class="signed"><s></s><i></i></div></td><td class="figure">—</td><td style="width:28%"><div class="signed leader"><i></i></div></td><td class="figure">—</td><td></td>`;
+      const bars = tr.querySelectorAll('.signed'), f = tr.querySelectorAll('.figure');
+      feedbackCells[side].push({robot:bars[0], leader:bars[1], robotNm:f[0], leaderNm:f[1], chip:tr.lastElementChild});
+    }
+    $('feedback-joints').append(card);
+  }
   for (const side of ['left', 'right']) {
     const card = document.createElement('section'); card.className = 'card wide';
     card.innerHTML = `<h2>${sides[side]}</h2><table class="motion"><thead><tr><th></th><th colspan="2">Speed rad/s</th><th>Peak</th><th colspan="2">Accel rad/s²</th><th>Peak</th><th>Status</th></tr></thead><tbody></tbody></table>`;
@@ -98,6 +128,53 @@
     $('legend').textContent = 'Full bar = session limit, white notch = command.'
       + (m ? ` The arms brake above ${m.limits.brake_speed.toFixed(2)} rad/s measured.` : '');
   }
+  // value and band in the bar's units; scale = half the bar.
+  function signed(el, value, scale, band) {
+    const fill = el.querySelector('i'), zone = el.querySelector('s'), half = x => Math.min(50, Math.max(0, 50*Math.abs(x)/scale));
+    if (zone) { const w = band == null ? 0 : half(band); zone.style.left = (50 - w) + '%'; zone.style.width = (2*w) + '%'; }
+    if (value == null) { fill.style.width = 0; return; }
+    const w = half(value);
+    fill.style.left = (value < 0 ? 50 - w : 50) + '%'; fill.style.width = w + '%';
+  }
+  const feedbackLabels = {starting:'Loading the model', warming:'Keep both arms still and untouched', ready:'Ready: the leader is pushed while following',
+    active:'On', paused:'Switched off', waiting:'Waiting for a fresh estimate', refilling:'Paused for about 0.5 s',
+    off:'Stopped; teleop continues without it'};
+  const plus = (x, digits) => x == null ? '—' : (x > 0 ? '+' : x < 0 ? '−' : '') + Math.abs(x).toFixed(digits);
+  function feedback(s, running) {
+    const t = s.teleop, used = !!(t.settings && t.settings.feedback), f = running && used && t.status && t.status.feedback;
+    $('feedback-card').hidden = $('feedback-joints').hidden = !(used && (running || t.phase === 'starting'));
+    if ($('feedback-card').hidden) return;
+    $('feedback-state').textContent = !f ? 'Loading the model and setting up the leader servos'
+      : (feedbackLabels[f.phase] || f.phase) + (f.phase === 'active' ? `, gain ${f.gain.toFixed(3)}` : '');
+    $('feedback-detail').textContent = !f ? '' : [f.reason, f.phase === 'active' && f.level < 1 ? `fading in ${(100*f.level).toFixed(0)} %` : null].filter(Boolean).join(' · ');
+    $('feedback-joints').className = 'arms' + (f && panel.online ? '' : ' stale');
+    ['left', 'right'].forEach((side, part) => feedbackCells[side].forEach((c, i) => {
+      const k = part*7 + i, robot = f && f.external_nm ? f.external_nm[k] : null, band = f && f.band_nm ? f.band_nm[k] : null;
+      const leader = f && f.leader_nm ? f.leader_nm[k] : null, cap = f ? f.max_nm[i] : 1;
+      signed(c.robot, robot, Math.max(3*(band || 0), 1), band);
+      c.robot.title = robot == null ? '' : `estimate ${robot.toFixed(2)} Nm, deadband ${band.toFixed(2)} Nm`;
+      signed(c.leader, leader, cap);
+      const capped = leader != null && Math.abs(leader) >= cap - 1e-3 && cap > 0;
+      c.leader.className = 'signed leader' + (capped ? ' capped' : '');
+      c.robotNm.textContent = plus(robot, 1); c.leaderNm.textContent = plus(leader, 2);
+      const notes = [];
+      if (f && robot != null) {
+        if (capped) notes.push(['warning', 'at leader cap']);
+        else if (Math.abs(robot) > band && f.phase === 'active') notes.push(['good', 'passed on']);
+        else notes.push(['', 'within deadband']);
+      }
+      c.chip.replaceChildren(...notes.map(([kind, text]) => { const e = document.createElement('span'); e.className = 'chip ' + kind; e.textContent = text; return e; }));
+    }));
+  }
+  let modelKey = '';
+  function models(s) {
+    const c = s.compliance, key = c.checkpoints.join('\n');
+    if (key === modelKey) return;
+    modelKey = key;
+    const chosen = $('checkpoint').value || c.checkpoint;
+    $('checkpoint').replaceChildren(...c.checkpoints.map(path => new Option(path.replace(/^runs\//, '').replace(/\/best\.pt$/, ''), path)));
+    if (c.checkpoints.includes(chosen)) $('checkpoint').value = chosen;
+  }
   const recordLabels = {starting:'Starting', recording:'Recording', saving:'Saving'};
   function recording(s, running) {
     const st = running && s.teleop.status, r = st && st.recording, live = ['hold', 'align', 'follow'].includes(s.teleop.phase);
@@ -136,10 +213,19 @@
         };
         cell.className = 'row'; cell.style.margin = 0; cell.append(split, button);
       }
+      const remove = document.createElement('button');
+      remove.textContent = 'Delete'; remove.className = 'stop'; remove.disabled = !idle;
+      remove.setAttribute('aria-label', 'Delete ' + row.id);
+      remove.onclick = () => {
+        if (confirm(`Delete ${row.id}?\n\nIt leaves this list` + (row.split ? ` and the ${row.split} data` : '')
+            + `. Its files move to ${s.takes.removed} and stay there until that folder is deleted.`))
+          panel.send('delete-take', {take:row.id, confirmed:true});
+      };
+      tr.insertCell().append(remove);
       return tr;
     }));
     const total = name => `${name} ${s.takes.totals[name].takes} (${clock(s.takes.totals[name].seconds)})`;
-    $('take-totals').textContent = `Exported takes: ${total('train')} · ${total('validation')}. Export is available while teleop is stopped. Saved in ${s.takes.root}`
+    $('take-totals').textContent = `Exported takes: ${total('train')} · ${total('validation')}. Export and Delete are available while teleop is stopped. Saved in ${s.takes.root}`
       + (s.takes.count > s.takes.rows.length ? ` (showing the newest ${s.takes.rows.length} of ${s.takes.count})` : '');
   }
   let poseKey = '';
@@ -156,7 +242,16 @@
     $('hold').disabled = !running || !['align', 'follow'].includes(t.phase);
     $('resume').disabled = !running || t.phase !== 'hold';
     $('finish').disabled = $('cancel').disabled = !running;
-    for (const id of ['arms', 'pose', ...fields]) $(id).disabled = !idle;
+    for (const id of ['arms', 'pose', 'checkpoint', ...fields]) $(id).disabled = !idle;
+    models(s);
+    // During a session started with feedback, the switch and the gain act at once.
+    const live = running && !!(t.settings && t.settings.feedback);
+    $('feedback').disabled = !(idle || live);
+    $('feedback_gain').disabled = !(idle || live) || (idle && !$('feedback').checked);
+    if (live && t.status && t.status.feedback && document.activeElement !== $('feedback_gain') && !pending) {
+      $('feedback').checked = t.status.feedback.enabled;
+      $('feedback_gain').value = t.status.feedback.gain;
+    }
     const home = s.activity === 'home' || (!running && s.home.phase !== 'idle' && view === 'home');
     let detail = '', error = '';
     if (home) {
@@ -179,9 +274,23 @@
     $('error').textContent = panel.error || error;
     recording(s, running);
     takes(s);
+    feedback(s, running);
     joints(t, running && !!t.status && panel.online);
   }
-  let view = 'teleop';
+  let view = 'teleop', pending = false;
+  async function adjust(extra) {
+    pending = true;
+    await panel.send('teleop-feedback', extra);
+    setTimeout(() => { pending = false; }, 400);
+  }
+  $('feedback').onchange = () => {
+    if (panel.state && panel.state.activity === 'teleop') adjust({enabled:$('feedback').checked});
+    else $('feedback_gain').disabled = !$('feedback').checked;
+  };
+  $('feedback_gain').onchange = () => {
+    const gain = Number($('feedback_gain').value);
+    if (panel.state && panel.state.activity === 'teleop' && gain >= 0 && gain <= 0.5) adjust({gain});
+  };
   panel.onUpdate(show);
   $('home').onclick = () => {
     if (confirm(`Both arms move at up to 5°/s to: ${poseNames[$('pose').value]}.\n\nConfirm: whole path clear, grippers empty, base stopped, E-stop within reach. Move now?`)) {
@@ -191,7 +300,10 @@
   };
   $('start').onclick = () => {
     const body = Object.fromEntries(fields.map(id => [id, Number($(id).value)]));
-    if (confirm(`Following starts as soon as the leader matches the robot for 0.3 s. J6 and J7 then close any remaining offset (up to ${body.align_j6_deg}° and ${body.align_j7_deg}°). Max ${body.max_speed} rad/s, ${body.max_accel} rad/s².\n\nConfirm: zero checked, area clear, someone at this page and the E-stop. Start now?`)) {
+    const fb = $('feedback').checked;
+    if (fb) Object.assign(body, {feedback:true, checkpoint:$('checkpoint').value, feedback_gain:Number($('feedback_gain').value)});
+    const note = fb ? `\n\nForce feedback (gain ${body.feedback_gain}): the leader servos switch to current control and push the leader by up to 0.6 Nm (J1–J2) and 0.25 Nm (J3–J7). Following waits until the model is ready: keep both arms still for about 3 s.` : '';
+    if (confirm(`Following starts as soon as the leader matches the robot for 0.3 s. J6 and J7 then close any remaining offset (up to ${body.align_j6_deg}° and ${body.align_j7_deg}°). Max ${body.max_speed} rad/s, ${body.max_accel} rad/s².${note}\n\nConfirm: zero checked, area clear, someone at this page and the E-stop. Start now?`)) {
       view = 'teleop';
       panel.send('teleop', {...body, arms:$('arms').value, confirmed:true});
     }

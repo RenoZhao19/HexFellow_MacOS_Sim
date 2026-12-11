@@ -22,13 +22,14 @@
   <div class="row"><button id="clear-right" disabled>Clear right arm timeout</button><button id="clear-left" disabled>Clear left arm timeout</button></div>
   <p id="zero-state" class="big" role="status" aria-live="assertive"></p>
   <div class="alert" id="zero-error" role="alert"></div>
+  <p id="zero-limits" role="status" aria-live="polite"></p>
   <div class="wide"><table><thead><tr><th></th><th>J1</th><th>J2</th><th>J3</th><th>J4</th><th>J5</th><th>J6</th><th>J7</th></tr></thead>
     <tbody><tr id="zero-rad"></tr><tr id="zero-deg"></tr><tr id="zero-chip"></tr></tbody></table></div>
 </section></main>
 <script>
 (() => {
   const {$, names} = panel;
-  const roles = {right:'Right arm', left:'Left arm', lift:'Lift'}, near = .05;
+  const roles = {right:'Right arm', left:'Left arm', lift:'Lift'}, near = .05, clear = .09;
   const body = $('endpoints'), cells = {};
   let filled = false, options = '', leaders = '', scanned = '';
   for (const [role, label] of Object.entries(roles)) {
@@ -97,6 +98,17 @@
     $('connection-error').textContent = panel.error || c.error || c.warning || '';
     zero(s, busy);
   }
+  // An arm released past a limit: how far each joint still has to go. Teleop and trajectories
+  // refuse to start within 0.07 rad of a limit, so "inside" here means clear of that with some to spare.
+  function limits(z, side) {
+    if (!z.limits_rad || !z.position_rad) return '';
+    const [low, high] = z.limits_rad, deg = x => (x*180/Math.PI).toFixed(1) + '°';
+    const short = z.position_rad.map((x, i) => [i + 1, Math.min(x - low[i], high[i] - x)]).filter(([, room]) => room < clear);
+    if (!short.length) return `${side}: every joint is at least ${deg(clear)} inside its limits. Lock it, then run Check.`;
+    return `${side} started past a limit. Move it back before locking: ` + short.map(([joint, room]) =>
+      room < 0 ? `J${joint} is ${deg(-room)} past its limit` : `J${joint} is only ${deg(room)} inside its limit`).join('; ')
+      + `. Each joint needs ${deg(clear)}.`;
+  }
   function zero(s, busy) {
     const z = s.zero, running = s.activity === 'zero', ready = s.connection.confirmed && !busy;
     for (const id of ['zero-right', 'zero-left', 'calibrate-right', 'calibrate-left']) $(id).disabled = !ready;
@@ -116,6 +128,7 @@
     }[z.phase] || '';
     $('zero-error').textContent = (z.error || '') + ((z.error || '').includes('calibrated=False (') ? '. Calibrate this arm first' : '')
       + (!clearing && (z.error || '').includes("'category': 5") ? '. Run Check, then clear this arm\'s timeout' : '');
+    $('zero-limits').textContent = limits(z, side);
     const q = z.position_rad || Array(7).fill(null), num = (x, d, k = 1) => x === null ? '—' : (x*k).toFixed(d);
     $('zero-rad').innerHTML = '<td>rad</td>' + q.map(x => `<td>${num(x, 3)}</td>`).join('');
     $('zero-deg').innerHTML = '<td>deg</td>' + q.map(x => `<td>${num(x, 1, 180/Math.PI)}</td>`).join('');

@@ -163,15 +163,21 @@ def release_preflight(device, tap, stopped, heartbeat, record, *, clock, sleep):
         sleep(.02)
 
 
-def check_start(device, row):
-    """The arm is the expected one, at rest within its limits and free to acquire."""
+def check_start(device, row, *, within_limits=True):
+    """The arm is the expected one, at rest and free to acquire. Returns its SDK limits.
+
+    It must also read within those limits, except for the session whose purpose is to let the
+    operator bring it back inside them.
+    """
     names, lower, upper = _device_identity(device)
     if names != tuple(f"joint_{i}" for i in range(1, 8)):
         raise HardwareSafetyError("unexpected SDK joint order")
     if row["session_holder"] != 0 or np.max(np.abs(row["vel"])) > .05:
         raise HardwareSafetyError("arm must be stationary and have no control owner")
-    if np.any(np.asarray(row["pos"]) < lower) or np.any(np.asarray(row["pos"]) > upper):
+    position = np.asarray(row["pos"])
+    if within_limits and (np.any(position < lower) or np.any(position > upper)):
         raise HardwareSafetyError("initial SDK positions outside limits")
+    return lower, upper
 
 
 def acquire(device, tap, gate, stopped, heartbeat, record, initial, *, clock, sleep, calibrated=True):
@@ -267,7 +273,13 @@ def release_session(device, tap, gate, command_type, stopped, heartbeat, record,
     error = None
     try:
         row = release_preflight(device, tap, stopped, heartbeat, record, clock=clock, sleep=sleep)
-        check_start(device, row)
+        # An arm that stopped past a limit can only be carried back by hand, and only while limp:
+        # every session that sends a target refuses to start there. Zero torque pushes no joint
+        # further out, so this one starts, and says which limits the operator has to clear.
+        lower, upper = check_start(device, row, within_limits=False)
+        position = np.asarray(row["pos"])
+        if np.any(position < lower) or np.any(position > upper):
+            record("outside_limits", sdk_positions=row["pos"], lower_rad=lower.tolist(), upper_rad=upper.tolist())
         acquire(device, tap, gate, stopped, heartbeat, record, np.asarray(row["pos"]), clock=clock, sleep=sleep)
         while not stopped():
             now = clock()

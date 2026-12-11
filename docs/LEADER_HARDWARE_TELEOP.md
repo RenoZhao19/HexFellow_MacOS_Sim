@@ -17,6 +17,10 @@ Included: the left arm, the right arm or both (J1–J7 each), and NEXT recording
 Not included: lift, base, grippers, cameras, MIT mode. Absolute
 leader position control in MIT mode remains simulation-only.
 
+Optional, both arms only: force feedback (`--feedback`), which pushes the leader with the
+outside torque NEXT estimates on the robot. The leader servos are then written to as
+well as read. See [LEADER_FORCE_FEEDBACK.md](LEADER_FORCE_FEEDBACK.md).
+
 ## Usage
 
 The [control panel](CONTROL_PANEL.md) runs the same session from a web page. From a terminal:
@@ -192,6 +196,9 @@ runs/next_teleop/<session>/take_001/
   2 ms timer loop on this computer by at most 15 ms, against leases of 150 ms.
 - Nothing detects contact. Self-collision is not screened during teleoperation, so
   the operator confirms each take before export.
+- The panel's Delete moves a take's folder to `runs/next_teleop_removed/<session>/`.
+  Training reads every exported take under the folder it is given, so a take that should
+  not be trained on must leave `runs/next_teleop`; moving it back restores it.
 
 Train on everything exported, each take in the split chosen for it:
 

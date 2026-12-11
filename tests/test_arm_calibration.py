@@ -123,7 +123,7 @@ def test_a_calibrated_arm_is_left_alone():
     assert arm.wire == [] and 'stopping' not in arm.names
 
 
-@pytest.mark.parametrize('state', [dict(holder=3), dict(parking='stop'), dict(vel=np.full(7, .2)), dict(pos=np.full(7, 4.))])
+@pytest.mark.parametrize('state', [dict(holder=3), dict(parking='stop'), dict(vel=np.full(7, .2))])
 def test_an_arm_that_is_not_free_healthy_and_at_rest_gets_nothing(state):
     arm = Arm()
     for name, value in state.items():
@@ -187,3 +187,45 @@ def test_release_is_unchanged_by_sharing_its_start_and_stop():
     arm.run(release_session)
     assert 'torque' in arm.wire and 'brake' in arm.wire and 'calibrate' not in arm.wire
     assert arm.wire[-1] == 'api_control_initialize' and arm.names[-1] == 'stopped' and arm.holder == 0
+
+
+def released_until(arm, time_s):
+    sleep = arm.sleep
+    def until(seconds):
+        sleep(seconds)
+        arm.stop = arm.now > time_s
+    arm.sleep = until
+    return arm.run(release_session)
+
+
+def test_an_arm_stopped_past_a_limit_can_still_be_released_to_carry_it_back():
+    arm = Arm(gate_type=ZeroTorqueGate, calibrated=True)
+    arm.pos[1] = -3.04  # the identity fixture's limits are +-3 rad
+    assert released_until(arm, 101.) is None
+    assert arm.names == ['precheck', 'outside_limits', 'initializing', 'active', 'stopping', 'stopped']
+    assert dict(arm.events)['outside_limits'] == dict(sdk_positions=arm.pos.tolist(), lower_rad=[-3.]*7, upper_rad=[3.]*7)
+    assert set(arm.wire) == {'api_control_initialize', 'empty', 'torque', 'brake'} and arm.holder == 0
+    # Nothing else about the start is relaxed there.
+    for fault in (dict(vel=np.full(7, .1)), dict(holder=3), dict(calibrated=False)):
+        arm = Arm(gate_type=ZeroTorqueGate, calibrated=True)
+        arm.pos[1] = -3.04
+        for name, value in fault.items():
+            setattr(arm, name, value)
+        assert released_until(arm, 101.) and arm.wire == []
+
+
+def test_an_arm_within_its_limits_is_released_without_a_limit_report():
+    arm = Arm(gate_type=ZeroTorqueGate, calibrated=True)
+    assert released_until(arm, 101.) is None and 'outside_limits' not in arm.names
+
+
+def test_an_uncalibrated_arm_past_a_limit_is_calibrated_where_it_is():
+    arm = Arm()
+    arm.pos[1] = -3.04
+    assert arm.run() is None
+    assert arm.names == ['initializing', 'active', 'calibrated', 'stopping', 'stopped'] and arm.holder == 0
+    assert set(arm.wire) == {'api_control_initialize', 'calibrate', 'empty', 'brake'}
+    # A reading that changes while it calibrates still stops it.
+    arm = Arm(pos=np.array([.02, -3.10, -1.53, .02, 0., .32, 0.]))
+    arm.pos[1] = -3.04
+    assert 'moved' in arm.run() and arm.names[-1] == 'stopped'

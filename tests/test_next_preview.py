@@ -273,3 +273,21 @@ def test_sweep_wrist_flip_matches_the_gallery_convention():
     q = np.array([sweeps.sample(plan, t)[0] for t in np.arange(0, plan['duration_s'], .05)])
     assert q[:, 5].min() >= -2.6-1e-9 and q[:, 5].max() <= 2.6+1e-9
     np.testing.assert_allclose(np.delete(q, 5, axis=1), np.delete(np.tile(flipped, (len(q), 1)), 5, axis=1))
+
+
+def test_a_preview_made_in_another_checkout_is_the_same_plan():
+    module_path = Path(__file__).resolve().parents[1]/'scripts/next_preview_recording.py'
+    spec = importlib.util.spec_from_file_location('next_preview_recording', module_path)
+    hardware = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hardware)
+    recorded = dict(planner_source='/elsewhere/checkout/scripts/collect_next_varied.py', planner_sha256='a'*64,
+                    parameters=dict(duration_s=2.), parameters_sha256='b'*64, j5_offset_rad=[-np.pi, np.pi])
+    # The same planner file in the checkout the panel runs from (2026-12-10: Align pose was
+    # refused in a second worktree with "The planner or trajectory parameters changed").
+    assert hardware.same_planner(recorded, dict(recorded, planner_source='/here/scripts/collect_next_varied.py'))
+    assert hardware.same_planner(None, None)
+    for changed in (dict(planner_sha256='c'*64), dict(parameters=dict(duration_s=3.)), dict(parameters_sha256='c'*64),
+                    dict(j5_offset_rad=[np.pi, np.pi]), dict(preserve_tool_axes_after_j5=True),
+                    dict(planner_source='/elsewhere/checkout/scripts/collect_next_joint_sweeps.py')):
+        assert not hardware.same_planner(recorded, dict(recorded, **changed))
+    assert not hardware.same_planner(recorded, None) and not hardware.same_planner(None, recorded)

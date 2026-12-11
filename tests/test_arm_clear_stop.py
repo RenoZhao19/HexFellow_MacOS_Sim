@@ -87,7 +87,7 @@ def test_every_other_stop_is_left_alone(category):
 
 @pytest.mark.parametrize('state', [
     dict(parking=None), dict(parking=stop(clearable=False)), dict(holder=3), dict(vel=np.full(7, .2)),
-    dict(pos=np.full(7, 4.)), dict(motors=['normal']*6+['error']), dict(motors=None), dict(stopped=True),
+    dict(motors=['normal']*6+['error']), dict(motors=None), dict(stopped=True),
     dict(alive=False), dict(frozen=99.)])
 def test_an_arm_that_is_not_free_healthy_and_at_rest_gets_nothing(state):
     for when in ('from the start', 'after the checks'):
@@ -96,6 +96,14 @@ def test_an_arm_that_is_not_free_healthy_and_at_rest_gets_nothing(state):
             for name, value in state.items():
                 setattr(arm, name, value)
         assert arm.run() and arm.wire == [] and not arm.gate.sent and 'cleared' not in arm.names
+
+
+def test_an_arm_that_timed_out_past_a_limit_is_cleared_so_it_can_be_released():
+    arm = Arm()
+    arm.pos = arm.pos.copy()
+    arm.pos[1] = -3.04  # the identity fixture's limits are +-3 rad
+    assert arm.run() is None
+    assert arm.wire == [clear()] and arm.names == ['clearing', 'cleared']
 
 
 def test_an_estop_pressed_after_the_checks_is_not_cleared():

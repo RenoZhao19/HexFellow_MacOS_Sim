@@ -73,12 +73,16 @@ def test_a_command_that_never_ends_still_gives_its_output():
         next_panel.run_text(['no-such-program'], 1.)
 
 
-def test_endpoints_are_validated_and_scoped():
+def test_endpoints_are_validated_and_scoped(monkeypatch):
     assert next_panel.endpoint(dict(address='fe80::1%en7 ', port='9439'), 'left') == dict(address='fe80::1', port=9439)
     for bad in (dict(address='$(reboot)', port=1), dict(address='fe80::1', port=0), dict(address='fe80::1'), {}):
         with pytest.raises(ValueError, match='left arm'):
             next_panel.endpoint(bad, 'left')
-    interface, index = next_panel.socket.if_nameindex()[0][::-1]
+    interface, index = 'en7', 27
+    def interface_index(name):
+        assert name == interface
+        return index
+    monkeypatch.setattr(next_panel.socket, 'if_nametoindex', interface_index)
     assert next_panel.endpoint_url(dict(address='fe80::1', port=9439), interface) == f'ws://[fe80::1%{index}]:9439'
     assert next_panel.endpoint_url(dict(address='10.0.0.2', port=8439), interface) == 'ws://10.0.0.2:8439'
 
@@ -231,6 +235,22 @@ def test_zero_check_tells_locked_refused_and_lost_apart(panel):
     assert during['phase'] == 'unconfirmed' and after['phase'] == 'lost'
     # A crash without any event must not look like a locked arm.
     assert run()[1]['phase'] == 'lost'
+
+
+def test_an_arm_released_past_a_limit_reports_its_limits_for_that_release_only(panel):
+    connect(panel)
+    panel.submit(dict(action='zero', side='left', confirmed=True))
+    low, high, q = [-1.2]*7, [2.]*7, [0., -1.23, 0., 0., 0., 0., 0.]
+    FakeChild.last.on_event(dict(event='outside_limits', sdk_positions=q, lower_rad=low, upper_rad=high))
+    state = panel.zero.status()
+    assert (state['limits_rad'], state['position_rad'], state['error']) == ([low, high], q, None)
+    FakeChild.last.on_event(dict(event='active'))
+    FakeChild.last.on_event(dict(event='sample', position_rad=[0.]*7))
+    assert panel.zero.status()['position_rad'] == [0.]*7 and panel.zero.status()['limits_rad'] == [low, high]
+    FakeChild.last.on_event(dict(event='stopped', error=None))
+    FakeChild.last.exit()
+    panel.submit(dict(action='zero', side='left', confirmed=True))
+    assert 'limits_rad' not in panel.zero.status()
 
 
 def test_calibration_runs_on_request_and_updates_the_check(panel):
@@ -401,6 +421,55 @@ def test_a_failed_export_is_reported(panel):
     panel.takes.worker.join(5)
     state = panel.status()
     assert name in state['takes']['error'] and state['takes']['rows'][0]['split'] is None and state['activity'] is None
+
+
+def test_a_deleted_take_leaves_the_list_and_the_training_data_but_not_the_disk(panel):
+    kept = recorded(panel)
+    gone = recorded(panel, take='take_002', duration_s=30.)
+    other = recorded(panel, session='20261207_180000_000000')
+    for name in (gone, other):  # exported takes can be deleted too
+        (panel.takes.root/name/'training').mkdir()
+        (panel.takes.root/name/'training/manifest.json').write_text(json.dumps(dict(split_role='train')))
+    (panel.takes.root/gone/'next_raw').mkdir()
+    (panel.takes.root/gone/'next_raw/events.jsonl.gz').write_bytes(b'recording')
+    panel.takes.refresh()
+    assert panel.status()['takes']['totals']['train'] == dict(takes=2, seconds=90.)
+    request = dict(action='delete-take', take=gone, confirmed=True)
+    for bad in (dict(confirmed=None), dict(take='../../elsewhere'), dict(take=None), dict(take='20261207_170000_000000')):
+        with pytest.raises(ValueError):
+            panel.submit(dict(request, **bad))
+    assert (panel.takes.root/gone).is_dir()
+    panel.submit(request)
+    state = panel.status()['takes']
+    assert [row['id'] for row in state['rows']] == [other, kept]
+    assert state['totals']['train'] == dict(takes=1, seconds=60.)
+    removed = panel.takes.root.with_name(panel.takes.root.name+'_removed')
+    assert state['removed'] == 'runs/next_teleop_removed'
+    # The recording is kept, where training does not look for it.
+    assert (removed/gone/'next_raw/events.jsonl.gz').read_bytes() == b'recording'
+    assert not (panel.takes.root/gone).exists()
+    assert [path.parent.parent.name for path in panel.takes.root.rglob('training/manifest.json')] == ['take_001']
+    with pytest.raises(ValueError, match='not found'):
+        panel.submit(request)
+    # The last take of a session takes the session folder with it.
+    panel.submit(dict(request, take=other))
+    assert not (panel.takes.root/other).parent.exists() and (removed/other/'take.json').is_file()
+    # A take of the same name recorded and deleted later does not replace the first.
+    recorded(panel, take='take_002')
+    panel.takes.refresh()
+    panel.submit(request)
+    assert len(list((removed/gone).parent.glob('take_002*'))) == 2
+    assert [row['id'] for row in panel.status()['takes']['rows']] == [kept]
+
+
+def test_takes_are_not_deleted_while_teleop_runs(panel):
+    connect(panel)
+    name = recorded(panel)
+    panel.takes.refresh()
+    panel.submit(TELEOP)
+    with pytest.raises(ValueError, match='Teleop is running'):
+        panel.submit(dict(action='delete-take', take=name, confirmed=True))
+    assert (panel.takes.root/name).is_dir()
 
 
 def test_a_regenerated_gallery_needs_a_new_check(panel):
@@ -793,3 +862,36 @@ def test_compliance_console_arms_nothing_by_itself_and_reports_the_estimate():
     assert line['leashed'] == ['RJ2'] and line['dashboard'].endswith(':5000') and not line['panel_lost']
     held = json.loads(console.line(dict(state='hold', reason='operator', elapsed_s=5.)))
     assert held['hold_reason'] == 'operator' and line['hold_reason'] is None
+
+
+# --- teleop with force feedback -------------------------------------------------------
+
+def test_teleop_with_force_feedback_passes_the_model_and_gain(model, tmp_path):
+    model.submit(dict(TELEOP, feedback=True, checkpoint='runs/model_a/best.pt', feedback_gain=.15))
+    child = FakeChild.last
+    sys.path.insert(0, str(ROOT/'leader_tools'))
+    from run_leader_hardware import build_parser
+    parsed = build_parser().parse_args(child.command[2:])
+    assert parsed.feedback and parsed.arms == 'both' and parsed.feedback_gain == .15
+    assert parsed.checkpoint == tmp_path/'runs/model_a/best.pt'
+    assert json.loads((tmp_path/'panel.json').read_text())['checkpoint'] == 'runs/model_a/best.pt'
+    model.submit(dict(action='teleop-feedback', gain=.2))
+    model.submit(dict(action='teleop-feedback', enabled=False))
+    assert child.sent == ['feedback-gain 0.2', 'feedback-off']
+    with pytest.raises(ValueError, match='gain'):
+        model.submit(dict(action='teleop-feedback', gain=.9))
+
+
+@pytest.mark.parametrize('extra,message', [(dict(arms='left'), 'both arms'), (dict(checkpoint='runs/other/best.pt'), 'model'),
+                                           (dict(feedback_gain=.6), 'gain'), (dict(feedback_gain='x'), 'gain')])
+def test_force_feedback_needs_both_arms_a_listed_model_and_a_gain_in_range(model, extra, message):
+    with pytest.raises(ValueError, match=message):
+        model.submit({**TELEOP, 'feedback': True, 'checkpoint': 'runs/model_a/best.pt', 'feedback_gain': .1, **extra})
+    assert model.activity() is None
+
+
+def test_teleop_without_feedback_has_no_feedback_controls(model):
+    model.submit(TELEOP)
+    assert '--feedback' not in FakeChild.last.command
+    with pytest.raises(ValueError, match='force feedback'):
+        model.submit(dict(action='teleop-feedback', enabled=True))

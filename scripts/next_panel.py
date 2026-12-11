@@ -431,6 +431,10 @@ class ZeroCheck:
                     self.state['phase'] = 'active'
             elif kind in ('initializing', 'active', 'stopping', 'stopped', 'unconfirmed'):
                 self.state['phase'] = kind
+            elif kind == 'outside_limits':
+                # The arm was released past a limit; the page shows how far each joint still is.
+                self.state['limits_rad'] = [event['lower_rad'], event['upper_rad']]
+                self.state['position_rad'] = event['sdk_positions']
             elif kind == 'calibrated':
                 self.state['max_change_rad'] = event['max_change_rad']
                 self.update_device(self.state['side'], calibrated=True)
@@ -533,12 +537,18 @@ def session_error(output, child, asked):
 
 
 class Teleop:
-    """One leader session at a time, run by leader_tools/panel_teleop.py."""
+    """One leader session at a time, run by leader_tools/panel_teleop.py.
+
+    With force feedback the leader is pushed with the outside torque a NEXT model
+    estimates on the robot (leader_tools/force_feedback.py); both arms must follow.
+    """
 
     LIMITS = dict(max_speed=(.01, 1.), max_accel=(.05, 4.), align_j6_deg=(1., 30.), align_j7_deg=(1., 30.))
+    GAIN = (0., .5)
 
-    def __init__(self, args, present, takes):
+    def __init__(self, args, present, takes, checkpoints=lambda: [], remember=lambda **values: None):
         self.args, self.present, self.takes = args, present, takes
+        self.checkpoints, self.remember = checkpoints, remember
         self.child = None
         self.lock = threading.Lock()
         self.state = dict(phase='idle', status=None, error=None, output=None)
@@ -563,7 +573,24 @@ class Teleop:
                 raise ValueError(f'Invalid {name}') from None
             if not low <= values[name] <= high:
                 raise ValueError(f'{name} must be between {low:g} and {high:g}')
-        return dict(arms=arms, **values)
+        feedback = body.get('feedback') is True
+        if feedback:
+            if arms != 'both':
+                raise ValueError('Force feedback needs both arms: the estimator measures both')
+            if body.get('checkpoint') not in self.checkpoints():
+                raise ValueError('Select one of the listed models for force feedback')
+            values['feedback_gain'] = self.gain(body.get('feedback_gain'))
+            values['checkpoint'] = body['checkpoint']
+        return dict(arms=arms, feedback=feedback, **values)
+
+    def gain(self, value):
+        try:
+            value = float(value)
+        except (TypeError, ValueError):
+            raise ValueError('Invalid feedback gain') from None
+        if not (math.isfinite(value) and self.GAIN[0] <= value <= self.GAIN[1]):
+            raise ValueError(f'The feedback gain must be between {self.GAIN[0]:g} and {self.GAIN[1]:g}')
+        return value
 
     def start(self, body, urls, leader_port):
         settings = self.settings(body)
@@ -581,6 +608,10 @@ class Teleop:
         if settings['arms'] == 'both':
             # Allows takes; nothing is written before the first one starts.
             command += ['--record', str(self.takes.root/stamp)]
+        if settings['feedback']:
+            command += ['--feedback', '--checkpoint', str(ROOT/settings['checkpoint']),
+                        '--feedback-gain', repr(settings['feedback_gain'])]
+            self.remember(checkpoint=settings['checkpoint'])
         with self.lock:
             self.asked = False
             self.state = dict(phase='starting', status=None, error=None, output=str(output), settings=settings)
@@ -613,6 +644,15 @@ class Teleop:
         if name == 'cancel':
             self.asked = True
         self.child.send(name)
+
+    def feedback(self, body):
+        """Switch force feedback on or off, or change its gain, during a session started with it."""
+        if not self.busy() or not (self.state.get('settings') or {}).get('feedback'):
+            raise ValueError('Teleop is not running with force feedback')
+        if 'gain' in body:
+            self.child.send(f'feedback-gain {self.gain(body["gain"])!r}')
+        if 'enabled' in body:
+            self.child.send('feedback-on' if body['enabled'] is True else 'feedback-off')
 
 
 class Compliance:
@@ -752,6 +792,11 @@ class Takes:
         self.rows, self.exporting, self.error = [], None, None
         self.refresh()
 
+    @property
+    def removed(self):
+        """Where deleted takes go. Outside ``root``: training reads every exported take under it."""
+        return self.root.with_name(self.root.name+'_removed')
+
     def busy(self):
         return self.worker is not None and self.worker.is_alive()
 
@@ -776,6 +821,7 @@ class Takes:
                       for split in ('train', 'validation')
                       for rows in [[row for row in self.rows if row['split'] == split]]}
             return dict(rows=self.rows[:self.SHOWN], count=len(self.rows), totals=totals, root=os.path.relpath(self.root, ROOT),
+                        removed=os.path.relpath(self.removed, ROOT),
                         exporting=self.exporting if self.busy() else None, error=self.error)
 
     def export(self, name, split):
@@ -794,6 +840,24 @@ class Takes:
             export_training(self.root/name, split)
         except Exception as error:
             self.error = f'{name}: {error}'
+        self.refresh()
+
+    def delete(self, name):
+        """Take a take out of the list and out of the training data, exported or not.
+
+        Its folder moves to ``removed`` and is not erased: a recording on the robot cannot be
+        made again, and this is one click on a web page.
+        """
+        if next((row for row in self.rows if row['id'] == name), None) is None:
+            raise ValueError('This take was not found')
+        source, target = self.root/name, self.removed/name
+        if target.exists():
+            target = target.with_name(f'{target.name}_{datetime.now():%Y%m%d_%H%M%S_%f}')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        source.rename(target)
+        with suppress(OSError):
+            source.parent.rmdir()  # the session folder, once its last take has gone
+        self.error = None
         self.refresh()
 
 
@@ -914,9 +978,9 @@ class Panel:
         self.home = Home(args, plant, self.poses)
         self.zero = ZeroCheck(self.present, self.connection.update_device)
         self.takes = Takes(ROOT/'runs/next_teleop')
-        self.teleop = Teleop(args, self.present, self.takes)
         self.galleries = Galleries(args)
         self.compliance = Compliance(args, self.present, self.connection.settings, self.remember)
+        self.teleop = Teleop(args, self.present, self.takes, self.compliance.checkpoints, self.remember)
 
     def remember(self, **values):
         self.connection.settings.update(values)
@@ -1004,6 +1068,8 @@ class Panel:
             return self.teleop.command(action.removeprefix('teleop-'))
         if action in ('record-start', 'record-stop'):
             return self.teleop.record(action)
+        if action == 'teleop-feedback':
+            return self.teleop.feedback(body)
         if action in ('compliance-finish', 'compliance-cancel', 'compliance-hold', 'compliance-resume'):
             return self.compliance.send(action.removeprefix('compliance-'))
         with self.lock:
@@ -1022,6 +1088,10 @@ class Panel:
                 if body.get('confirmed') is not True:
                     raise ValueError('Operator confirmation is required')
                 self.takes.export(body.get('take'), body.get('split'))
+            elif action == 'delete-take':
+                if body.get('confirmed') is not True:
+                    raise ValueError('Operator confirmation is required')
+                self.takes.delete(body.get('take'))
             elif action == 'monitor':
                 # Observation only: no arm is taken and nothing is sent, so no confirmation.
                 self.seen = time.monotonic()

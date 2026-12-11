@@ -138,6 +138,16 @@ def load_split(source, role, names=None, history=50, dt=0.01,
 
 def validate_split_separation(train_source, val_source, train_records, val_records):
     train_info, val_info = manifest_info(train_source), manifest_info(val_source)
+    # Re-exporting one raw session with different alignment settings can produce
+    # different NPZ hashes. Inspect each exported take when a parent folder is used.
+    raw_train = {row['events_sha256'] for part in expand_source(train_source, 'train')
+                 for row in manifest_info(part).get('source_recordings', [])
+                 if row.get('events_sha256')}
+    raw_val = {row['events_sha256'] for part in expand_source(val_source, 'validation')
+               for row in manifest_info(part).get('source_recordings', [])
+               if row.get('events_sha256')}
+    if raw_train & raw_val:
+        raise ValueError('Training and validation share a raw recording, possibly exported differently.')
     if (train_info.get("seed") is not None
             and train_info.get("seed") == val_info.get("seed")):
         raise ValueError("Use different collection seeds for training and validation; "
