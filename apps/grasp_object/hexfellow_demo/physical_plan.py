@@ -108,6 +108,8 @@ def preview_pick(site, camera, *, reference=None, cancel=None):
                                tcp_offset_m=site.settings.tcp_offset_m, config=site.pick,
                                check_point=site.settings.check_point,
                                cancelled=cancel.is_set if cancel is not None else None)
+    plan["selected_tool"] = getattr(site, "selected_tool", reach["selected_tool"])
+    plan["tcp_offset_m"] = list(site.settings.tcp_offset_m)
     plan["verification"] = reach["verification"]
     plan["wrist_quaternion_xyzw"] = reach["wrist_quaternion_xyzw"]
     plan["approach_pitch_deg"] = reach["approach_pitch_deg"]

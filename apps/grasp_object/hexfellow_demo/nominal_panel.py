@@ -18,14 +18,15 @@ def _deployment_root(root):
 
 
 @contextmanager
-def nominal_mount_observer(root):
-    """Read-only Theta session returning samples in the original 40° URDF's base frame."""
+def nominal_mount_observer(root, *, head_profile=None, factory_path=None):
+    """Bracket a stereo snapshot with lift readings and resolve its camera mount."""
     import qpsolvers  # Deployment native-library import order.
     from hexfellow_deploy.robotics.hardware.whole_body import RobotMapping
     from .nominal_preview import urdf_camera_pose
     from .physical_site import panel_endpoint
     from .position_pick import stationary_lift
 
+    app_root = Path(root)
     root = _deployment_root(root)
     cfg = json.loads((root / "configs/local/panel.json").read_text())
     mapping = RobotMapping.load(root / cfg["mapping"])
@@ -33,14 +34,31 @@ def nominal_mount_observer(root):
         raise ValueError("The URDF camera pose requires a reviewed lift mapping")
     urdf = root / "robot_resources/urdf/maver_x4_gp80_zed_40deg.urdf"
 
+    @lru_cache(maxsize=2)
+    def candidate(size):
+        from .head_mount import Candidate
+        from .physical_site import local_path
+
+        return Candidate.load(local_path(head_profile, app_root), local_path(factory_path, app_root), size)
+
     @lru_cache(maxsize=4)
-    def pose(height):
+    def pose(height, size):
+        if head_profile:
+            return candidate(size).base_from_raw(urdf, height)
         return urdf_camera_pose(urdf, "zed_left_camera_frame_optical", height)
 
     with stationary_lift(panel_endpoint(cfg, "lift"), mapping, .002) as lift:
-        def read_mount():
+        def read_mount(eye_size=None):
             stamp, height = lift.read()
-            return stamp, height, pose(height)
+            # Capture size only becomes known when the camera replies. The
+            # first encoder sample brackets capture; only the second needs FK.
+            matrix = None if head_profile and eye_size is None else pose(height, eye_size)
+            if head_profile and eye_size is not None:
+                model = candidate(eye_size)
+                return stamp, height, matrix, dict(camera_mount_profile_sha256=model.profile_sha256,
+                                                   factory_sha256=model.factory_sha256,
+                                                   camera_serial=model.serial)
+            return stamp, height, matrix
         yield read_mount
 
 
@@ -117,7 +135,8 @@ def _stationary_snapshot(root, cancel):
 def preview_settings(path, label):
     """Use the installed tool for factory-stereo planning, including during commissioning."""
     from .controller import Config
-    from .hardware import PinchWorkspace, _point
+    from .hardware import PinchWorkspace
+    from .umi_tool import resolve_arm_tool
 
     site = json.loads(path.read_text()) if path is not None and path.is_file() else {}
     arm = site.get("arm", {})
@@ -127,7 +146,7 @@ def preview_settings(path, label):
         values.update({k: v for k, v in pick.items() if v is not None})
     config = Config(**values)
     side = arm.get("side", "right")
-    offset = None if arm.get("tcp_offset_m") is None else _point(arm["tcp_offset_m"])
+    offset, selected_tool = resolve_arm_tool(arm, preview=True)
     bounds = [arm.get(k) for k in ("workspace_min_m", "workspace_max_m")]
     if (bounds[0] is None) != (bounds[1] is None):
         raise ValueError("Supply both bounds of the pinch workspace.")
@@ -136,10 +155,10 @@ def preview_settings(path, label):
         if offset is None:
             raise ValueError("Supply the measured tool offset for the configured pinch workspace.")
         workspace = PinchWorkspace(side, offset, *bounds)
-    return config, side, offset, workspace
+    return config, side, offset, workspace, selected_tool
 
 
-def build_panel_preview(root, observation, cancel, *, site_path=None):
+def build_panel_preview(root, observation, cancel, *, site_path=None, head_profile=None):
     """Return a model-only trajectory to the physical pixel saved when the operator detected the object."""
     from .nominal_preview import build_preview
 
@@ -149,13 +168,19 @@ def build_panel_preview(root, observation, cancel, *, site_path=None):
         raise ValueError("Detect again to capture the exact stereo surface point for this target")
     if cancel.is_set():
         raise RuntimeError("Trajectory preview cancelled")
-    joints, lift_m, stamp = _stationary_snapshot(_deployment_root(root), cancel)
+    matrix = observation.get("T_base_from_raw_left")
+    source = observation.get("camera_mount_source")
     captured_height = observation.get("nominal_lift_m")
+    if head_profile and (source != "head_landmark_candidate" or matrix is None or
+                         observation.get("camera_mount_profile") != head_profile or captured_height is None):
+        raise ValueError("Detect again with the selected head calibration and stationary lift feedback.")
+    joints, lift_m, stamp = _stationary_snapshot(_deployment_root(root), cancel)
     if captured_height is not None and abs(captured_height - lift_m) > .002:
         raise ValueError("Lift height changed after detection. Detect and confirm a fresh object.")
-    config, side, offset, workspace = preview_settings(site_path, observation["label"])
+    config, side, offset, workspace, selected_tool = preview_settings(site_path, observation["label"])
     plan = build_preview(raw_left_xyz_m=raw, lift_m=lift_m, left_q_rad=joints[:7], right_q_rad=joints[7:],
-                         side=side, tcp_offset_m=offset, config=config,
+                         side=side, tcp_offset_m=offset, selected_tool=selected_tool, config=config,
+                         base_from_raw_left=matrix, camera_mount_source=source,
                          check_point=workspace.check_point if workspace else None, cancelled=cancel.is_set)
     plan["start_q_rad"] = joints
     plan["pick_config"] = asdict(config)
@@ -165,6 +190,10 @@ def build_panel_preview(root, observation, cancel, *, site_path=None):
     plan["target_snapshot"] = dict(label=observation.get("label"), raw_left_xyz_m=list(raw),
                                    pixel_rectified_uv=observation.get("pixel_rectified_uv"),
                                    camera_request_monotonic_s=observation.get("capture_monotonic_s"))
+    for field in ("eye_size_wh", "camera_serial", "factory_sha256", "camera_mount_source", "camera_mount_profile",
+                  "camera_mount_profile_sha256", "nominal_lift_m", "T_base_from_raw_left"):
+        if field in observation:
+            plan["target_snapshot"][field] = observation[field]
     plan["encoder_monotonic_s"] = stamp
     plan["scope"] = "Read-only URDF preview using the confirmed stereo surface and current stationary encoders. Requires the base, lift and object to stay fixed between detection and planning."
     return plan

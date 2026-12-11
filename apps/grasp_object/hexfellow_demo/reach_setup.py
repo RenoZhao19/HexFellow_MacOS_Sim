@@ -30,7 +30,9 @@ def _setup_candidates(plan, target, config):
     z_axis = Rotation.from_quat(plan["wrist_quaternion_xyzw"]).as_matrix()[:, 2]
     initial_pitch = degrees(atan2(-z_axis[0], -z_axis[2]))
 
-    heights = [ideal_height, ideal_height - .02, ideal_height + .02]
+    # Include a lower shoulder position within the six-trial budget. The
+    # bearing to the grasp alone does not account for elbow bend or tool offset.
+    heights = [ideal_height, ideal_height - .04, ideal_height + .04]
     if np.linalg.norm(delta) <= max_span:
         heights.insert(0, lift)
     for height in heights:
@@ -40,7 +42,11 @@ def _setup_candidates(plan, target, config):
         # Try modest variations about the bearing of the gripper toward the target.
         pitch = float(np.clip(5. * round(pitch / 5.), -60., 60.))
         yield height, pitch
-        yield height, pitch - 5. if pitch > 0. else pitch + 5.
+        # Try more tilt when lowering the shoulder and less tilt at its
+        # current height, where the hand starts farther above the target.
+        step = 5. if pitch >= 0. else -5.
+        alternate = pitch + step if height < lift else pitch - step
+        yield height, float(np.clip(alternate, -60., 60.))
 
 
 def find_reach_setup(plan, *, config=None, tcp_offset_m=None, check_point=None,
@@ -58,14 +64,20 @@ def find_reach_setup(plan, *, config=None, tcp_offset_m=None, check_point=None,
         report["status"] = "already_reachable"
         return report
     if config is None:
-        # A physical plan's grasp offsets and speed are part of the plan.
-        if "target_m" in plan or plan.get("selected_tool") == "specified pinch offset":
+        if "pick_config" in plan:
+            config = Config(**plan["pick_config"])
+        elif "target_m" in plan or plan.get("selected_tool") == "specified pinch offset":
             raise ValueError("Supply the physical pickup configuration for the setup search")
-        config = Config(speed_m_s=plan.get("peak_cartesian_speed_m_s", .025))
-    if tcp_offset_m is None and ("target_m" in plan or plan.get("selected_tool") == "specified pinch offset"):
-        tcp_offset_m = plan.get("tcp_offset_m")
-        if tcp_offset_m is None:
-            raise ValueError("Supply the mounted pinch offset for the physical plan")
+        else:
+            config = Config(speed_m_s=plan.get("peak_cartesian_speed_m_s", .025))
+    recorded_offset = plan.get("tcp_offset_m")
+    selected_tool = plan.get("selected_tool")
+    if tcp_offset_m is None:
+        tcp_offset_m = recorded_offset
+        if tcp_offset_m is None and ("target_m" in plan or selected_tool):
+            raise ValueError("The saved plan is missing its tool offset")
+    elif not np.array_equal(tcp_offset_m, recorded_offset):
+        selected_tool = None
     target = np.asarray(plan.get("target_base_xyz_m", plan.get("target_m")), dtype=float)
     if target.shape != (3,) or not np.isfinite(target).all():
         raise ValueError("A finite confirmed target in base coordinates is required")
@@ -88,7 +100,7 @@ def find_reach_setup(plan, *, config=None, tcp_offset_m=None, check_point=None,
                 return {"verification": {"passed": False, "stopped_at": "workspace", "reason": str(error)}}
         return build_base_preview(target_base_xyz_m=goal, lift_m=height,
                                   left_q_rad=q[:7], right_q_rad=q[7:], side=plan["side"],
-                                  tcp_offset_m=tcp_offset_m, config=pickup,
+                                  tcp_offset_m=tcp_offset_m, selected_tool=selected_tool, config=pickup,
                                   check_point=check_point, cancelled=cancelled)
 
     current_setup = float(plan["lift_m"]), float(config.approach_pitch_deg)

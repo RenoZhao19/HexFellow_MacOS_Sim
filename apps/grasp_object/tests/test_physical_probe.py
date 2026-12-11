@@ -43,7 +43,7 @@ class PhysicalProbeTests(unittest.TestCase):
         with TemporaryDirectory() as temporary:
             site = Path(temporary) / "probe.json"
             output = Path(temporary) / "run"
-            site.write_text(json.dumps({"arm": {"side": "right", "tcp_offset_m": [0.,0.,.03]}}))
+            site.write_text(json.dumps({"arm": {"side": "right", "tool_model": "umi_v1.1"}}))
             with patch("hexfellow_demo.physical_probe.panel_files", return_value=(root, panel, "m.json", "c.pt")), \
                  patch("hexfellow_deploy.robotics.hardware.whole_body.RobotMapping.load", return_value=mapping), \
                  patch("hexfellow_demo.next_force.next_monitor", return_value=nullcontext(source)), \

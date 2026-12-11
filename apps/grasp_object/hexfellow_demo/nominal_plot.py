@@ -2,7 +2,7 @@
 import numpy as np
 
 
-def write_nominal_plot(plan, output_path):
+def write_nominal_plot(plan, output_path, *, target_label="Detected bottle surface"):
     from matplotlib.backends.backend_agg import FigureCanvasAgg
     from matplotlib.figure import Figure
     from matplotlib.lines import Line2D
@@ -34,7 +34,7 @@ def write_nominal_plot(plan, output_path):
         Line2D([], [], color=path_color, lw=3, ls="--", label="Requested path"),
         Line2D([], [], color=trace_color, lw=2, label="Modeled tool path"),
         Line2D([], [], marker="+", ls="", color=target_color, markeredgewidth=2.0,
-               markersize=11, label="Detected bottle surface"),
+               markersize=11, label=target_label),
     ]
     fig.legend(handles=legend, loc="center left", bbox_to_anchor=(.06,.854),
                ncol=3, frameon=False, fontsize=10, labelcolor=muted)

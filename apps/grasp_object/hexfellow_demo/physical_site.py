@@ -7,6 +7,7 @@ from pathlib import Path
 from .controller import Config
 from .hardware import MaverSettings, PinchWorkspace
 from .physical_hand import HandSettings
+from .umi_tool import resolve_arm_tool
 
 
 @dataclass(frozen=True)
@@ -21,6 +22,7 @@ class PhysicalSite:
     left_url: str
     right_url: str
     theta_url: str
+    selected_tool: str = "specified pinch offset"
 
 
 def local_path(value, base):
@@ -51,10 +53,20 @@ class PlanningSite:
     left_url: str
     right_url: str
     theta_url: str
+    selected_tool: str = "specified pinch offset"
+
+
+def _site_tool(doc):
+    arm = doc.get("arm", {})
+    offset, label = resolve_arm_tool(arm)
+    doc["arm"] = {k: v for k, v in arm.items() if k not in ("tool_model", "tool_opening_deg")}
+    doc["arm"]["tcp_offset_m"] = offset
+    return label
 
 
 def load_plan_site(path):
     doc = json.loads(path.read_text())
+    selected_tool = _site_tool(doc)
     geometry = ("grasp_offset", "pregrasp_offset", "speed_m_s", "lift_height_m", "target_tol_m")
     required = [(section, name) for section, names in (("arm", PinchWorkspace.__dataclass_fields__),
                 ("pick", (*geometry, "label"))) for name in names if doc.get(section, {}).get(name) is None]
@@ -64,13 +76,15 @@ def load_plan_site(path):
     # The read-only preview can be used before commissioning force and grip control.
     pick = Config(**{k: v for k, v in doc["pick"].items() if v is not None})
     _, panel, mapping, _ = panel_files(doc, path.parent)
-    return PlanningSite(workspace, pick, mapping, *(panel_endpoint(panel, role) for role in ("left", "right", "lift")))
+    return PlanningSite(workspace, pick, mapping, *(panel_endpoint(panel, role) for role in ("left", "right", "lift")),
+                        selected_tool=selected_tool)
 
 
 def load_site(path):
     from .next_force import ForceLimits
 
     doc = json.loads(path.read_text())
+    selected_tool = _site_tool(doc)
     sections = {
         "arm": [f.name for f in fields(MaverSettings)],
         "umi": [f.name for f in fields(HandSettings)],
@@ -99,4 +113,4 @@ def load_site(path):
 
     return PhysicalSite(MaverSettings(**doc["arm"]), pick, limits, hand, mapping, checkpoint,
                         port, panel_endpoint(panel, "left"), panel_endpoint(panel, "right"),
-                        panel_endpoint(panel, "lift"))
+                        panel_endpoint(panel, "lift"), selected_tool=selected_tool)

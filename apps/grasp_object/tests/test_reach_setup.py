@@ -46,6 +46,16 @@ class ReachSetupTests(unittest.TestCase):
         self.assertEqual(args["config"].approach_pitch_deg, -50.)
         self.assertEqual(self.config.approach_pitch_deg, 0.)
 
+    def test_saved_offset_and_tool_label_survive_replanning(self):
+        from dataclasses import asdict
+        self.planner.return_value = self.trial(True)
+        for label, offset in [("nominal GP80 assembly TCP", [0, 0, 0]),
+                              ("mounted UMI CAD", [.01, .02, -.015])]:
+            self.plan.update(selected_tool=label, tcp_offset_m=offset, pick_config=asdict(self.config))
+            self.module.find_reach_setup(self.plan, candidates=[(.28, -50.)])
+            self.assertEqual(self.planner.call_args.kwargs["selected_tool"], label)
+            self.assertEqual(self.planner.call_args.kwargs["tcp_offset_m"], offset)
+
     def test_unsuitable_raised_target_is_omitted(self):
         self.planner.side_effect = [self.trial(True), self.trial(False)]
         result = self.module.find_reach_setup(self.plan, config=self.config, candidates=[(.28, -50.)])
@@ -78,6 +88,15 @@ class ReachSetupTests(unittest.TestCase):
         self.plan["verification"]["passed"] = True
         self.assertEqual(self.module.find_reach_setup(self.plan)["status"], "already_reachable")
         self.planner.assert_not_called()
+
+    def test_corrected_target_includes_lower_lift_and_steeper_pitch_within_budget(self):
+        self.plan.update(reach_bound={"shoulder_base_m":[.0694, -.1853, 1.3109],
+                                    "max_any_rotation_m":.831952},
+                         wrist_quaternion_xyzw=[.99584, -.04385, -.05027, -.06202])
+        target = [.52307, -.039928, .63419]
+        candidates = list(self.module._setup_candidates(self.plan, target, self.config))
+        self.assertTrue(any(abs(height - .26) < 1e-6 and pitch == -50.
+                            for height, pitch in candidates[:self.module.MAX_ATTEMPTS]))
 
     def test_initializer_proposes_reachable_scenario_without_using_raw_camera_point(self):
         self.plan.update(reach_bound={"shoulder_base_m":[.0694,-.1853,1.3109], "max_any_rotation_m":.82347},

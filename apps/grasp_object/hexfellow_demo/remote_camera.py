@@ -2,6 +2,7 @@
 
 import argparse
 from dataclasses import dataclass, replace
+from hashlib import sha256
 import json
 import math
 from pathlib import Path
@@ -65,7 +66,7 @@ def _check_live_jpeg(jpeg):
         raise ValueError("Invalid live camera JPEG")
 
 
-def _reply(camera, request, lift_m, factory_calibration=None):
+def _reply(camera, request, lift_m, factory_calibration=None, profile_sha256=None):
     started = time.monotonic()
     if request.get("operation") == "live_frame":
         if request.get("version") != 1:
@@ -80,7 +81,8 @@ def _reply(camera, request, lift_m, factory_calibration=None):
                 raise ValueError("Invalid live camera capture time")
             _check_live_jpeg(jpeg)
             age = max(0., started - captured)
-        return dict(version=1, operation="live_frame", label=label, jpeg_bytes=len(jpeg), age_at_request_s=age), jpeg
+        return dict(version=1, operation="live_frame", label=label, jpeg_bytes=len(jpeg),
+                    age_at_request_s=age, profile_sha256=profile_sha256), jpeg
 
     label, reference, radius = _request_fields(request)
     preview = request.get("preview", False)
@@ -101,7 +103,7 @@ def _reply(camera, request, lift_m, factory_calibration=None):
         raise ValueError("Oversized camera preview")
     preview_age = max(0., started - camera.preview_capture_s) if jpeg else None
     return dict(version=1, frame=FRAME, fixed_lift_m=lift_m, detection=detection,
-                factory_calibration=factory_calibration,
+                factory_calibration=factory_calibration, profile_sha256=profile_sha256,
                 visual=camera.preview_detection if jpeg else None,
                 jpeg_bytes=len(jpeg), preview_age_at_request_s=preview_age), jpeg
 
@@ -112,7 +114,8 @@ class _Handler(socketserver.StreamRequestHandler):
     def handle(self):
         try:
             data, jpeg = _reply(self.server.camera, _read(self.rfile), self.server.lift_m,
-                                getattr(self.server, "factory_calibration", None))
+                                getattr(self.server, "factory_calibration", None),
+                                getattr(self.server, "profile_sha256", None))
         except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
             data, jpeg = {"error": str(exc)[:500]}, b""
         try:
@@ -134,6 +137,7 @@ class RemoteCamera:
     read_lift: Callable[[], tuple[float, float]] | None = None
     max_age_s: float = 1.0
     expected_factory_calibration: str | None = None
+    expected_profile_sha256: str | None = None
 
     def __post_init__(self):
         if type(self.port) is not int or not 1 <= self.port <= 65535:
@@ -215,6 +219,9 @@ class RemoteCamera:
             return None
         if "error" in response:
             raise RuntimeError(f"Vision host: {response['error']}")
+        if self.expected_profile_sha256 is not None and response.get("profile_sha256") != self.expected_profile_sha256:
+            raise RuntimeError("The camera service has a different physical calibration. "
+                               "Restart it with the reviewed UVC profile and detect again.")
         return response, jpeg
 
     def _fetch(self, label, reference, max_distance_m, *, preview):
@@ -261,6 +268,8 @@ class RemoteCamera:
                         not _number(visual.get("capture_monotonic_s"))):
                     raise ValueError("Invalid factory stereo surface point in snapshot")
         lift_m = response["fixed_lift_m"]
+        if self.expected_profile_sha256 is not None and lift_m is None:
+            raise RuntimeError("The selected physical UVC profile requires a calibrated lift height")
         if lift_m is not None:
             if before is None:
                 if preview:
@@ -286,7 +295,7 @@ class RemoteCamera:
         return Observation(label, tuple(position), depth, confidence, captured), visual, jpeg
 
 
-def serve(camera, port, lift_m=None, *, factory_calibration=None):
+def serve(camera, port, lift_m=None, *, factory_calibration=None, profile_sha256=None):
     # A single handler serializes access to the detector and its frame cursor.
     class VisionServer(socketserver.TCPServer):
         allow_reuse_address = True
@@ -294,6 +303,7 @@ def serve(camera, port, lift_m=None, *, factory_calibration=None):
     with VisionServer(("127.0.0.1", port), _Handler) as server:
         server.camera, server.lift_m = camera, lift_m
         server.factory_calibration = factory_calibration
+        server.profile_sha256 = profile_sha256
         print(f"YOLO observation service listening on 127.0.0.1:{server.server_address[1]}", flush=True)
         server.serve_forever()
 
@@ -349,6 +359,7 @@ def main(argv=None):
         if args.confidence is None:
             args.confidence = .25 if args.uvc_device is not None else .6
         lift_m = None
+        profile_sha256 = None
         if args.run is not None:
             import yaml
             interface = yaml.safe_load((args.run / "config.yaml").read_text())["interface"]
@@ -363,7 +374,9 @@ def main(argv=None):
             source = fixed_lift_camera(calib, str(args.weights), args.confidence)
         elif args.uvc_calibration is not None:
             from .uvc_camera import CalibratedStereo, mac_usb_camera
-            stereo = CalibratedStereo(json.loads(args.uvc_calibration.read_text()))
+            raw_profile = args.uvc_calibration.read_bytes()
+            stereo = CalibratedStereo(json.loads(raw_profile))
+            profile_sha256 = sha256(raw_profile).hexdigest()
             lift_m = stereo.lift_m
             source = mac_usb_camera(stereo, str(args.weights), args.confidence)
         elif args.uvc_factory_calibration is not None:
@@ -375,7 +388,7 @@ def main(argv=None):
             source = usb_preview_camera(args.uvc_device, args.uvc_size, str(args.weights), args.confidence)
         with source as detector:
             serve(detector, args.port, lift_m, factory_calibration=args.uvc_factory_calibration.name
-                  if args.uvc_factory_calibration else None)
+                  if args.uvc_factory_calibration else None, profile_sha256=profile_sha256)
     except KeyboardInterrupt:
         return 130
     except (ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError) as exc:

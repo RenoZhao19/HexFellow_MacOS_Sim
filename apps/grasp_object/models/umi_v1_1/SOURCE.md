@@ -1,0 +1,7 @@
+# UMI v1.1 actuated gripper
+
+These are the team's November 26, 2026 exports. The original Onshape package (URDF, launch file and mesh dependencies) is in `v1.1-raw.zip`. The two MJCFs and all 198 referenced mesh files are under `mujoco`. The original mounting notes and jaw conventions are in [README.txt](README.txt). File hashes are listed in [SHA256SUMS](SHA256SUMS). [Team source folder](https://drive.google.com/drive/folders/13xsVrGMEbWeuIPLTfHpLCHHojfH_Mas2)
+
+The pickup application registers the gripper root on X7 link 7 using the bracket fit in the team's drawing. In link-7 axes its origin is (−52, 0, 71) mm. Gripper +X points along −Y7, +Y along −Z7, and +Z along +X7. This fit assumes the HexFellow wrist bracket with the GP80 adapter plate removed. The robot URDF supplies the remaining transform from link 7 to the deployment tool frame. The right closed reference in that tool frame is (−55.678, −0.021, 126.801) mm.
+
+The default grasp reference is the named CAD site `tcp_fixed` at zero shear. For a configured contact opening, the application follows the centroids of the two opposing pad surfaces as the finger hinges rotate. Their midpoint is a geometric target. Grip confirmation still comes from the two fingertip load cells. The planner evaluates reach with arm IK and FK. The standalone MJCFs model the hand linkages and pad contacts. Table and bottle clearances for a particular arm path need a scene-specific check.

@@ -3,6 +3,8 @@
   "checkpoint": "runs/next_hw_20261208_qv/best.pt",
   "arm": {
     "side": "right",
+    "tool_model": "umi_v1.1",
+    "tool_opening_deg": null,
     "tcp_offset_m": null,
     "workspace_min_m": null,
     "workspace_max_m": null,

@@ -76,7 +76,7 @@ def _locate_frames(folder, job):
     return chosen
 
 
-def _capture_with_encoders(camera, eye_size, cfg, root):
+def _capture_with_encoders(camera, eye_size, cfg, root, *, save_brackets=False):
     import numpy as np
     from hexfellow_deploy.robotics.hardware.position_stream import (
         MAX_START_VELOCITY_RAD_S, TargetSample, run_stream_hardware,
@@ -142,6 +142,14 @@ def _capture_with_encoders(camera, eye_size, cfg, root):
             raise RuntimeError("No fresh X7 and lift encoders near the stereo capture")
         observations.append(dict(joints_rad=joints.tolist(), lift_m=float(height), camera_request_s=start,
                                  camera_received_s=finish, encoder_earliest_s=early, encoder_latest_s=late))
+        if save_brackets:
+            before = [row for row in encoders if row[1] <= start and start-row[0] <= .1]
+            after = [row for row in encoders if row[0] >= finish and row[1]-finish <= .1]
+            if before and after:
+                observations[-1]["bracket"] = [
+                    dict(earliest_s=lo, latest_s=hi, joints_rad=q.tolist(), lift_m=float(h))
+                    for lo, hi, q, h in (before[-1], after[0])]
+
     return pairs, observations, mapping.sha256
 
 

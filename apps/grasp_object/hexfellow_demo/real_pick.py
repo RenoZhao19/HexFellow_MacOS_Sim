@@ -3,6 +3,7 @@ import argparse
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
+from hashlib import sha256
 from importlib.util import find_spec
 import json
 from math import dist
@@ -176,7 +177,13 @@ def execute(site_path, output, compliance=None):
     mapping = RobotMapping.load(site.mapping)
     if not mapping.effective_review.get("mapping_checked"):
         raise ValueError("Physical pickup requires the reviewed POSITION joint mapping")
-    camera = RemoteCamera(port=site.camera_port)
+    _, panel, _, _ = panel_files(json.loads(site_path.read_text()), site_path.parent)
+    profile_path = panel.get("grasp_uvc_calibration")
+    digest = None
+    if profile_path:
+        path = Path(__file__).resolve().parents[1] / Path(profile_path).expanduser()
+        digest = sha256(path.read_bytes()).hexdigest()
+    camera = RemoteCamera(port=site.camera_port, expected_profile_sha256=digest)
     print("Checking the stationary lift and a real bottle detection before opening the gripper.", flush=True)
     plan = preview_pick(site, camera)
     check = plan["verification"]

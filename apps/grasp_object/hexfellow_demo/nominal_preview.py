@@ -1,10 +1,12 @@
 """Offline, fixed-lift reach preview from a raw left-camera observation and an encoder snapshot."""
+from dataclasses import asdict
 from math import ceil
 from tempfile import TemporaryDirectory
 
 import numpy as np
 
 from .controller import Config, Segment
+from .umi_tool import resolve_arm_tool
 from .approach_orientation import WRIST_TOL_DEG, angular_error_deg, pitch_delta, set_pinch_goal
 
 
@@ -73,12 +75,13 @@ def _reach_bound(urdf, fk, side, tip_in_tool, goals, approach_pitch_deg):
 
 
 def build_preview(*, raw_left_xyz_m, lift_m, left_q_rad, right_q_rad, side="right",
-                  tcp_offset_m=None, config=None, check_point=None, cancelled=None):
+                  tcp_offset_m=None, selected_tool=None, config=None, check_point=None, cancelled=None,
+                  base_from_raw_left=None, camera_mount_source=None):
     """Generate Cartesian targets and evaluate their fixed-orientation IK with ideal tracking.
 
-    raw_left_xyz_m is a visible bottle surface. The default proxy pinch center is
-    the assembly's nominal TCP. A supplied TCP offset is a vector from it to the
-    UMI pinch center expressed in the TCP's axes. Outputs contain no motor commands.
+    raw_left_xyz_m is a visible bottle surface. The default pinch center comes
+    from the UMI model. An explicit TCP offset is measured from the deployment
+    assembly TCP in its axes. Outputs contain no motor commands.
     """
     import qpsolvers  # Load native solver libraries before Pinocchio.
     from hexfellow_deploy.robot.assembly import load_assembly
@@ -89,20 +92,29 @@ def build_preview(*, raw_left_xyz_m, lift_m, left_q_rad, right_q_rad, side="righ
         raise ValueError("The target must lie in front of the left camera")
     assembly = load_assembly(PROJECT_ROOT / "configs/robot/maver_gp80.yaml")
     frame = assembly["camera"]["optical_frame"]
-    base_from_camera = urdf_camera_pose(PROJECT_ROOT / URDF, frame, lift_m)
+    if base_from_raw_left is None:
+        if camera_mount_source == "head_landmark_candidate":
+            raise ValueError("The candidate calibration requires its captured camera transform.")
+        base_from_camera = urdf_camera_pose(PROJECT_ROOT / URDF, frame, lift_m)
+    else:
+        from .perception import _check_transform
+
+        base_from_camera = np.asarray(base_from_raw_left, dtype=float)
+        _check_transform(base_from_camera.tolist())
     target = base_from_camera[:3, :3] @ raw + base_from_camera[:3, 3]
     plan = build_base_preview(target_base_xyz_m=target, lift_m=lift_m,
                               left_q_rad=left_q_rad, right_q_rad=right_q_rad, side=side,
-                              tcp_offset_m=tcp_offset_m, config=config or Config(speed_m_s=.025),
+                              tcp_offset_m=tcp_offset_m, selected_tool=selected_tool, config=config or Config(speed_m_s=.025),
                               check_point=check_point, cancelled=cancelled)
     plan.update(camera_frame=frame, raw_left_xyz_m=raw.tolist(),
+                camera_mount_source=camera_mount_source or "urdf_mount",
                 camera_base_xyz_m=base_from_camera[:3, 3].tolist(),
                 T_base_from_raw_left=base_from_camera.tolist())
     return plan
 
 
 def build_base_preview(*, target_base_xyz_m, lift_m, left_q_rad, right_q_rad, side,
-                       tcp_offset_m, config, check_point=None, cancelled=None):
+                       tcp_offset_m, config, selected_tool=None, check_point=None, cancelled=None):
     """Verify the configured pickup waypoints from a base-frame target and measured joints."""
     import qpsolvers  # Must precede Pink/Pinocchio shared libraries.
     from hexfellow_deploy.next.hardware_cartesian import FixedGoalAdmittance
@@ -116,7 +128,9 @@ def build_base_preview(*, target_base_xyz_m, lift_m, left_q_rad, right_q_rad, si
     target = _vector(target_base_xyz_m, 3, "Target in robot base")
     q = np.r_[_vector(left_q_rad, 7, "Left joints"), _vector(right_q_rad, 7, "Right joints")]
     q_start = q.copy()
-    offset = np.zeros(3) if tcp_offset_m is None else _vector(tcp_offset_m, 3, "Pinch offset")
+    if tcp_offset_m is None:
+        tcp_offset_m, selected_tool = resolve_arm_tool({"side": side}, preview=True)
+    offset = _vector(tcp_offset_m, 3, "Pinch offset")
     urdf = PROJECT_ROOT / URDF
     assembly = load_assembly(PROJECT_ROOT / "configs/robot/maver_gp80.yaml")
     fk = Kinematics(urdf, assembly)
@@ -141,7 +155,7 @@ def build_base_preview(*, target_base_xyz_m, lift_m, left_q_rad, right_q_rad, si
                         max_arm_joint_speed_rad_s=0., orientation_tol_deg=WRIST_TOL_DEG,
                         position_tol_m=config.position_tol_m)
     plan = dict(side=side, urdf=URDF, lift_m=float(lift_m),
-                selected_tool="nominal GP80 assembly TCP" if tcp_offset_m is None else "specified pinch offset",
+                selected_tool=selected_tool or "specified pinch offset", pick_config=asdict(config),
                 nominal_tcp_in_tool_m=assembly["gripper"]["tcp_in_tool_m"],
                 tcp_offset_m=offset.tolist(), target_definition="observed bottle surface",
                 target_base_xyz_m=target.tolist(),

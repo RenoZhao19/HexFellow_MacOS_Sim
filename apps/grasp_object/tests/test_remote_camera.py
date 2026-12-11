@@ -133,6 +133,23 @@ class RemoteCameraTests(unittest.TestCase):
                        [1., 1., 1.+duration, 1.+duration]):
                 return camera.observe("bottle", ref)
 
+    def test_reviewed_camera_profile_binds_every_target_and_survives_lift_binding(self):
+        expected = "ab" * 32
+        read_lift = lambda: (time.monotonic(), .3)
+        camera = RemoteCamera(expected_profile_sha256=expected).with_lift_reader(read_lift)
+        reply = dict(version=1, frame=FRAME, fixed_lift_m=.3, detection=dict(label="bottle",
+                     position_m=[.5, .3, .7], depth_m=.6, confidence=.8, age_at_request_s=0.))
+        for digest in (expected, "cd" * 32, None):
+            with self.subTest(digest=digest):
+                client, peer = socket.socketpair()
+                with closing(peer), closing(client), patch("socket.create_connection", return_value=client):
+                    peer.sendall(_encode(dict(reply, profile_sha256=digest)))
+                    if digest == expected:
+                        self.assertEqual(camera.observe("bottle").position, (.5, .3, .7))
+                    else:
+                        with self.assertRaisesRegex(RuntimeError, "different physical calibration"):
+                            camera.observe("bottle")
+
     def test_factory_preview_rejects_stale_service_and_invalid_range(self):
         jpeg = b"\xff\xd8stereo\xff\xd9"
         visual = dict(label="bottle", box_xyxy=[1, 2, 3, 4], confidence=.8, depth_m=.75, range_m=.86)

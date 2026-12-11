@@ -13,7 +13,7 @@ The 2D preview requests 1280 × 720 per eye, falling back to 672 × 376 when HD 
 
 Set `grasp_uvc_factory_calibration` in `configs/local/panel.json` to the path of the mounted ZED's factory `SN….conf`. Paths can be absolute or relative to `apps/grasp_object`. With the local panel restarted, open **Grasp Object**, enter `bottle` and click **Detect with YOLO**. The snapshot reports **Lens distance** from the left camera to the visible object surface and **Optical depth** along the camera axis, both in metres. The left-eye overlay continues between snapshots. The camera needs a textured region visible in both eyes for a depth reading.
 
-With the original fixed 40° bracket, the panel uses the URDF camera transform and reads the stationary lift around the capture to estimate Base X/Y/Z. **Confirm and plan** uses that saved point and the current arm encoders for a model preview. Keep the base, lift and target fixed between detection and planning.
+With `grasp_head_calibration` set, the panel uses the archived ZED 2i lift-to-camera estimate for the serial in the matching factory file. It reads the stationary lift around the capture to estimate base X/Y/Z. The preview assumes that the factory OpenCV rectified-left axes align with the upstream SDK rectified-left axes. Without a head profile, older configurations use the URDF camera mount. **Confirm and plan** uses that saved point and the current arm encoders for a model preview. Keep the base, lift and target fixed between detection and planning.
 
 For physical pickup, once the camera mount has been surveyed, set `grasp_uvc_calibration` to the full measured stereo-and-base JSON below. This setting takes precedence. Planning for physical pickup requires a confirmed robot-base target, the stationary lift encoder and the measured physical site settings.
 
@@ -34,6 +34,27 @@ Use `--uvc-calibration /path/to/measured-stereo.json` in place of `--uvc-device 
 
 The service rectifies both images, matches horizontal disparity in both directions and computes metric optical depth. It rejects weak image texture, inconsistent matches and points outside the specified range. An opaque bottle with detail across the grasp region helps stereo matching. For a stationary camera-only check, run `.vision-venv/bin/python -m hexfellow_demo.remote_camera probe --label bottle --lift-m MEASURED_HEIGHT`. For robot control the client checks the actual lift encoder around each capture. Validate several measured bottle positions before using a target on the arm. [OpenCV stereo calibration](https://docs.opencv.org/4.x/d9/d0c/group__calib3d.html) · [ZED 2i USB support](https://support.stereolabs.com/articles/7166665108-can-i-use-the-zed-without-cuda)
 
+
+## Verify the robot-mounted ZED without table tags
+
+The supplied head calibration for serial 32701991 maps the SDK rectified left optical frame into the moving lift frame. The preview composes the live lift FK, the supplied mount pose and the native-mode factory rectification. At the capture height it freezes this complete transform with the confirmed target. The historical fit is provisional. The physical pickup accepts a locally reviewed UVC profile at its checked lift height. [Upstream calibration and results](https://github.com/ZiWang1105/hexfellow-deploy-106/blob/main/calibration/config/camera/camera_parameters_20261008.json#L157-L252)
+
+From `apps/grasp_object`, stop the panel live camera if running. Park the arm and lift so that points of known geometry on the installed robot are visible in both eyes. The capture reads synchronized arm and lift encoders and saves the raw stereo pair. Close any other program commanding the arms during capture.
+
+```sh
+../../.venv/bin/python -m hexfellow_demo.arm_landmark_capture capture runs/head-check-01
+../../.venv/bin/python -m hexfellow_demo.arm_landmark_capture pick runs/head-check-01 --references /path/to/identified-landmarks.json
+```
+
+The reference file contains a documented source, `physically_identified: true` and a `landmarks` array with a feature name (`name`), URDF link (`frame`) and identified point in local metres (`xyz_m`) for each physical feature. The picker uses FK to obtain base XYZ. Click the same features in both raw images. For a diagnostic overlay check, `--feature-ids 7 8 9 10` selects the archived elbow and wrist screw estimates; their original CAD matches were approximate.
+
+Check the unchanged transform on references spread across the intended grasp area, including an independent check. For one independently located feature checked in several poses, take separate stationary captures at the same lift and pass the capture folders together. Supply the position tolerance for the actual grasp and the independently verified optical depth range. The command writes a new calibration only when the geometric checks pass.
+
+```sh
+../../.venv/bin/python -m hexfellow_demo.head_mount verify runs/head-check-01 --factory ../../configs/local/SN32701991.conf --max-error-mm TOLERANCE --verified-depth-range-m NEAR FAR --output ../../configs/local/zed-head-verified.json
+```
+
+Review the per-point errors and choose the output with `grasp_uvc_calibration` in `configs/local/panel.json`. Restart the panel and detect again. The camera service identifies the exact calibration it loaded. Physical detection, planning, and pickup require matching calibration and current lift feedback. Moving the parked base to another table at the same lift height uses the same profile and a fresh detection. A large validation error calls for checking the reference points and calibrating the installed mount. If the candidate fails, capture four or more independently identified landmarks in one new stereo pair. For features named A, B, C and D, add `--fit A --fit B --fit C` to the marker-free pick command above and leave D as an independent check. Run the `survey_pose solve` command below with that capture folder to fit the installed mount. Keep the grasp tolerance fixed.
 
 ## Survey the camera mount with a ruler
 

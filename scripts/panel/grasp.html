@@ -221,11 +221,9 @@
     const ready = editable && sameLabel && status?.can_start;
     $('checks').disabled = !ready;
     $('start-pickup').disabled = !ready || !checks.every(box => box.checked);
-    const nominalPreview = status?.plan_mode === 'urdf_preview';
-    $('start-note').hidden = !nominalPreview;
-    $('start-note').textContent = nominalPreview
-      ? 'Factory stereo gives a model preview. For physical pickup, load the measured camera-to-base calibration and the pickup site settings for the mounted arm and gripper, then detect the object again.'
-      : '';
+    const pickupSetup = status?.pickup_setup || [];
+    $('start-note').hidden = pickupSetup.length === 0;
+    $('start-note').textContent = pickupSetup.join(' ');
     $('stop-pickup').disabled = stopping || !(phase === 'running' || phase === 'holding' || pending === 'start');
     $('supported').disabled = !online || !!pending || stopping || !status?.can_support;
     $('support-note').hidden = !status?.can_support;
@@ -290,7 +288,9 @@
     ['target-x','target-y','target-z'].forEach((id,i) => { $(id).textContent = metric(target?.[i]); });
     $('depth-note').hidden = !data.observation || xyz(observation.position);
     $('depth-note').textContent = xyz(modeledTarget)
-      ? 'Base XYZ uses the 40° URDF camera mount and the lift encoder.'
+      ? (observation.camera_mount_source === 'head_landmark_candidate'
+        ? 'Base XYZ uses the provisional ZED landmark calibration and stationary lift feedback.'
+        : 'Base XYZ uses the 40° URDF camera mount and the lift encoder.')
       : (xyz(observation.raw_left_xyz_m)
         ? (observation.nominal_position_error || 'Stereo point captured. Base XYZ needs a stationary lift reading.')
         : 'Detect again with a clear stereo view of the object to get its surface point.');

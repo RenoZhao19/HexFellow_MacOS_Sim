@@ -61,9 +61,13 @@ class LocalVision:
             return self._camera(port, cancel)
 
     def _camera(self, port, cancel):
+        from hashlib import sha256
         cfg, root = self.config, self.root
         factory = cfg.get("grasp_uvc_factory_calibration") if not cfg.get("grasp_uvc_calibration") else None
-        client = RemoteCamera(port, expected_factory_calibration=Path(factory).name if factory else None)
+        profile = cfg.get("grasp_uvc_calibration")
+        digest = sha256(local_path(profile, root).read_bytes()).hexdigest() if profile else None
+        client = RemoteCamera(port, expected_factory_calibration=Path(factory).name if factory else None,
+                              expected_profile_sha256=digest)
         if self.ready(port):
             return client
         python = root / ".vision-venv/bin/python"
@@ -219,26 +223,42 @@ class GraspPanel:
         self.data = dict(phase="idle", label="", compliance=True, observation=None, preview_image=None,
                          plan=None, state=None, error="", message="", can_support=False)
 
+    @staticmethod
+    def _has_surface(observation):
+        point = observation.get("raw_left_xyz_m")
+        depths = (observation.get("depth_m"), observation.get("range_m"))
+        return (all(type(v) in (int, float) and isfinite(v) and v > 0 for v in depths)
+                and isinstance(point, (list, tuple)) and len(point) == 3
+                and all(type(v) in (int, float) and isfinite(v) for v in point) and point[2] > 0)
+
     def _plan_mode(self, observation):
         if not observation:
             return None
         if observation.get("position") is not None:
             return "measured"
         cfg = self.vision.config
-        point = observation.get("raw_left_xyz_m")
-        depths = (observation.get("depth_m"), observation.get("range_m"))
-        if (cfg.get("grasp_uvc_factory_calibration") and not cfg.get("grasp_uvc_calibration")
-                and all(type(v) in (int, float) and isfinite(v) and v > 0 for v in depths)
-                and isinstance(point, (list, tuple)) and len(point) == 3
-                and all(type(v) in (int, float) and isfinite(v) for v in point) and point[2] > 0):
-            return "urdf_preview"
-        return None
+        if cfg.get("grasp_uvc_calibration") or not cfg.get("grasp_uvc_factory_calibration"):
+            return None
+        if not self._has_surface(observation):
+            return None
+        if cfg.get("grasp_head_calibration") and (
+                observation.get("camera_mount_profile") != cfg["grasp_head_calibration"] or
+                observation.get("T_base_from_raw_left") is None):
+            return None
+        return "urdf_preview"
 
     def status(self):
         with self.lock:
             phase = self.data["phase"]
             mode = self._plan_mode(self.data["observation"])
-            return dict(self.data, **self.live_view.status(), can_confirm=phase == "detected", plan_mode=mode,
+            cfg = self.vision.config
+            missing = []
+            if cfg.get("grasp_uvc_factory_calibration") and not cfg.get("grasp_uvc_calibration"):
+                missing.append("Verify the ZED camera-to-base transform and select its profile in panel.json.")
+            if not self.site_path.is_file():
+                missing.append(f"Save the mounted arm, bottle and gripper settings in {self.site_path.name}.")
+            return dict(self.data, **self.live_view.status(), pickup_setup=missing,
+                        can_confirm=phase == "detected", plan_mode=mode,
                         can_plan=mode is not None and phase in ("confirmed", "previewed", "unreachable"),
                         can_start=phase == "planned" and self.preview_site is not None)
 
@@ -345,6 +365,8 @@ class GraspPanel:
                     message = "Target confirmed."
                 elif state["plan_mode"] == "urdf_preview":
                     message = "Target confirmed. Plan trajectory checks this point against the URDF and current arm pose."
+                elif observation.get("nominal_position_error"):
+                    message = "Stereo target confirmed. " + observation["nominal_position_error"]
                 elif observation.get("range_m") is not None:
                     message = "Range confirmed. Restart the camera service and detect again to record a 3D stereo point."
                 else:
@@ -387,7 +409,9 @@ class GraspPanel:
             lift_context = stationary_lift(urls["lift"], RobotMapping.load(mapping_path),
                                            document.get("pick", {}).get("position_tol_m", .002))
         label = self.data["label"]
-        factory = self.vision.config.get("grasp_uvc_factory_calibration") and not self.vision.config.get("grasp_uvc_calibration")
+        cfg = self.vision.config
+        factory = cfg.get("grasp_uvc_factory_calibration") if not cfg.get("grasp_uvc_calibration") else None
+        head_profile = cfg.get("grasp_head_calibration") if factory else None
         with lift_context as lift, ExitStack() as session:
             if lift:
                 camera = camera.with_lift_reader(lift.read)
@@ -395,7 +419,8 @@ class GraspPanel:
             mount_error = ""
             if factory:
                 try:
-                    read_mount = session.enter_context(nominal_mount_observer(self.root))
+                    read_mount = session.enter_context(nominal_mount_observer(
+                        self.root, head_profile=head_profile, factory_path=factory))
                 except (ImportError, OSError, ValueError, KeyError, RuntimeError) as exc:
                     mount_error = str(exc)
             deadline = monotonic() + 10.
@@ -419,16 +444,29 @@ class GraspPanel:
                         message = "Stereo measured the selected object in the camera frame."
                     elif factory:
                         message = "Object detected. Reliable stereo depth was unavailable in this snapshot."
-                    if factory and self._plan_mode(info) == "urdf_preview":
+                    if cfg.get("grasp_uvc_calibration") and obs is not None:
+                        info["camera_profile_sha256"] = camera.expected_profile_sha256
+                    if factory and self._has_surface(info):
                         if before is not None:
                             try:
-                                after = read_mount()
+                                if head_profile:
+                                    size = info.get("eye_size_wh")
+                                    if (not isinstance(size, (list, tuple)) or len(size) != 2 or
+                                            any(type(n) is not int or n <= 0 for n in size)):
+                                        raise ValueError("Active ZED eye resolution is missing. Restart the vision service.")
+                                    after = read_mount(tuple(size))
+                                    info.update(camera_mount_profile=head_profile, **after[3])
+                                else:
+                                    after = read_mount()
                                 xyz = nominal_snapshot_position(info, before, after)
-                                info.update(nominal_base_xyz_m=xyz, nominal_lift_m=after[1])
-                            except (OSError, ValueError, RuntimeError) as exc:
+                                info.update(nominal_base_xyz_m=xyz, nominal_lift_m=after[1],
+                                            T_base_from_raw_left=after[2].tolist(),
+                                            camera_mount_source="head_landmark_candidate" if head_profile else "urdf_mount")
+                            except (ImportError, KeyError, OSError, ValueError, RuntimeError) as exc:
                                 mount_error = str(exc)
                         if "nominal_base_xyz_m" in info:
-                            message = "Target in the robot base frame estimated from stereo, the URDF mount and the stationary lift."
+                            mount_name = "provisional ZED landmark fit" if head_profile else "URDF mount"
+                            message = f"Base XYZ estimated from stereo, the {mount_name} and the stationary lift."
                         else:
                             info["nominal_position_error"] = mount_error or "Lift feedback unavailable."
                             message = f"Camera range measured. Robot-base XYZ unavailable. {info['nominal_position_error']}"
@@ -453,7 +491,8 @@ class GraspPanel:
     def _plan_nominal(self, observation):
         from .nominal_panel import build_panel_preview
 
-        plan = build_panel_preview(self.root, observation, self.cancel, site_path=self.site_path)
+        plan = build_panel_preview(self.root, observation, self.cancel, site_path=self.site_path,
+                                   head_profile=self.vision.config.get("grasp_head_calibration"))
         if self.cancel.is_set():
             return
         samples = plan.pop("samples")
@@ -479,13 +518,16 @@ class GraspPanel:
         bounds = plan.get("pinch_workspace")
         workspace = PinchWorkspace(**bounds) if bounds else None
         result = find_reach_setup(plan, config=Config(**plan["pick_config"]),
-                                  tcp_offset_m=workspace.tcp_offset_m if workspace else
-                                  (plan["tcp_offset_m"] if plan.get("selected_tool") != "nominal GP80 assembly TCP" else None),
                                   check_point=workspace.check_point if workspace else None,
                                   cancelled=self.cancel.is_set)
         if not self.cancel.is_set():
             plan["setup_search"] = result
             self.update(phase=phase, plan=plan, message="Setup search complete.")
+
+    def _check_camera_profile(self, camera, record):
+        if (self.vision.config.get("grasp_uvc_calibration") and
+                camera.expected_profile_sha256 != record.get("camera_profile_sha256")):
+            raise ValueError("Camera calibration changed. Detect and plan a fresh pickup.")
 
     def _plan(self, urls):
         if not self.site_path.is_file():
@@ -494,11 +536,15 @@ class GraspPanel:
         self._verify_setup(site, urls)
         document, _ = self._document()
         camera = self.vision.camera(document["camera"]["port"], self.cancel)
-        plan = preview_pick(site, camera, reference=self.data["observation"]["position"], cancel=self.cancel)
+        observation = self.data["observation"]
+        self._check_camera_profile(camera, observation)
+        plan = preview_pick(site, camera, reference=observation["position"], cancel=self.cancel)
+        if "camera_profile_sha256" in observation:
+            plan["camera_profile_sha256"] = observation["camera_profile_sha256"]
         plan["pick_config"] = asdict(site.pick)
         plan["pinch_workspace"] = asdict(site.settings)
         plan["tcp_offset_m"] = list(site.settings.tcp_offset_m)
-        plan["selected_tool"] = "configured UMI pinch point"
+        plan["selected_tool"] = site.selected_tool
         for waypoint in plan["waypoints"]:
             waypoint["xyz"] = waypoint["xyz_m"]
         check = plan["verification"]
@@ -525,7 +571,9 @@ class GraspPanel:
         if not mapping.effective_review.get("mapping_checked"):
             raise ValueError("Physical pickup requires a reviewed arm mapping")
         plan = self.data["plan"]
-        camera = SelectedTarget(self.vision.camera(site.camera_port, self.cancel), plan["target_m"], site.pick.target_tol_m)
+        calibrated_camera = self.vision.camera(site.camera_port, self.cancel)
+        self._check_camera_profile(calibrated_camera, plan)
+        camera = SelectedTarget(calibrated_camera, plan["target_m"], site.pick.target_tol_m)
         verify_plan_start(site, camera, plan, cancel=self.cancel)
         output = self.root / "runs" / datetime.now().strftime("panel_pick_%Y%m%d_%H%M%S_%f")
         output.mkdir(parents=True, exist_ok=False)

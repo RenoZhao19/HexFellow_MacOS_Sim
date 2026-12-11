@@ -298,6 +298,7 @@ class FactoryRangeCamera(_StereoUsbCamera):
             raw = self.stereo.raw_from_rectified[:3, :3] @ surface.rectified_xyz_m
             self.preview_detection.update(depth_m=surface.depth_m, range_m=surface.range_m,
                                           raw_left_xyz_m=raw.tolist(), pixel_rectified_uv=list(surface.pixel_uv),
+                                          eye_size_wh=list(self.stereo.size),
                                           capture_monotonic_s=started)
             cv2.drawMarker(bgr, surface.pixel_uv, (0, 180, 255), cv2.MARKER_CROSS, 13, 2)
         self.preview_capture_s = started

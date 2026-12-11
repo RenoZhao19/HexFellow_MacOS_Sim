@@ -108,6 +108,17 @@ class GraspPanelTests(unittest.TestCase):
         self.arm.assert_not_called()
         self.hand_context.assert_not_called()
 
+    def test_idle_panel_lists_missing_physical_setup_before_detection(self):
+        self.panel.vision.config["grasp_uvc_factory_calibration"] = "SN123.conf"
+        self.panel.site_path.unlink()
+        messages = self.panel.status()["pickup_setup"]
+        self.assertEqual(len(messages), 2)
+        self.assertIn("ZED", messages[0])
+        self.assertIn(self.panel.site_path.name, messages[1])
+        self.panel.vision.config["grasp_uvc_calibration"] = "verified.json"
+        self.assertEqual(self.panel.status()["pickup_setup"], messages[1:])
+        self.vision.assert_not_called()
+
     def test_image_only_confirmation_cannot_plan_or_start(self):
         self.camera.preview_details.return_value = (None, VISUAL, b"image bytes")
         status = self.detect()
@@ -153,7 +164,7 @@ class GraspPanelTests(unittest.TestCase):
                 self.assertEqual(state["plan"]["model_trace_m"], [list(START), list(TARGET)])
                 self.assertEqual(state["plan"]["waypoints"][1]["xyz"], list(TARGET))
                 self.assertNotIn("samples", state["plan"])
-                offline.assert_called_with(self.root, snapshot, self.panel.cancel, site_path=self.panel.site_path)
+                offline.assert_called_with(self.root, snapshot, self.panel.cancel, site_path=self.panel.site_path, head_profile=None)
                 with self.assertRaisesRegex(ValueError, "Cannot start"):
                     self.submit("start", READY)
         self.vision.assert_called_once()
@@ -196,8 +207,66 @@ class GraspPanelTests(unittest.TestCase):
         with patch("hexfellow_demo.nominal_panel.build_panel_preview", return_value=plan) as offline:
             self.submit("confirm", dict(plan_preview=True, capture_monotonic_s=123.))
             self.assertFalse(self.finished("previewed")["can_start"])
-            offline.assert_called_once_with(self.root, snapshot, self.panel.cancel, site_path=self.panel.site_path)
+            offline.assert_called_once_with(self.root, snapshot, self.panel.cancel, site_path=self.panel.site_path, head_profile=None)
         self.camera.preview_details.assert_called_once()
+        self.arm.assert_not_called()
+
+    def test_candidate_binds_the_bracketed_target_and_fails_closed_without_geometry(self):
+        import numpy as np
+
+        self.panel.vision.config.update(grasp_uvc_factory_calibration="SN123.conf",
+                                       grasp_head_calibration="head.json")
+        visual = dict(VISUAL, depth_m=.5, range_m=.51, raw_left_xyz_m=[0., .1, .5],
+                      capture_monotonic_s=20., eye_size_wh=[1280, 720])
+        self.camera.preview_details.return_value = None, visual, b"image"
+        matrix = np.eye(4)
+        matrix[:3, 3] = [1., 2., 3.]
+        metadata = dict(camera_mount_profile_sha256="a"*64, factory_sha256="b"*64, camera_serial="123")
+        def read(size=None):
+            if size is None:
+                return 19.9, .112, None
+            self.assertEqual(size, (1280, 720))
+            return 20.1, .112, matrix, metadata
+        self.mount.side_effect = None
+        self.mount.return_value = nullcontext(read)
+        state = self.detect()
+        observation = state["observation"]
+        self.assertEqual(observation["nominal_base_xyz_m"], [1., 2.1, 3.5])
+        self.assertEqual(observation["T_base_from_raw_left"], matrix.tolist())
+        self.assertEqual(observation["camera_mount_source"], "head_landmark_candidate")
+        self.assertEqual(observation["camera_mount_profile_sha256"], "a"*64)
+        self.assertEqual(state["plan_mode"], "urdf_preview")
+        self.assertFalse(state["can_start"])
+        self.submit("confirm")
+        self.assertTrue(self.panel.status()["can_plan"])
+        del visual["eye_size_wh"]
+        state = self.detect()
+        self.assertIsNone(state["plan_mode"])
+        self.assertIn("resolution", state["observation"]["nominal_position_error"])
+        self.submit("confirm")
+        self.assertFalse(self.panel.status()["can_plan"])
+
+    def test_camera_profile_change_blocks_plan_and_start(self):
+        from hexfellow_deploy.robotics.hardware.whole_body import RobotMapping
+        self.panel.vision.config["grasp_uvc_calibration"] = "profile.json"
+        self.stub("panel_files", return_value=(None, None, self.site.mapping, None))
+        self.camera.expected_profile_sha256 = "a"*64
+        with patch.object(RobotMapping, "load"):
+            self.detect()
+            self.submit("confirm")
+            self.camera.expected_profile_sha256 = "b"*64
+            self.submit("plan")
+            self.assertIn("calibration changed", self.finished("error")["error"])
+            self.preview.assert_not_called()
+            self.detect()
+            self.submit("confirm")
+            self.submit("plan")
+            self.assertEqual(self.finished("planned")["plan"]["camera_profile_sha256"], "b"*64)
+        self.native_fakes()
+        self.camera.expected_profile_sha256 = "c"*64
+        self.submit("start", READY)
+        self.assertIn("calibration changed", self.finished("error")["error"])
+        self.hand_context.assert_not_called()
         self.arm.assert_not_called()
 
     def test_detect_and_confirm_show_base_xyz_when_lift_brackets_capture(self):
@@ -251,7 +320,7 @@ class GraspPanelTests(unittest.TestCase):
         self.submit("confirm")
         entered = Event()
 
-        def cancel_preview(root, observation, cancel, *, site_path):
+        def cancel_preview(root, observation, cancel, *, site_path, head_profile=None):
             entered.set()
             if not cancel.wait(2):
                 raise RuntimeError("test did not cancel the plan")

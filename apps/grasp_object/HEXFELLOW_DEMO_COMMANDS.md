@@ -188,9 +188,53 @@ bash scripts/panel.sh
 
 For a physical leader driving *simulated* follower arms, use `bash scripts/leader.sh simulate --live --arms both --leader-mode position` from the Mac checkout. The EE106A bottle pickup has its own simulation launcher above. For other physical robot CLI modes, including passive monitoring, held-posture monitoring and joint or hand admittance, use the checkout's operator instructions and site-specific mapping and endpoints. [Hardware demo commands](../../docs/NEXT_HARDWARE_DEMOS.md) · [Leader force feedback](../../docs/LEADER_FORCE_FEEDBACK.md)
 
+## First physical bottle pickup
+
+1. Print the [US Letter bottle target](calibration/bottle-target-letter.pdf) at **Actual Size / 100%**. Check A to B is 16 cm center to center and A to C is 14 cm. Measure the bottle diameter at the intended pinch and the height from its bottom to that pinch. Keep those two values in centimetres.
+2. Park the base and lift. To reproduce the tested setup, use the same table location, the **42.2 cm lift encoder reading**, a stable **16.2 cm riser** under the bottle, and the right UMI hand on its documented bracket. Tape the sheet flat and level on the support with its center at the bottle spot and the arrow parallel to the robot's forward direction. Leave the bottle off during the capture.
+3. From the center of the front-left steering pivot, measure the forward, right and up offsets to tag A's center. Repeat independently for tag D. Use signed centimetres (left, back and down are negative). Forward and right are horizontal components, and up is the difference in heights between the two centers. Record **six numbers**. The sheet locates B and C; D checks the result. Stop the panel camera if it is streaming, then take the synchronized pair with the ZED on the Mac. This capture reads the lift and takes images.
+
+```sh
+cd /Users/renofbi/Desktop/Hexfellow/HexFellow_MacOS_Sim/apps/grasp_object
+survey="runs/table-survey-$(date +%Y%m%d_%H%M%S)"
+../../.venv/bin/python -m hexfellow_demo.survey_pose capture "$survey" --factory ../../configs/local/SN32701991.conf --read-lift
+```
+
+4. Run the following shell block in the same terminal. Enter the signed measurements in the order requested. For the solver, use the lab's allowable localization error for this grasp and the optical depths already verified for this demo setup. Tape distance along a slanted ray and optical depth are different quantities.
+
+```sh
+printf 'Tag A in cm (forward right up): '; read -r af ar au
+printf 'Tag D in cm (forward right up): '; read -r df dr du
+../../.venv/bin/python -m hexfellow_demo.survey_sheet "$survey" --a-cm "$af" "$ar" "$au" --d-cm "$df" "$dr" "$du"
+printf 'Allowed position error in mm: '; read -r tolerance
+printf 'Verified near and far optical depths in metres: '; read -r near_z far_z
+../../.venv/bin/python -m hexfellow_demo.survey_pose solve "$survey" --max-error-mm "$tolerance" --verified-depth-range-m "$near_z" "$far_z" --output "$survey/calibration.json"
+```
+
+5. Review the measured versus predicted result for D. If the solver reports a failure, recheck print scale, sheet alignment, pivot datum and the two measurements before taking a fresh capture. Once reviewed, point `grasp_uvc_calibration` in `configs/local/panel.json` at the absolute path of the new `calibration.json` and restart the panel.
+6. Put the bottle on the printed center. In robot-base axes, the intended pinch is **8 cm forward, 7 cm left, and the measured pinch height up** from tag A. Detect the bottle in the calibrated view. Set `pick.grasp_offset` to the intended pinch minus the detected surface point, in base-frame metres. For this fixed setup, check that a **fresh** plan puts the jaws at that measured center and height. Detection on the new sheet and a new IK pass verify whether the recorded setup still fits.
+7. Finish the site settings for the actual right hand. The template includes the UMI CAD geometry. Record the mounted board UID and shear direction, verified bottle opening/closing angles, pinch workspace, motion and force settings. Use the lab's measured values. The tested approach pitch for the recorded setup is `-50` degrees, and its pregrasp is 8 cm above the grasp. The panel's **Plan trajectory** previews the complete path. Its **Start pickup** executes the whole cycle; it has no hover-only button. Check the measured grasp XYZ, path clearance, and confirmed grip before lifting. The controller checks both pads at contact. [Site settings and driver checks](HARDWARE.md)
+
+```sh
+# From apps/grasp_object; preserve existing settings.
+cp -n physical_site.example.json physical_site.local.json
+../../.venv/bin/python -m hexfellow_demo.real_pick check --site physical_site.local.json
+```
+
+In **Grasp Object**, click **Detect with YOLO → Confirm target → Plan trajectory**. After a successful physical plan, select the compliance setting, complete the on-site checks, and click **Start pickup**.
+
+## Replay the recorded bottle with the UMI gripper
+
+Run from the repository root while the hardware is away. The input contains the recorded stereo point and arm and lift encoders. The replay checks the initial reach, searches for a reachable setup and saves its results in a new directory.
+
+```sh
+cd apps/grasp_object
+../../.venv/bin/python -m hexfellow_demo.replay_reach runs/umi_v11_bottle/recording.json --output runs/umi_bottle_replay_01
+```
+
 ## One-shot URDF trajectory preview
 
-With the base parked and a bottle visible, run this from the repository root. It reads the current lift, both X7 arm encoders and a fresh stereo detection. The check uses the original 40° camera frame and the nominal GP80 tool center, holds the initial wrist orientation and tests the requested waypoints offline. It writes the selected camera image, the encoder and vision inputs, a JSON trajectory and a plot in a new run directory. The result records any waypoint the solver could not reach. The arm and gripper stay stationary.
+With the base parked and a bottle visible, run this from the repository root. It reads the current lift, both X7 arm encoders and a fresh stereo detection. The check uses the original 40° camera frame and the selected UMI v1.1 nominal pinch point, holds the initial wrist orientation and tests the requested waypoints offline. It writes the selected camera image, the encoder and vision inputs, a JSON trajectory and a plot in a new run directory. The result records any waypoint the solver could not reach. The arm and gripper stay stationary.
 
 ```sh
 cd apps/grasp_object

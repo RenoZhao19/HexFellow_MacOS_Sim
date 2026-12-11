@@ -8,6 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from .physical_site import panel_endpoint, panel_files
+from .umi_tool import resolve_arm_tool
 
 
 def probe(path, output, seconds):
@@ -23,8 +24,9 @@ def probe(path, output, seconds):
         raise ValueError("--seconds must be positive and finite")
     document = json.loads(path.read_text())
     arm = document["arm"]
-    if arm.get("side") not in ("left", "right") or arm.get("tcp_offset_m") is None:
-        raise ValueError("Set arm.side and the measured arm.tcp_offset_m in the site file")
+    offset, tool = resolve_arm_tool(arm)
+    if arm.get("side") not in ("left", "right") or offset is None:
+        raise ValueError("Set arm.side and either arm.tool_model or arm.tcp_offset_m in the site file")
     root, panel, mapping_path, checkpoint = panel_files(document, path.parent)
     if not Path(hexfellow_deploy.__file__).resolve().is_relative_to(root):
         raise ValueError(f"Run with the deployment interpreter in {root}/.venv/bin")
@@ -44,7 +46,7 @@ def probe(path, output, seconds):
                              mapping=mapping_path, expected_mapping_sha256=mapping.sha256,
                              observe_motion=True, shadow_period_s=.01, max_seconds=seconds)
     state = None
-    estimator = NextPushForce(lambda: state, fk, arm["side"], arm["tcp_offset_m"], limits)
+    estimator = NextPushForce(lambda: state, fk, arm["side"], offset, limits)
     output.mkdir(parents=True, exist_ok=False)
     n = 0
     last_stamp = None
@@ -84,7 +86,7 @@ def probe(path, output, seconds):
 
         config.report = report
         tag = "site limits loaded" if limits else "force limits uncommissioned"
-        print(f"Read-only X7 force probe, {arm['side']} pinch, {tag}. "
+        print(f"Read-only X7 force probe, {arm['side']} pinch, {tool}, {tag}. "
               "Keep both arms still and untouched during bias capture.", flush=True)
         outcome = run_stream_hardware(config, monitor)
     print(f"Saved {n} distinct force readings in {output / 'pinch_force.jsonl'}", flush=True)
@@ -96,7 +98,7 @@ def probe(path, output, seconds):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--site", type=Path, required=True, help="Pickup site JSON with measured pinch offset")
+    parser.add_argument("--site", type=Path, required=True, help="Pickup site JSON with the installed tool geometry")
     parser.add_argument("--seconds", type=float, default=30., help="Observation duration after connecting")
     parser.add_argument("--output", type=Path, default=None, help="New directory for force readings and NEXT trace")
     args = parser.parse_args(argv)
