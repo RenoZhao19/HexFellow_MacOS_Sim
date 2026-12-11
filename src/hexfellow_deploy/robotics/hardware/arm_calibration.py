@@ -78,7 +78,9 @@ def calibration_session(device, tap, gate, command_type, stopped, heartbeat, rec
         row = preflight(tap, stopped, heartbeat, clock=clock, sleep=sleep)
         if row["calibrated"]:
             raise HardwareSafetyError("The arm is already calibrated; nothing was sent")
-        check_start(device, row)
+        # An uncalibrated arm past a joint limit cannot be released to carry it back, so it is
+        # calibrated where it is. No motor target is sent, and any change in its readings stops this.
+        check_start(device, row, within_limits=False)
         initial = np.asarray(row["pos"])
         acquire(device, tap, gate, stopped, heartbeat, record, initial, clock=clock, sleep=sleep, calibrated=False)
         until, since = clock()+CALIBRATE_TIMEOUT_S, None

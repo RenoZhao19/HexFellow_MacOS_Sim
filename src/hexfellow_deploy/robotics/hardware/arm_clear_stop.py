@@ -69,7 +69,11 @@ def clear_stop_api_type(base, gate):
 
 
 def check_clearable(device, row):
-    """The arm is free, healthy and at rest, stopped by nothing but a communication timeout."""
+    """The arm is free, healthy and at rest, stopped by nothing but a communication timeout.
+
+    It may read past a joint limit: an arm that timed out there has to be cleared before it can be
+    released and carried back, and the clear command sends no target and takes no control.
+    """
     stop = row["parking_stop"]
     if not stop:
         raise HardwareSafetyError("The arm is not stopped; nothing was sent")
@@ -77,7 +81,7 @@ def check_clearable(device, row):
         raise HardwareSafetyError(f"Only a communication timeout can be cleared here; the arm reports {stop}")
     if row["motor_states"] != ["normal"] * 7:
         raise HardwareSafetyError(f"motor_states={row['motor_states']}")
-    check_start(device, row)
+    check_start(device, row, within_limits=False)
 
 
 def clear_session(device, tap, gate, send, stopped, heartbeat, record, *, clock=time.monotonic, sleep=time.sleep):

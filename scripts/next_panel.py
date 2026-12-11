@@ -431,6 +431,10 @@ class ZeroCheck:
                     self.state['phase'] = 'active'
             elif kind in ('initializing', 'active', 'stopping', 'stopped', 'unconfirmed'):
                 self.state['phase'] = kind
+            elif kind == 'outside_limits':
+                # The arm was released past a limit; the page shows how far each joint still is.
+                self.state['limits_rad'] = [event['lower_rad'], event['upper_rad']]
+                self.state['position_rad'] = event['sdk_positions']
             elif kind == 'calibrated':
                 self.state['max_change_rad'] = event['max_change_rad']
                 self.update_device(self.state['side'], calibrated=True)

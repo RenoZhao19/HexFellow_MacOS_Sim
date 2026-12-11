@@ -237,6 +237,22 @@ def test_zero_check_tells_locked_refused_and_lost_apart(panel):
     assert run()[1]['phase'] == 'lost'
 
 
+def test_an_arm_released_past_a_limit_reports_its_limits_for_that_release_only(panel):
+    connect(panel)
+    panel.submit(dict(action='zero', side='left', confirmed=True))
+    low, high, q = [-1.2]*7, [2.]*7, [0., -1.23, 0., 0., 0., 0., 0.]
+    FakeChild.last.on_event(dict(event='outside_limits', sdk_positions=q, lower_rad=low, upper_rad=high))
+    state = panel.zero.status()
+    assert (state['limits_rad'], state['position_rad'], state['error']) == ([low, high], q, None)
+    FakeChild.last.on_event(dict(event='active'))
+    FakeChild.last.on_event(dict(event='sample', position_rad=[0.]*7))
+    assert panel.zero.status()['position_rad'] == [0.]*7 and panel.zero.status()['limits_rad'] == [low, high]
+    FakeChild.last.on_event(dict(event='stopped', error=None))
+    FakeChild.last.exit()
+    panel.submit(dict(action='zero', side='left', confirmed=True))
+    assert 'limits_rad' not in panel.zero.status()
+
+
 def test_calibration_runs_on_request_and_updates_the_check(panel):
     connect(panel)
     panel.connection.state['checks'] = {side: dict(device=dict(ok=True, calibrated=False)) for side in ('left', 'right')}

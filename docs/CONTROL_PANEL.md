@@ -86,8 +86,14 @@ three of `--left-url`, `--right-url` and `--theta-url` skips that step, as befor
 zero-torque session in `manual_release.py` rather than the vendor's
 `arm_release.py`: no download, no gripper command, no calibration, and refusal when
 the arm is owned, moving, uncalibrated or stopped. Support the arm until the page
-says it is locked again. If the page says the brake is not confirmed, do not let go;
-use the E-stop.
+says it is locked again. It is also the way back for an arm that stopped past a joint limit
+(a fast teleop motion into a limit can end there): Teleop and Trajectory refuse to start
+within 0.07 rad of a limit and nothing else lets the arm be moved, so Release starts there
+too, records `outside_limits`, and the page lists how far each joint still is from clear.
+Carry those joints back before locking, then run **Check**. If that arm also reads
+*Communication timeout* or *Not calibrated*, clear the timeout or calibrate it first: both
+accept an arm past a limit for the same reason, and Release refuses a stopped or
+uncalibrated arm. If the page says the brake is not confirmed, do not let go; use the E-stop.
 
 **Calibrate left/right arm** is for an arm that reads *Not calibrated*. The vendor SDK
 sends `calibrate` by itself whenever it holds such an arm, which is how running the
