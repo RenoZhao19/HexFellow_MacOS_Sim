@@ -359,7 +359,7 @@ class GraspPanel:
                             or not isfinite(stamp) or stamp != observation.get("capture_monotonic_s")):
                         raise ValueError("The selected stereo snapshot changed. Review the current detection before confirming.")
                     self.update(phase="confirmed")
-                    self._begin("planning", self._plan_nominal, dict(observation))
+                    self._begin("planning", self._plan_nominal, dict(observation), urls)
                     return
                 if observation.get("position") is not None:
                     message = "Target confirmed."
@@ -382,7 +382,7 @@ class GraspPanel:
             elif action == "plan" and state["can_plan"]:
                 if state["plan_mode"] == "urdf_preview":
                     self.update(plan=None)
-                    self._begin("planning", self._plan_nominal, dict(state["observation"]))
+                    self._begin("planning", self._plan_nominal, dict(state["observation"]), urls)
                 else:
                     self._begin("planning", self._plan, urls)
             elif action == "start" and state["can_start"]:
@@ -417,12 +417,14 @@ class GraspPanel:
                 camera = camera.with_lift_reader(lift.read)
             read_mount = None
             mount_error = ""
-            if factory:
+            if factory and urls.get("lift"):
                 try:
                     read_mount = session.enter_context(nominal_mount_observer(
-                        self.root, head_profile=head_profile, factory_path=factory))
+                        self.root, lift_url=urls["lift"], head_profile=head_profile, factory_path=factory))
                 except (ImportError, OSError, ValueError, KeyError, RuntimeError) as exc:
                     mount_error = str(exc)
+            elif factory:
+                mount_error = "Check and confirm the Lift on the Connection page, then detect again."
             deadline = monotonic() + 10.
             snapshot = None
             while monotonic() < deadline and not self.cancel.is_set():
@@ -459,7 +461,7 @@ class GraspPanel:
                                 else:
                                     after = read_mount()
                                 xyz = nominal_snapshot_position(info, before, after)
-                                info.update(nominal_base_xyz_m=xyz, nominal_lift_m=after[1],
+                                info.update(nominal_base_xyz_m=xyz, nominal_lift_m=after[1], nominal_lift_url=urls["lift"],
                                             T_base_from_raw_left=after[2].tolist(),
                                             camera_mount_source="head_landmark_candidate" if head_profile else "urdf_mount")
                             except (ImportError, KeyError, OSError, ValueError, RuntimeError) as exc:
@@ -488,10 +490,10 @@ class GraspPanel:
         if (urls.get("left"), urls.get("right"), urls.get("lift")) != (site.left_url, site.right_url, site.theta_url):
             raise ValueError("The site endpoints differ from the connection confirmed in the panel")
 
-    def _plan_nominal(self, observation):
+    def _plan_nominal(self, observation, urls):
         from .nominal_panel import build_panel_preview
 
-        plan = build_panel_preview(self.root, observation, self.cancel, site_path=self.site_path,
+        plan = build_panel_preview(self.root, observation, self.cancel, urls=urls, site_path=self.site_path,
                                    head_profile=self.vision.config.get("grasp_head_calibration"))
         if self.cancel.is_set():
             return

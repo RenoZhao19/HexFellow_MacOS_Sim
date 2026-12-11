@@ -252,7 +252,7 @@ class RobotMapping:
         position = float(vector([sdk_position], 1, "lift SDK position")[0])
         if self.data.get("lift_position_mode", "sdk") == "range_max_minus_sdk":
             position = high - position
-        return position + self.data["lift_zero_offset_m"]
+        return float(position + self.data["lift_zero_offset_m"])
 
     def physical_bounds(self, state):
         lift_range = state.health["theta"]["range"]

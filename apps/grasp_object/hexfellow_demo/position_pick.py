@@ -19,10 +19,11 @@ from .hardware import PinchControl, _point
 
 class FixedLift:
     """Thread-safe latest read of an independently sampled, stationary Theta."""
-    def __init__(self, device, mapping, tolerance_m):
+    def __init__(self, device, mapping, tolerance_m, *, startup_frame_available=None):
         self.device = device
         self.mapping = mapping
         self.tolerance = tolerance_m
+        self.startup_frame_available = startup_frame_available
         self.initial = self.sample = self.error = None
         self.stop = Event()
         self.ready = Event()
@@ -31,19 +32,25 @@ class FixedLift:
         previous = None
         try:
             while not self.stop.is_set():
+                # Discovery can see a single status before periodic reports start.
+                # Wait within stationary_lift's startup deadline for a fresh pair.
+                if (self.sample is None and self.startup_frame_available is not None
+                        and not self.startup_frame_available()):
+                    self.stop.wait(.01)
+                    continue
                 state = self.device.probe()  # SDK position getter consumes the new-data flag.
                 self.device._require_healthy(state)
                 height = self.mapping.lift_position(state["position_m"], state["position_range_m"])
                 if not isfinite(height):
                     raise RuntimeError("Invalid Theta height")
                 now = monotonic()
+                if self.initial is None:
+                    self.initial = height
+                if abs(height - self.initial) > self.tolerance:
+                    raise RuntimeError("Lift moved away from the parked pickup height")
                 # The next fresh sample arrived after the previous read consumed
                 # the flag. Its earliest possible host receipt is conservative.
-                if previous is not None:
-                    if self.initial is None:
-                        self.initial = height
-                    if abs(height - self.initial) > self.tolerance:
-                        raise RuntimeError("Lift moved away from the parked pickup height")
+                if previous is not None and (self.sample is not None or now - previous < .1):
                     self.sample = previous, height
                     self.ready.set()
                 previous = now
@@ -73,7 +80,8 @@ def stationary_lift(theta_url, mapping, tolerance_m):
                                      enable_kcp=False, local_port=0)
     try:
         sdk = _wait_for_device(api, robot_types[spec.expected_robot_type], 5., endpoint_name="theta")
-        monitor = FixedLift(ThetaConsoleDevice(spec, sdk, command_type, .15), mapping, tolerance_m)
+        monitor = FixedLift(ThetaConsoleDevice(spec, sdk, command_type, .15), mapping, tolerance_m,
+                            startup_frame_available=sdk.has_new_data)
         thread = Thread(target=monitor.collect, name="pickup-theta", daemon=True)
         thread.start()
         try:

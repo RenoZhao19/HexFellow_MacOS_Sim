@@ -18,17 +18,19 @@ def _deployment_root(root):
 
 
 @contextmanager
-def nominal_mount_observer(root, *, head_profile=None, factory_path=None):
+def nominal_mount_observer(root, *, lift_url=None, head_profile=None, factory_path=None):
     """Bracket a stereo snapshot with lift readings and resolve its camera mount."""
     import qpsolvers  # Deployment native-library import order.
     from hexfellow_deploy.robotics.hardware.whole_body import RobotMapping
     from .nominal_preview import urdf_camera_pose
-    from .physical_site import panel_endpoint
     from .position_pick import stationary_lift
 
     app_root = Path(root)
     root = _deployment_root(root)
     cfg = json.loads((root / "configs/local/panel.json").read_text())
+    if lift_url is None:
+        from .physical_site import panel_endpoint
+        lift_url = panel_endpoint(cfg, "lift")
     mapping = RobotMapping.load(root / cfg["mapping"])
     if not mapping.effective_review.get("mapping_checked"):
         raise ValueError("The URDF camera pose requires a reviewed lift mapping")
@@ -47,7 +49,7 @@ def nominal_mount_observer(root, *, head_profile=None, factory_path=None):
             return candidate(size).base_from_raw(urdf, height)
         return urdf_camera_pose(urdf, "zed_left_camera_frame_optical", height)
 
-    with stationary_lift(panel_endpoint(cfg, "lift"), mapping, .002) as lift:
+    with stationary_lift(lift_url, mapping, .002) as lift:
         def read_mount(eye_size=None):
             stamp, height = lift.read()
             # Capture size only becomes known when the camera replies. The
@@ -76,17 +78,19 @@ def nominal_snapshot_position(observation, before, after):
     return (matrix[:3, :3] @ raw + matrix[:3, 3]).tolist()
 
 
-def _stationary_snapshot(root, cancel):
+def _stationary_snapshot(root, cancel, urls=None):
     import qpsolvers  # Load the deployment libraries before robot kinematics.
     import numpy as np
     from hexfellow_deploy.robotics.hardware.position_stream import (
         MAX_START_VELOCITY_RAD_S, TargetSample, run_stream_hardware,
     )
     from hexfellow_deploy.robotics.hardware.whole_body import RobotMapping
-    from .physical_site import panel_endpoint
     from .position_pick import stationary_lift
 
     cfg = json.loads((root / "configs/local/panel.json").read_text())
+    if urls is None:
+        from .physical_site import panel_endpoint
+        urls = {role: panel_endpoint(cfg, role) for role in ("left", "right", "lift")}
     path = root / cfg["mapping"]
     mapping = RobotMapping.load(path)
     if not mapping.effective_review.get("mapping_checked"):
@@ -95,7 +99,7 @@ def _stationary_snapshot(root, cancel):
     first_q = latest = last_stamps = None
     height = None
     count = 0
-    with stationary_lift(panel_endpoint(cfg, "lift"), mapping, .002) as lift:
+    with stationary_lift(urls["lift"], mapping, .002) as lift:
         def collect(frames, **_):
             nonlocal first_q, latest, last_stamps, height, count
             arms = [frames[side] for side in ("left", "right")]
@@ -120,7 +124,7 @@ def _stationary_snapshot(root, cancel):
                 count += 1
 
         config = SimpleNamespace(arms=("left", "right"), pilot=False, execute=False,
-                                 left_url=panel_endpoint(cfg, "left"), right_url=panel_endpoint(cfg, "right"),
+                                 left_url=urls["left"], right_url=urls["right"],
                                  mapping=path, expected_mapping_sha256=mapping.sha256,
                                  observe_motion=True, shadow_period_s=.02, max_seconds=3.,
                                  cancelled=cancel.is_set, poll=lambda: ("finish",) if count >= 5 else ())
@@ -158,7 +162,7 @@ def preview_settings(path, label):
     return config, side, offset, workspace, selected_tool
 
 
-def build_panel_preview(root, observation, cancel, *, site_path=None, head_profile=None):
+def build_panel_preview(root, observation, cancel, *, urls=None, site_path=None, head_profile=None):
     """Return a model-only trajectory to the physical pixel saved when the operator detected the object."""
     from .nominal_preview import build_preview
 
@@ -174,7 +178,14 @@ def build_panel_preview(root, observation, cancel, *, site_path=None, head_profi
     if head_profile and (source != "head_landmark_candidate" or matrix is None or
                          observation.get("camera_mount_profile") != head_profile or captured_height is None):
         raise ValueError("Detect again with the selected head calibration and stationary lift feedback.")
-    joints, lift_m, stamp = _stationary_snapshot(_deployment_root(root), cancel)
+    deployment = _deployment_root(root)
+    if urls is None and observation.get("nominal_lift_url"):
+        from .physical_site import panel_endpoint
+        cfg = json.loads((deployment / "configs/local/panel.json").read_text())
+        urls = {role: panel_endpoint(cfg, role) for role in ("left", "right", "lift")}
+    if urls is not None and observation.get("nominal_lift_url", urls.get("lift")) != urls.get("lift"):
+        raise ValueError("The confirmed lift changed. Detect and confirm a fresh object.")
+    joints, lift_m, stamp = _stationary_snapshot(deployment, cancel, urls)
     if captured_height is not None and abs(captured_height - lift_m) > .002:
         raise ValueError("Lift height changed after detection. Detect and confirm a fresh object.")
     config, side, offset, workspace, selected_tool = preview_settings(site_path, observation["label"])
@@ -191,7 +202,7 @@ def build_panel_preview(root, observation, cancel, *, site_path=None, head_profi
                                    pixel_rectified_uv=observation.get("pixel_rectified_uv"),
                                    camera_request_monotonic_s=observation.get("capture_monotonic_s"))
     for field in ("eye_size_wh", "camera_serial", "factory_sha256", "camera_mount_source", "camera_mount_profile",
-                  "camera_mount_profile_sha256", "nominal_lift_m", "T_base_from_raw_left"):
+                  "camera_mount_profile_sha256", "nominal_lift_m", "nominal_lift_url", "T_base_from_raw_left"):
         if field in observation:
             plan["target_snapshot"][field] = observation[field]
     plan["encoder_monotonic_s"] = stamp

@@ -164,7 +164,7 @@ class GraspPanelTests(unittest.TestCase):
                 self.assertEqual(state["plan"]["model_trace_m"], [list(START), list(TARGET)])
                 self.assertEqual(state["plan"]["waypoints"][1]["xyz"], list(TARGET))
                 self.assertNotIn("samples", state["plan"])
-                offline.assert_called_with(self.root, snapshot, self.panel.cancel, site_path=self.panel.site_path, head_profile=None)
+                offline.assert_called_with(self.root, snapshot, self.panel.cancel, urls=URLS, site_path=self.panel.site_path, head_profile=None)
                 with self.assertRaisesRegex(ValueError, "Cannot start"):
                     self.submit("start", READY)
         self.vision.assert_called_once()
@@ -207,7 +207,7 @@ class GraspPanelTests(unittest.TestCase):
         with patch("hexfellow_demo.nominal_panel.build_panel_preview", return_value=plan) as offline:
             self.submit("confirm", dict(plan_preview=True, capture_monotonic_s=123.))
             self.assertFalse(self.finished("previewed")["can_start"])
-            offline.assert_called_once_with(self.root, snapshot, self.panel.cancel, site_path=self.panel.site_path, head_profile=None)
+            offline.assert_called_once_with(self.root, snapshot, self.panel.cancel, urls=URLS, site_path=self.panel.site_path, head_profile=None)
         self.camera.preview_details.assert_called_once()
         self.arm.assert_not_called()
 
@@ -231,6 +231,8 @@ class GraspPanelTests(unittest.TestCase):
         self.mount.return_value = nullcontext(read)
         state = self.detect()
         observation = state["observation"]
+        self.mount.assert_called_once_with(self.root, lift_url=URLS["lift"], head_profile="head.json", factory_path="SN123.conf")
+        self.assertEqual(observation["nominal_lift_url"], URLS["lift"])
         self.assertEqual(observation["nominal_base_xyz_m"], [1., 2.1, 3.5])
         self.assertEqual(observation["T_base_from_raw_left"], matrix.tolist())
         self.assertEqual(observation["camera_mount_source"], "head_landmark_candidate")
@@ -299,6 +301,16 @@ class GraspPanelTests(unittest.TestCase):
         self.assertEqual(fresh["range_m"], .51)
         self.arm.assert_not_called()
 
+    def test_factory_detection_without_confirmed_lift_preserves_stereo_and_opens_no_endpoints(self):
+        self.panel.vision.config.update(grasp_uvc_factory_calibration="SN123.conf", grasp_head_calibration="head.json")
+        visual = dict(VISUAL, depth_m=.5, range_m=.51, raw_left_xyz_m=[0., .1, .5])
+        self.camera.preview_details.return_value = None, visual, b"image"
+        self.submit("detect", {"label": "bottle"}, urls={"left": "x7-left", "right": "x7-right"})
+        observation = self.finished("detected")["observation"]
+        self.assertEqual(observation["raw_left_xyz_m"], visual["raw_left_xyz_m"])
+        self.assertIn("confirm the Lift", observation["nominal_position_error"])
+        self.mount.assert_not_called()
+
     def test_missing_mount_feedback_keeps_detected_stereo_point(self):
         self.panel.vision.config["grasp_uvc_factory_calibration"] = "SN123.conf"
         visual = dict(VISUAL, depth_m=.5, range_m=.5, raw_left_xyz_m=[0., 0., .5], capture_monotonic_s=20.)
@@ -320,7 +332,7 @@ class GraspPanelTests(unittest.TestCase):
         self.submit("confirm")
         entered = Event()
 
-        def cancel_preview(root, observation, cancel, *, site_path, head_profile=None):
+        def cancel_preview(root, observation, cancel, *, urls, site_path, head_profile=None):
             entered.set()
             if not cancel.wait(2):
                 raise RuntimeError("test did not cancel the plan")

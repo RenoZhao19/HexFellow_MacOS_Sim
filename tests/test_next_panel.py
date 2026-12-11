@@ -139,6 +139,18 @@ def test_interface_refresh_reuses_cache_and_retains_it_after_error(monkeypatch):
     assert calls == [(['ifconfig'], 2.), (['ifconfig'], 2.)]
 
 
+def test_saved_preview_urls_only_until_first_confirmed_connection(tmp_path):
+    saved = dict(interface='en0', endpoints=dict(lift=dict(address='127.0.0.1', port=8439)))
+    connection = next_panel.Connection(SimpleNamespace(settings=saved, panel_config=tmp_path/'panel.json'), lambda urls: None)
+    assert connection.preview_urls() == {'lift': 'ws://127.0.0.1:8439'}
+    chosen = dict(left='left-checked', right='right-checked')
+    connection.checked = dict(interface='en0', endpoints={}, urls=chosen)
+    connection.confirm()
+    assert connection.preview_urls() == chosen
+    connection.urls = {}  # A new Check invalidates the live connection before it probes.
+    assert connection.preview_urls() == {}
+
+
 def test_endpoints_are_validated_and_scoped(monkeypatch):
     assert next_panel.endpoint(dict(address='fe80::1%en7 ', port='9439'), 'left') == dict(address='fe80::1', port=9439)
     for bad in (dict(address='$(reboot)', port=1), dict(address='fe80::1', port=0), dict(address='fe80::1'), {}):

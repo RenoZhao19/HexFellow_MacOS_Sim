@@ -68,6 +68,18 @@ class HeadMountTests(unittest.TestCase):
         for row in result["head_mount_validation"]["references"]:
             self.assertLess(row["error_mm"], .001)
 
+    def test_reversed_theta_feedback_is_usable_by_the_head_camera(self):
+        from hexfellow_deploy.robotics.hardware.whole_body import RobotMapping
+        from hexfellow_demo.remote_camera import RemoteCamera
+        from time import monotonic
+
+        mapping = RobotMapping({"lift_position_mode": "range_max_minus_sdk", "lift_zero_offset_m": 0.0}, "")
+        height = mapping.lift_position(.122, [0., .422])
+        np.testing.assert_allclose(self.c.base_from_raw(self.urdf, height),
+                                   self.c.base_from_raw(self.urdf, .300))
+        camera = RemoteCamera().with_lift_reader(lambda: (monotonic(), height))
+        self.assertAlmostEqual(camera._height(), .300)
+
     def test_candidate_is_not_refit_to_a_scene_shift_or_diagnostic_correspondences(self):
         shifted = copy.deepcopy(self.marks)
         for row in shifted["marks"]:

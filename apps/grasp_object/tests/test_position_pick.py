@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from time import monotonic, sleep
 from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 from hexfellow_demo.controller import Config, State
 from hexfellow_demo.hardware import MaverSettings
@@ -13,6 +14,35 @@ from hexfellow_demo.position_pick import FixedLift, PickupSource, PositionArm
 
 
 class LiftTests(unittest.TestCase):
+    def test_delayed_periodic_reports_need_a_fresh_pair_then_latch_runtime_timeout(self):
+        device = Mock()
+        mapping = SimpleNamespace(lift_position=lambda pos, limits: pos)
+        # One discovery frame. Later the periodic reports arrive 20 ms apart.
+        available = Mock(side_effect=(True, False, True, True))
+        lift = FixedLift(device, mapping, .002, startup_frame_available=available)
+        ready_before_probe = []
+        def probe():
+            ready_before_probe.append(lift.ready.is_set())
+            if len(ready_before_probe) == 4:
+                raise RuntimeError("timed out waiting for fresh Theta telemetry")
+            return {"position_m": .3, "position_range_m": [0, 1]}
+        device.probe.side_effect = probe
+        with patch.object(lift.stop, "wait"), patch("hexfellow_demo.position_pick.monotonic",
+                                                    side_effect=(0., .4, .42)):
+            lift.collect()
+        self.assertEqual(ready_before_probe, [False, False, False, True])
+        self.assertEqual(lift.sample, (.4, .3))
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            lift.read()
+
+    def test_first_two_reports_already_detect_lift_motion(self):
+        device = Mock()
+        device.probe.side_effect = ({"position_m": x, "position_range_m": [0, 1]} for x in (.3, .31))
+        lift = FixedLift(device, SimpleNamespace(lift_position=lambda pos, limits: pos), .002)
+        lift.collect()
+        with self.assertRaisesRegex(RuntimeError, "moved"):
+            lift.read()
+
     def test_encoder_failure_or_motion_latches(self):
         mapping = SimpleNamespace(lift_position=lambda pos, limits: pos)
         samples = iter((.3, .3, .33))

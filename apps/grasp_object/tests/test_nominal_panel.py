@@ -9,12 +9,15 @@ from unittest.mock import patch
 from hexfellow_demo.nominal_panel import build_panel_preview, nominal_snapshot_position, preview_settings
 
 
+URLS = {"left": "left-check", "right": "right-check", "lift": "lift-check"}
+
+
 class FrozenPreviewTests(unittest.TestCase):
     def test_saved_point_is_preserved_and_legacy_snapshot_cannot_plan(self):
         stop = Event()
         with patch("hexfellow_demo.nominal_panel._stationary_snapshot") as encoders:
             with self.assertRaisesRegex(ValueError, "Detect again"):
-                build_panel_preview(Path("."), dict(label="bottle", range_m=.8, depth_m=.75), stop)
+                build_panel_preview(Path("."), dict(label="bottle", range_m=.8, depth_m=.75), stop, urls=URLS)
             encoders.assert_not_called()
             obs = dict(label="bottle", raw_left_xyz_m=[.15,.28,.71],
                        pixel_rectified_uv=[733,420], capture_monotonic_s=1.)
@@ -23,7 +26,7 @@ class FrozenPreviewTests(unittest.TestCase):
                 (root/"configs/local").mkdir(parents=True)
                 (root/"configs/local/panel.json").write_text("{}")
                 encoders.return_value = list(range(14)), .42, 2.
-                plan = build_panel_preview(root, obs, stop)
+                plan = build_panel_preview(root, obs, stop, urls=URLS)
                 inputs = solve.call_args.kwargs
                 self.assertEqual(inputs["raw_left_xyz_m"], obs["raw_left_xyz_m"])
                 self.assertEqual(inputs["config"].speed_m_s, .025)
@@ -37,12 +40,15 @@ class FrozenPreviewTests(unittest.TestCase):
                 self.assertEqual(plan["target_snapshot"]["pixel_rectified_uv"], obs["pixel_rectified_uv"])
                 self.assertEqual(plan["target_snapshot"]["camera_request_monotonic_s"], 1.)
                 self.assertEqual(plan["encoder_monotonic_s"], 2.)
+                encoders.assert_called_once_with(root, stop, URLS)
+                with self.assertRaisesRegex(ValueError, "confirmed lift changed"):
+                    build_panel_preview(root, dict(obs, nominal_lift_url="old-lift"), stop, urls=URLS)
                 with self.assertRaisesRegex(ValueError, "Lift height changed"):
-                    build_panel_preview(root, dict(obs, nominal_lift_m=.1), stop)
+                    build_panel_preview(root, dict(obs, nominal_lift_m=.1), stop, urls=URLS)
                 self.assertEqual(solve.call_count, 1)
                 stop.set()
                 with self.assertRaisesRegex(RuntimeError, "cancelled"):
-                    build_panel_preview(root, obs, stop)
+                    build_panel_preview(root, obs, stop, urls=URLS)
                 self.assertEqual(encoders.call_count, 2)
 
     def test_candidate_observer_uses_active_eye_mode_and_measured_lift(self):
@@ -62,11 +68,11 @@ class FrozenPreviewTests(unittest.TestCase):
         urdf = PROJECT_ROOT / "robot_resources/urdf/maver_x4_gp80_zed_40deg.urdf"
         expected = Candidate.load(app/profile, app/factory, (1280,720))
         lift = SimpleNamespace(read=Mock(side_effect=[(1.,.42),(2.,.42)]))
-        with patch("hexfellow_demo.position_pick.stationary_lift", return_value=nullcontext(lift)), patch(
-                "hexfellow_demo.physical_site.panel_endpoint", return_value="fixture"):
-            with nominal_mount_observer(app, head_profile=profile, factory_path=factory) as sample:
+        with patch("hexfellow_demo.position_pick.stationary_lift", return_value=nullcontext(lift)) as open_lift:
+            with nominal_mount_observer(app, lift_url=URLS["lift"], head_profile=profile, factory_path=factory) as sample:
                 self.assertEqual(sample(), (1., .42, None))
                 stamp, height, matrix, info = sample((1280,720))
+        self.assertEqual(open_lift.call_args.args[0], URLS["lift"])
         self.assertEqual((stamp, height), (2., .42))
         np.testing.assert_allclose(matrix, expected.base_from_raw(urdf, .42))
         self.assertEqual(info["camera_serial"], "32701991")
@@ -83,15 +89,15 @@ class FrozenPreviewTests(unittest.TestCase):
             root = Path(folder)
             (root/"configs/local").mkdir(parents=True)
             (root/"configs/local/panel.json").write_text("{}")
-            plan = build_panel_preview(root, obs, Event(), head_profile="head.json")
+            plan = build_panel_preview(root, obs, Event(), urls=URLS, head_profile="head.json")
             self.assertEqual(solve.call_args.kwargs["base_from_raw_left"], matrix)
             self.assertEqual(plan["target_snapshot"]["eye_size_wh"], [1280,720])
             self.assertEqual(plan["target_snapshot"]["camera_mount_profile"], "head.json")
             with self.assertRaisesRegex(ValueError, "Detect again"):
-                build_panel_preview(root, obs, Event(), head_profile="other.json")
+                build_panel_preview(root, obs, Event(), urls=URLS, head_profile="other.json")
             del obs["T_base_from_raw_left"]
             with self.assertRaisesRegex(ValueError, "Detect again"):
-                build_panel_preview(root, obs, Event(), head_profile="head.json")
+                build_panel_preview(root, obs, Event(), urls=URLS, head_profile="head.json")
             self.assertEqual(solve.call_count, 1)
 
     def test_partial_site_supplies_installed_tool_and_matching_class_settings(self):

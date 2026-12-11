@@ -239,6 +239,18 @@ class Connection:
         self.urls = {}
         if getattr(args, 'left_url', None):
             self.urls = dict(left=args.left_url, right=args.right_url, lift=args.theta_url)
+        self.ever_confirmed = bool(self.urls)
+
+    def preview_urls(self):
+        """Use saved endpoints for a read-only preview until the first live connection."""
+        if self.urls or self.ever_confirmed:
+            return self.urls.copy()
+        saved = self.settings.get('endpoints', {})
+        urls = {}
+        for role in ROLES:
+            with suppress(ValueError):
+                urls[role] = endpoint_url(endpoint(saved.get(role, {}), role), self.settings.get('interface', ''))
+        return urls
 
     def busy(self):
         return bool(self.worker and self.worker.is_alive())
@@ -386,6 +398,7 @@ class Connection:
             if self.checked is None:
                 raise ValueError('Pass the connection check first')
             self.urls = dict(self.checked['urls'])
+            self.ever_confirmed = True
             # The name of a checked controller recognises it in the next scan.
             for device in self.state['devices']:
                 for key, role in (('arm_host', 'right'), ('lift_host', 'lift')):
@@ -1082,12 +1095,16 @@ class Panel:
             if action not in ('stop', 'supported', 'camera-start', 'camera-stop'):
                 self.require_idle()
             urls = self.connection.urls.copy()
+            settings = self.connection.settings
+            if (action in ('detect', 'confirm', 'plan') and settings.get('grasp_uvc_factory_calibration')
+                    and not settings.get('grasp_uvc_calibration')):
+                urls = self.connection.preview_urls()
             if action in ('plan', 'start') or (action == 'confirm' and body.get('plan_preview') is True):
                 self.require_mapping()
-                # A nominal preview reads the reviewed rig's encoders without taking ownership.
-                # The commissioned trajectory and physical start use the operator-confirmed endpoints.
                 if action == 'start' or self.grasp.status().get('plan_mode') != 'urdf_preview':
                     urls = self.require_connection('lift').copy()
+                elif any(not urls.get(role) for role in ROLES):
+                    raise ValueError('Check and confirm both arms and the lift on the Connection page first')
             self.grasp.submit(action, body, urls)
 
     def stop(self):
