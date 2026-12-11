@@ -73,6 +73,72 @@ def test_a_command_that_never_ends_still_gives_its_output():
         next_panel.run_text(['no-such-program'], 1.)
 
 
+def test_interface_refresh_keeps_status_responsive_and_has_one_worker(monkeypatch):
+    started, release, returned = threading.Event(), threading.Event(), threading.Event()
+    calls, snapshots = [], []
+    old = dict(en0=dict(active=False, ipv6=False))
+    connection = next_panel.Connection(SimpleNamespace(), lambda urls: None)
+    connection.interfaces = old
+
+    def blocked(command, timeout_s):
+        calls.append((command, timeout_s))
+        started.set()
+        release.wait(5.)
+        return 'en14: flags=8863<UP,RUNNING>\n\tinet6 fe80::1%en14\n\tstatus: active\n'
+
+    def request_status():
+        snapshots.append(connection.status())
+        returned.set()
+
+    monkeypatch.setattr(next_panel, 'run_text', blocked)
+    request = threading.Thread(target=request_status, daemon=True)
+    request.start()
+    try:
+        assert started.wait(1.)
+        # Status completes while the local inventory command is still blocked.
+        assert returned.wait(1.)
+        assert snapshots[0]['interfaces'] == old
+        worker = connection.interface_worker
+        assert worker.is_alive() and not connection.busy()
+        for _ in range(10):
+            # Even if the refresh interval elapses, reuse the in-flight worker.
+            with connection.lock:
+                connection.listed_at = -math.inf
+            assert connection.status()['interfaces'] == old
+            assert connection.interface_worker is worker
+        assert calls == [(['ifconfig'], 2.)]
+    finally:
+        release.set()
+        request.join(2.)
+        if connection.interface_worker:
+            connection.interface_worker.join(2.)
+    assert not connection.interface_worker.is_alive()
+    assert connection.interfaces == dict(en14=dict(active=True, ipv6=True))
+
+
+def test_interface_refresh_reuses_cache_and_retains_it_after_error(monkeypatch):
+    connection = next_panel.Connection(SimpleNamespace(), lambda urls: None)
+    calls = []
+
+    def inventory(command, timeout_s):
+        calls.append((command, timeout_s))
+        if len(calls) > 1:
+            raise ValueError('ifconfig unavailable')
+        return 'en14: flags=8863<UP,RUNNING>\n\tinet6 fe80::1%en14\n\tstatus: active\n'
+
+    monkeypatch.setattr(next_panel, 'run_text', inventory)
+    connection.status()
+    connection.interface_worker.join(2.)
+    expected = dict(en14=dict(active=True, ipv6=True))
+    assert connection.status()['interfaces'] == expected
+    assert len(calls) == 1
+    connection.listed_at = -math.inf
+    connection.status()
+    connection.interface_worker.join(2.)
+    assert connection.status()['interfaces'] == expected
+    assert calls == [(['ifconfig'], 2.), (['ifconfig'], 2.)]
+
+
 def test_endpoints_are_validated_and_scoped(monkeypatch):
     assert next_panel.endpoint(dict(address='fe80::1%en7 ', port='9439'), 'left') == dict(address='fe80::1', port=9439)
     for bad in (dict(address='$(reboot)', port=1), dict(address='fe80::1', port=0), dict(address='fe80::1'), {}):

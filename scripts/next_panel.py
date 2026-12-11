@@ -232,6 +232,7 @@ class Connection:
             role: saved.get(role, dict(address='', port=DEFAULT_PORTS[role])) for role in ROLES})
         self.checked = None
         self.interfaces, self.listed_at = {}, -math.inf
+        self.interface_worker = None
         # Endpoints given on the command line were chosen by the operator at launch.
         self.urls = {}
         if getattr(args, 'left_url', None):
@@ -242,14 +243,24 @@ class Connection:
 
     def status(self):
         with self.lock:
-            if time.monotonic()-self.listed_at > 3.:
+            if (time.monotonic()-self.listed_at > 3.
+                    and not (self.interface_worker and self.interface_worker.is_alive())):
                 self.listed_at = time.monotonic()
-                with suppress(ValueError):
-                    self.interfaces = parse_interfaces(run_text(['ifconfig'], 2.))
+                self.interface_worker = threading.Thread(target=self._refresh_interfaces,
+                                                         name='panel-interfaces', daemon=True)
+                self.interface_worker.start()
             return dict(self.state, interface=self.interface, interfaces=self.interfaces, urls=dict(self.urls),
                         confirmed=bool(self.urls), checked=self.checked is not None, leader_port=self.leader_port,
                         leader_ports=sorted(map(str, Path('/dev').glob('cu.usbserial*')))
                         + sorted(map(str, Path('/dev').glob('ttyUSB*'))))
+
+    def _refresh_interfaces(self):
+        # ifconfig can take its full timeout. Keep the last inventory available
+        # to status polling and do not hold the connection lock during this I/O.
+        with suppress(ValueError):
+            interfaces = parse_interfaces(run_text(['ifconfig'], 2.))
+            with self.lock:
+                self.interfaces = interfaces
 
     def set_state(self, **values):
         with self.lock:

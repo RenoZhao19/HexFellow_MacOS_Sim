@@ -142,6 +142,85 @@ def check_scenario(browser, expect, name, settings, output):
     return result
 
 
+def check_dashboard(browser, expect, output):
+    """A stalled read must time out, hide live values and recover on the next read."""
+    from next_hardware_ui import Shared, start_server
+
+    directory = output / 'dashboard-recovery'
+    directory.mkdir(parents=True, exist_ok=True)
+    result = dict(scenario='dashboard-recovery', passed=False, browser_errors=[], blocked_requests=[])
+    shared = Shared()
+    server = start_server(shared, port=0)
+    url = f'http://127.0.0.1:{server.server_port}'
+    context = browser.new_context(viewport={'width': 1440, 'height': 1000})
+    pending, reads = [], []
+    recovering = False
+
+    def publish(value):
+        arm = dict(raw_norm_nm=value, corrected_norm_nm=value / 2)
+        shared.publish(dict(phase='ready', elapsed_s=value, estimator_age_s=.01,
+                            mode='monitor', execute=False, left=arm, right=arm))
+
+    def reads_only(route):
+        request = route.request
+        if request.method != 'GET' or not request.url.startswith(url + '/'):
+            result['blocked_requests'].append(f'{request.method} {request.url}')
+            route.abort()
+        elif request.url.endswith('/favicon.ico'):
+            route.fulfill(status=204)
+        elif request.url.endswith('/state'):
+            reads.append(request.url)
+            if len(reads) == 1 or recovering:
+                publish(1.25 if recovering else 1.)
+                route.continue_()
+            else:
+                # No response: the second request must be aborted by the page.
+                # Hold its retry too, so the disconnected state can be inspected.
+                pending.append(route)
+        else:
+            route.continue_()
+
+    context.route('**/*', reads_only)
+    page = context.new_page()
+    page.on('pageerror', lambda error: result['browser_errors'].append(str(error)))
+    try:
+        page.goto(url, wait_until='domcontentloaded')
+        expect(page.locator('#left-raw')).to_have_text('1.000')
+        page.screenshot(path=str(directory / 'live.png'), full_page=True)
+        expect(page.locator('#phase')).to_have_text('Disconnected', timeout=7000)
+        expect(page.locator('#left-raw')).to_have_text('—')
+        expect(page.locator('#right-raw')).to_have_text('—')
+        page.screenshot(path=str(directory / 'disconnected.png'), full_page=True)
+        # Wait through the page's retry delay, without a Python sleep that would
+        # prevent Playwright's route callbacks from being dispatched.
+        deadline = time.monotonic() + 3
+        while len(pending) < 2 and time.monotonic() < deadline:
+            page.wait_for_timeout(25)
+        if len(pending) < 2:
+            raise AssertionError('The dashboard did not retry its stalled request')
+        recovering = True
+        publish(1.25)
+        pending[-1].continue_()
+        expect(page.locator('#phase')).to_have_text('Ready')
+        expect(page.locator('#left-raw')).to_have_text('1.250')
+        expect(page.locator('#right-raw')).to_have_text('1.250')
+        page.screenshot(path=str(directory / 'recovered.png'), full_page=True)
+        if result['browser_errors'] or result['blocked_requests']:
+            raise AssertionError('Unexpected dashboard error/request; see result.json')
+        result['passed'] = True
+    except Exception as error:
+        result['failure'] = f'{type(error).__name__}: {error}'
+    finally:
+        result['state_requests'] = len(reads)
+        try:
+            context.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+            (directory / 'result.json').write_text(json.dumps(result, indent=2) + '\n')
+    return result
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--output', type=Path, default=ROOT / 'runs/ci-panel')
@@ -164,6 +243,9 @@ def main():
                 result = check_scenario(browser, expect, name, configuration, output)
                 results.append(result)
                 print(f'{name}: {"PASS" if result["passed"] else result.get("failure", "FAIL")}')
+            result = check_dashboard(browser, expect, output)
+            results.append(result)
+            print(f'dashboard-recovery: {"PASS" if result["passed"] else result.get("failure", "FAIL")}')
         finally:
             browser.close()
             (output / 'summary.json').write_text(json.dumps(results, indent=2) + '\n')
