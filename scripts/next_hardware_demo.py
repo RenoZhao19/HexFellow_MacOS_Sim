@@ -89,6 +89,23 @@ def parser():
     p.add_argument("--reference-speed", type=float,
                    help="Largest joint reference speed, rad/s: 0.05-0.40 and 0.30 by default for joint admittance, "
                         "0.05-0.135 and 0.135 for hand admittance, whose hand speed scales with it")
+    reach = p.add_mutually_exclusive_group()
+    reach.add_argument("--reach", type=float, nargs=3, metavar=("X", "Y", "Z"),
+        help="Joint admittance on one arm: once armed, take the tool point in a straight line to this "
+             "base-frame point (m). A push moves the arm off the path; released, it returns and goes on")
+    reach.add_argument("--reach-move", type=float, nargs=3, metavar=("DX", "DY", "DZ"),
+        help="The same reach, its target given as a displacement (m, base axes) from where the tool point is when first armed")
+    p.add_argument("--reach-approach", type=float, nargs=3, default=(0., 0., 0.), metavar=("DX", "DY", "DZ"),
+        help="Pass through the target plus this offset first (m), e.g. 0 0 0.08 to come down onto it")
+    p.add_argument("--reach-tool-offset", type=float, nargs=3, default=(0., 0., 0.), metavar=("X", "Y", "Z"),
+        help="The tool point that reaches the target, from the model TCP in TCP axes (m)")
+    p.add_argument("--reach-speed", type=float, default=.05, help="Peak hand speed along the path, m/s (0.01-0.10)")
+    p.add_argument("--reach-bias", type=Path, metavar="RUN",
+        help="An untouched run of this same reach: its estimate along the path is subtracted, so the "
+             "arm yields to a light push without the estimator's posture error moving it")
+    p.add_argument("--reach-via", type=float, nargs=7, metavar="RAD",
+        help="First move the arm joint by joint to this posture (J1..J7, model radians), then the straight "
+             "line; --reach-move then counts from the tool point at this posture. Use it to start from home")
     p.add_argument("--seconds", type=float, default=120.)
     p.add_argument("--port", type=int, default=8766)
     p.add_argument("--no-browser", action="store_true")
@@ -136,6 +153,29 @@ def validate(p, args):
             p.error("Compliance execution requires fixed-support and estimator-checked confirmations after observation tests")
     if args.replay is not None and not args.replay.is_file():
         p.error("--replay must be an existing NPZ recording")
+    args.reach_plan = None
+    if args.reach is not None or args.reach_move is not None:
+        if not (args.mode == "compliance" and joint and args.arm != "both"
+                and args.lift_position is not None and math.isfinite(args.lift_position)):
+            p.error("A reach needs --mode compliance --admittance joint, one arm and the actual --lift-position")
+        numbers = [*(args.reach or args.reach_move), *args.reach_approach, *args.reach_tool_offset,
+                   *(args.reach_via or ())]
+        if not all(math.isfinite(x) for x in numbers) or not .01 <= args.reach_speed <= .10:
+            p.error("Reach points must be finite and --reach-speed within [0.01, 0.10] m/s")
+        args.reach_plan = dict(target_m=args.reach, move_m=args.reach_move, approach_m=list(args.reach_approach),
+                               tool_offset_m=list(args.reach_tool_offset), hand_speed=args.reach_speed,
+                               via_rad=None if args.reach_via is None else list(args.reach_via))
+        if args.reach_bias is not None:
+            import json
+            from hexfellow_deploy.next.reach import path_bias
+            before = json.loads((args.reach_bias / "invocation.json").read_text())
+            same = {key: value for key, value in (before.get("reach_plan") or {}).items() if key != "bias_nm"}
+            if (same != args.reach_plan or before.get("arm") != args.arm
+                    or Path(before.get("checkpoint") or "").resolve() != Path(args.checkpoint).resolve()):
+                # another model's estimate along the path is not this one's
+                p.error(f"--reach-bias: {args.reach_bias} is not a run of this reach with this arm and checkpoint")
+            with open(args.reach_bias / "diagnostic_samples.jsonl") as rows:
+                args.reach_plan["bias_nm"] = path_bias(map(json.loads, rows), args.arm).tolist()
 
 
 class ModelCoordinates:
@@ -227,16 +267,18 @@ def main(argv=None, console=None):
         nominal_gain_scale=args.nominal_gain_scale, admittance=args.admittance,
         joint_stiffness=args.joint_stiffness, joint_deadband=args.joint_deadband,
         joint_speed_deadband=args.joint_speed_deadband, max_excursion=args.max_excursion,
-        contact_damping=args.contact_damping if args.admittance == "joint" else None)
+        contact_damping=args.contact_damping if args.admittance == "joint" else None,
+        reach=args.reach_plan)
     console, shared = console or Console(), Shared()
     publish = getattr(console, "publish", lambda state: None)
     server = url = None
     result = dict(completed=False, failure="startup incomplete")
     previous_handlers = {}
     report_at = 0.
+    reach_done = False
 
     def report(status):
-        nonlocal report_at
+        nonlocal report_at, reach_done
         console.report(status)
         now = time.monotonic()
         if now < report_at:
@@ -249,7 +291,17 @@ def main(argv=None, console=None):
         if status.get("state") == "hold" and current.get("ready"):
             current["phase"] = "holding"
         current = plain(current)
-        shared.publish(current)
+        reach = current.get("reach")
+        if reach is not None:
+            # The dashboard's status line; the panel reads the reach fields themselves.
+            text = (f"Reach {100*reach['progress']:.0f}%: tool point {1e3*reach['tool_error_m']:.0f} mm from the target"
+                    + (" - arrived, feedback off" if reach["done"] else ""))
+            if reach["done"] and not reach_done:
+                print(text, flush=True)
+            reach_done = reach["done"]
+            shared.publish(dict(current, reason=text))
+        else:
+            shared.publish(current)
         publish(dict(current, dashboard=url))
 
     try:

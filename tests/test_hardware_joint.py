@@ -249,6 +249,18 @@ def test_arm_held_in_place_by_a_hand_does_not_shake(hand_stiffness):
         assert np.ptp(held_by_a_hand(hand_stiffness, contact_damping=1.)[400:760]) > .015
 
 
+@pytest.mark.parametrize("hand_stiffness", [20., 50., 200., 600.])
+def test_arm_with_soft_springs_held_by_a_hand_does_not_come_back_against_it(hand_stiffness):
+    # 5 Nm/rad on joints 1 to 4, as used for a light hand (2026-12-11).
+    travel = held_by_a_hand(hand_stiffness, stiffness=(5., 5., 5., 5., 3., 3., 3.))
+    held = travel[400:760]
+    assert held.mean() < -.1  # it yielded
+    steps = np.diff(held)
+    assert not np.any(steps > 2e-5)  # and never moves back towards the hand
+    assert np.ptp(travel[610:760]) < .002
+    np.testing.assert_allclose(travel[1000:], 0., atol=3e-3)  # back after the release
+
+
 def test_goal_is_the_held_reference_and_the_arm_returns_to_it():
     # The servo rests 0.015 rad short of its reference; a 0.04 s servo follows the target.
     droop = np.r_[np.zeros(7), -.015, .012, .006, -.005, 0., 0., 0.]

@@ -67,6 +67,17 @@ GOAL_GAP_RAD = .05
 # and 3 still did with 60 ms more delay; 4 is used. The return of a released arm
 # keeps the weaker damper.
 CONTACT_DAMPING = 4.
+# That damper is taken from the default springs when softer ones are chosen. A
+# spring's own damper falls with it, and with 5 Nm/rad on joints 1 to 4 a held push
+# again had the arm yield and come back at the 0.3 rad/s speed limit, 0.05 to 0.1 rad
+# every 0.5 to 0.8 s (2026-12-11, runs/next_hw_reach_home_04 and the panel session of
+# 07:03). The simulation above reproduces it, 0.06 to 0.09 rad for hands of 20 to
+# 600 Nm/rad, and is steady with the default springs' damper for hands up to 200.
+# For a stiffer hand the torque dips below the deadband for a moment and the weak
+# damper of a released joint throws the arm back; the contact damper therefore
+# stays for this long after the torque has left the deadband. 0.1 s was enough in
+# the simulation. A released arm starts its return that much later.
+CONTACT_MEMORY_S = .15
 
 
 def _vector(value, size, name, *, positive=False):
@@ -89,6 +100,7 @@ class JointAdmittance:
     ``torque_on_robot14`` has the physical on-robot sign: the NEGATIVE of
     motor-minus-free-torque, after the runner's frozen bias. ``enabled=False``
     zeroes the disturbance and lets the springs return; it is not a stop.
+    ``goal`` may be replaced between steps: a planned reach moves it along its path.
     A nonfinite input or a sample gap above 50 ms latches this instance.
     """
 
@@ -115,6 +127,8 @@ class JointAdmittance:
         self._k = np.tile(self.stiffness, 2)
         self._m = self._k / frequency**2
         self._d = 2 * ratio * self._k / frequency
+        self._contact_d = self.contact_damping * 2 * ratio * np.maximum(
+            self._k, np.tile(STIFFNESS_NM_RAD, 2)) / frequency
         self._band = np.tile(self.deadband, 2)
         self._speed_band = np.tile(self.speed_deadband, 2)
         self._low = self._high = None
@@ -166,7 +180,7 @@ class JointAdmittance:
             raise ValueError(f"The held reference is more than {GOAL_GAP_RAD:.2f} rad from the measured arm")
         self.goal = goal.copy()
         self.offset, self.velocity, self._filtered = np.zeros(14), np.zeros(14), np.zeros(14)
-        self._speed = np.zeros(14)
+        self._speed, self._contact = np.zeros(14), np.zeros(14)
         self._last_time = float(time_s)
         self._started = True
         return self.goal.copy()
@@ -198,7 +212,8 @@ class JointAdmittance:
         beyond = np.sign(self._filtered) * np.maximum(np.abs(self._filtered) - band, 0.)
         drive = np.where(self.active, beyond, 0.) if enabled else np.zeros(14)
         contact = np.minimum(np.abs(drive) / np.maximum(self._band, 1e-9), 1.)
-        damping = self._d * (1. + (self.contact_damping - 1.) * contact)
+        contact = self._contact = np.maximum(contact, self._contact * math.exp(-dt / CONTACT_MEMORY_S))
+        damping = self._d + (self._contact_d - self._d) * contact
         # Backward Euler: stable for any positive spring, damper and mass.
         velocity = ((self._m * self.velocity + dt * (drive - self._k * self.offset))
                     / (self._m + dt * damping + dt * dt * self._k))

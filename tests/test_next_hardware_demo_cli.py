@@ -112,6 +112,12 @@ def test_route_required_and_mutually_exclusive(route, checkpoint):
     (["--check", "--nominal-gain-scale", "0.2"], "--nominal-gain-scale must be within"),
     (["--check", "--max-force", "20", "--force-deadband", "20"], "below --max-force"),
     (["--check", "--force-deadband", "nan"], "--force-deadband must be within"),
+    (["--check", "--mode", "compliance", "--reach", ".5", "-.3", ".8"], "A reach needs"),
+    (["--check", "--mode", "compliance", "--arm", "both", "--lift-position", ".3", "--reach-move", ".1", "0", "0"],
+     "A reach needs"),
+    (["--check", "--lift-position", ".3", "--reach", ".5", "-.3", ".8"], "A reach needs"),
+    (["--check", "--mode", "compliance", "--lift-position", ".3", "--reach", ".5", "-.3", ".8", "--reach-speed", ".2"],
+     "--reach-speed within"),
 ])
 def test_invalid_options_reject_before_startup(flags, message, checkpoint, capsys):
     parser = cli.parser()
@@ -217,3 +223,44 @@ def test_joint_admittance_is_the_default_and_needs_no_lift_coordinate(checkpoint
     hand = parser.parse_args(["--checkpoint", str(checkpoint), "--check", "--admittance", "hand"])
     cli.validate(parser, hand)
     assert hand.reference_speed == .135
+
+
+def test_reach_options_become_the_plan_given_to_the_session(checkpoint):
+    parser = cli.parser()
+    args = parser.parse_args(["--checkpoint", str(checkpoint), "--check", "--mode", "compliance", "--arm", "left",
+                              "--lift-position", ".3", "--reach-move", ".1", "0", "-.05",
+                              "--reach-approach", "0", "0", ".08", "--reach-tool-offset", "0", "0", ".02"])
+    cli.validate(parser, args)
+    assert args.reach_plan == dict(target_m=None, move_m=[.1, 0., -.05], approach_m=[0., 0., .08],
+                                   tool_offset_m=[0., 0., .02], hand_speed=.05, via_rad=None)
+    plain = parser.parse_args(["--checkpoint", str(checkpoint), "--check", "--mode", "compliance"])
+    cli.validate(parser, plain)
+    assert plain.reach_plan is None
+
+
+def test_reach_bias_is_the_estimate_along_the_path_of_an_earlier_run_of_the_same_reach(checkpoint, tmp_path):
+    import json
+    reach = ["--checkpoint", str(checkpoint), "--check", "--mode", "compliance", "--arm", "left",
+             "--lift-position", ".3", "--reach-move", ".1", "0", "-.05", "--reach-bias", str(tmp_path)]
+    parser = cli.parser()
+    first = parser.parse_args(reach[:-2])
+    cli.validate(parser, first)
+    (tmp_path / "invocation.json").write_text(json.dumps(dict(arm="left", reach_plan=first.reach_plan,
+                                                              checkpoint=str(checkpoint))))
+    with open(tmp_path / "diagnostic_samples.jsonl", "w") as rows:
+        for progress in (0., .5, 1.):
+            rows.write(json.dumps(dict(reach=dict(progress=progress),
+                                       left=dict(filtered_torque_nm=[4 * progress, 0, 0, 0, 0, 0, 0]))) + "\n")
+    args = parser.parse_args(reach)
+    cli.validate(parser, args)
+    table = args.reach_plan["bias_nm"]
+    assert len(table) == 101 and table[25][0] == pytest.approx(1.) and table[100][0] == 4.
+    # Another move, the other arm or another model: that run's estimate is not this path's.
+    other_model = tmp_path / "other.pt"
+    other_model.write_bytes(Path(checkpoint).read_bytes())
+    for other in (["--reach-move", ".1", "0", "-.06"], ["--arm", "right"], ["--checkpoint", str(other_model)]):
+        with pytest.raises(SystemExit):
+            cli.validate(parser, parser.parse_args(reach + other))
+    with pytest.raises(SystemExit):
+        parser.parse_args(["--checkpoint", str(checkpoint), "--check", "--reach", "1", "2", "3",
+                           "--reach-move", "1", "2", "3"])

@@ -68,7 +68,7 @@ class DemoEngine:
                  max_force=None, force_deadband=None, rezero_after_arming=False,
                  max_rotation=None, nominal_gain_scale=None, admittance="hand",
                  joint_stiffness=None, joint_deadband=None, max_excursion=None,
-                 joint_speed_deadband=None, contact_damping=None):
+                 joint_speed_deadband=None, contact_damping=None, reach=None):
         if admittance not in ("hand", "joint"):
             raise ValueError("admittance must be hand or joint")
         # Both arms may yield only joint by joint; the hand-goal solver moves one.
@@ -109,6 +109,20 @@ class DemoEngine:
             self.controller = controller_factory(lift_position, selected_arm=arm,
                 profile_directory=profile_directory, gate_on=gate_on, gate_off=gate_off,
                 **{name: value for name, value in chosen.items() if value is not None})
+        # A planned reach, see reach.py: dict(target_m or move_m, approach_m, tool_offset_m,
+        # hand_speed, via_rad, bias_nm). target_m is the tool point's goal in base metres; move_m is
+        # the same goal given as a displacement from where the tool point is at the first
+        # arming, or at via_rad, the selected arm's posture to move to first, joint by joint.
+        self.reach, self.plan, self.kinematics, self.reach_target = reach, None, None, None
+        self.reach_bias = None  # 7 Nm, what is subtracted from the estimate at this point of the path
+        if reach is not None:
+            if not joint or arm == "both" or lift_position is None:
+                raise ValueError("A reach needs joint admittance on one arm and the lift position")
+            from hexfellow_deploy.robot.assembly import load_assembly
+            from hexfellow_deploy.robot.kinematics import Kinematics
+            from hexfellow_deploy.robot.upstream import PROJECT_ROOT
+            self.kinematics = Kinematics(PROJECT_ROOT/"robot_resources/urdf/maver_x4_gp80_zed_40deg.urdf",
+                                         load_assembly(PROJECT_ROOT/"configs/robot/maver_gp80.yaml"))
         self.controller_started = False
         self.controller_warmed = mode == "monitor"
         self.controller_active = False
@@ -137,6 +151,7 @@ class DemoEngine:
             self.controller_active = False
             self.goal_q = None
             self.settle = None
+            self.plan = None  # arming again plans a new reach from where the arm then is
         self.generation = generation
         for side in SIDES:
             received = self.sampler.frames[side]
@@ -214,6 +229,35 @@ class DemoEngine:
             record["ik_failure"] = failure
         return record
 
+    def _plan_reach(self, q14, goal14, bounds):
+        from .reach import Reach
+        reach = self.reach
+        via = None if reach.get("via_rad") is None else np.asarray(reach["via_rad"], dtype=float)
+        if self.reach_target is None:
+            base = np.array(q14, dtype=float)
+            if via is not None:
+                base[PARTS[self.arm]] = via
+            self.reach_target = (np.asarray(reach["target_m"], dtype=float) if reach.get("target_m") is not None
+                                 else self._tool(base)+np.asarray(reach["move_m"], dtype=float))
+        target = self.reach_target
+        approach = np.asarray(reach.get("approach_m") or np.zeros(3), dtype=float)
+        points = [target] if not approach.any() else [target+approach, target]
+        edges = {}
+        if all(side in bounds for side in SIDES):
+            edges = {name+"14": np.r_[bounds["left"][name], bounds["right"][name]] for name in ("low", "high")}
+        return Reach.plan(self.kinematics, self.arm, self.lift_position, q14, goal14, points,
+                          tool_offset=reach.get("tool_offset_m") or (0., 0., 0.),
+                          hand_speed=reach.get("hand_speed") or .05,
+                          joint_speed=.5*self.controller.reference_speed,
+                          via=via, via_speed=.65*self.controller.reference_speed, **edges)
+
+    def _tool(self, q14):
+        """The measured tool point, base metres."""
+        from hexfellow_deploy.robot.joints import JOINTS
+        self.kinematics.update(dict(zip(JOINTS, np.r_[self.lift_position, q14])))
+        pose = self.kinematics.pose(self.arm)
+        return pose.translation+pose.rotation@np.asarray(self.reach.get("tool_offset_m") or np.zeros(3), dtype=float)
+
     def _retake_bias(self, sample, residual):
         """One armed, feedback-off grid; returns its residual against the bias in force.
 
@@ -254,6 +298,8 @@ class DemoEngine:
                     target = self.controller.start(sample["q"], sample["qdot"], sample["time_s"],
                         reacquire=self.controller_started, reference14=target)
                     self.goal_q = target.copy()
+                    if self.reach is not None:
+                        self.plan = self._plan_reach(sample["q"], target, packet.get("bounds") or {})
                 else:
                     target = self.controller.start(sample["q"], sample["qdot"], sample["time_s"],
                         reacquire=self.controller_started)
@@ -268,9 +314,19 @@ class DemoEngine:
                 if hasattr(self.controller, "set_bounds") and all(side in bounds for side in SIDES):
                     self.controller.set_bounds(*(np.r_[bounds["left"][edge], bounds["right"][edge]]
                                                  for edge in ("low", "high")))
+                if self.plan is not None and not settling:
+                    self.goal_q = self.controller.goal = self.plan.step(
+                        sample["time_s"]-self.controller_time, self.controller.offset, sample["q"])
                 # Motor-minus-free is reaction torque; negate for on-robot load.
+                torque = -corrected
+                if self.plan is not None and self.reach.get("bias_nm") is not None:
+                    # what the untouched arm's estimate is at this point of the path
+                    from .reach import bias_at
+                    self.reach_bias = bias_at(self.reach["bias_nm"], self.plan.progress)
+                    torque[PARTS[self.arm]] -= self.reach_bias
                 target, control_status = self.controller.step(sample["q"], sample["qdot"],
-                    -corrected, sample["time_s"], enabled=not settling, control_time_s=self.clock())
+                    torque, sample["time_s"], control_time_s=self.clock(),
+                    enabled=not settling and not (self.plan is not None and self.plan.feedback_off))
             self.controller_time = sample["time_s"]
             finished = self.clock()
             if not 0 <= finished-sample["time_s"] <= .04:
@@ -300,6 +356,10 @@ class DemoEngine:
             sampling="causal host-receive 100 Hz grid; age <=25 ms; inter-arm skew <=10 ms",
             feedback_times=sample.get("feedback_times"), feedback_ages=sample.get("feedback_ages"),
             q=sample["q"], qdot=sample["qdot"], target=target)
+        if self.plan is not None:
+            status["reach"] = dict(progress=self.plan.progress, done=self.plan.done,
+                                   bias_nm=None if self.reach_bias is None else self.reach_bias.tolist(),
+                                   tool_error_m=float(np.linalg.norm(self._tool(sample["q"])-self.reach_target)))
         if last.get("motion_direction") is not None:
             # The one model input that is not in this row: it depends on the rows before it.
             status["motion_direction"] = last["motion_direction"]
@@ -404,7 +464,7 @@ class PositionStreamSource:
                  max_force=None, force_deadband=None, rezero_after_arming=False,
                  max_rotation=None, nominal_gain_scale=None, admittance="hand",
                  joint_stiffness=None, joint_deadband=None, max_excursion=None,
-                 joint_speed_deadband=None, contact_damping=None):
+                 joint_speed_deadband=None, contact_damping=None, reach=None):
         self.mapping, self.clock = mapping, clock
         self.mode, self.arm = mode, arm
         self.context = mp.get_context("spawn")
@@ -418,7 +478,7 @@ class PositionStreamSource:
             rezero_after_arming=rezero_after_arming, max_rotation=max_rotation,
             nominal_gain_scale=nominal_gain_scale, admittance=admittance,
             joint_stiffness=joint_stiffness, joint_deadband=joint_deadband, max_excursion=max_excursion,
-            joint_speed_deadband=joint_speed_deadband, contact_damping=contact_damping))
+            joint_speed_deadband=joint_speed_deadband, contact_damping=contact_damping, reach=reach))
         self.process = self.context.Process(target=_worker,
             args=(str(checkpoint), options, self.incoming, self.outgoing, self.stopped), daemon=True)
         self.last = self.fault = None

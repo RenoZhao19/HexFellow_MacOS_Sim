@@ -307,6 +307,175 @@ brake or the tracking check ends a session when a hand moves a joint quickly, an
 how far the arm rests from its goal after a release. Start with the defaults and
 one arm.
 
+## Demo 2b: a planned reach that yields to a push and returns to its path
+
+Demo 2 with a goal that moves. Once armed, the selected arm takes its tool point in
+a straight line to a target; the reference sent is
+
+```
+planned joint path at the plan clock  +  the joint admittance offset of Demo 2
+```
+
+- **Path.** Solved once, when Enter arms the session, from the measured posture:
+  the tool point moves along a straight line (through `target + approach` first, when
+  an approach offset is given) and the hand keeps the orientation it has. Each leg
+  starts and ends at rest. The path is applied as joint travel from the held
+  reference, so the measured tool point, servo droop included, is what arrives.
+- **Push.** The springs of Demo 2 act about the moving goal. A push moves the arm
+  off the path; when it ends, the arm comes back to the path by itself.
+- **Clock.** The plan clock slows as the admittance offset grows and stands still
+  above 0.06 rad on any joint (about 3 cm at the hand; a firm push gives 0.2 to
+  0.3 rad), so a pushed arm returns to where it left the path and goes on from there.
+- **Arrival.** When the path has ended and the offset has stayed below 0.03 rad for
+  0.3 s (nobody is pushing) the feedback is switched off and the springs close
+  what is left of the offset. Below 0.002 rad the reach is done and the arm holds
+  the target: this is the moment to close a gripper. Nothing else is checked.
+
+```bash
+.venv/bin/python scripts/next_hardware_demo.py --hardware --execute --mode compliance \
+  --arm right --checkpoint "$NEXT_CHECKPOINT" --robot-mapping "$NEXT_MAPPING" \
+  --left-url "$NEXT_LEFT_URL" --right-url "$NEXT_RIGHT_URL" \
+  --confirm-zero-checked --confirm-workspace-clear --confirm-estop-ready \
+  --confirm-fixed-support --confirm-estimator-checked --rezero-after-arming \
+  --lift-position "$NEXT_LIFT_M" --reach-move 0.10 -0.03 -0.05 --reach-approach 0 0 0.05 \
+  --seconds 120 --output runs/next_hw_reach_right_01
+```
+
+| Option | Meaning |
+|---|---|
+| `--reach X Y Z` | Target of the tool point, robot base frame, metres (for a target from the camera). |
+| `--reach-move DX DY DZ` | The same target as a displacement from where the tool point is at the first Enter. |
+| `--reach-approach DX DY DZ` | Go through `target + offset` first; default none. |
+| `--reach-tool-offset X Y Z` | The point that reaches the target, from the model TCP in TCP axes; default the TCP. |
+| `--reach-speed` | Peak hand speed, 0.01 to 0.10 m/s, default 0.05. Joints stay below half the reference speed. |
+| `--reach-bias RUN` | An untouched, finished run of this same reach. Its estimate along the path is subtracted, so soft springs (`--joint-stiffness 5 5 5 5 3 3 3`) and the default deadband can be used. |
+| `--reach-via J1..J7` | First move joint by joint to this arm posture (model rad), then the line; `--reach-move` counts from the tool point there. From home (arm straight down) no straight hand line leads forward, so start there with a via posture. |
+
+`--lift-position` is the lift's actual coordinate in model metres: the base-frame
+target depends on it. Space holds the arm where it is; Enter then plans a new reach
+from there to the same target. The dashboard's status line and each row of
+`diagnostic_samples.jsonl` carry `reach.progress`, `reach.done` and
+`reach.tool_error_m`, the distance of the measured tool point from the target. A
+target the arm cannot reach with its present hand orientation, or a path that leaves
+the joint bounds, ends the session when Enter is pressed, before any motion.
+
+### From home
+
+Both arms hanging straight down is easy to return to between tries. From there:
+
+```bash
+.venv/bin/python scripts/next_hardware_demo.py --hardware --execute --mode compliance \
+  --arm right --checkpoint "$NEXT_CHECKPOINT" --robot-mapping "$NEXT_MAPPING" \
+  --left-url "$NEXT_LEFT_URL" --right-url "$NEXT_RIGHT_URL" \
+  --confirm-zero-checked --confirm-workspace-clear --confirm-estop-ready \
+  --confirm-fixed-support --confirm-estimator-checked --rezero-after-arming --lift-position 0.3 \
+  --joint-stiffness 5 5 5 5 3 3 3 --reach-bias runs/next_hw_reach_home_01 \
+  --reach-via -1.728 1.282 -1.198 1.79 -0.166 0.364 0.13 \
+  --reach-move 0.15 0 -0.05 --reach-approach 0 0 0.05 --output runs/next_hw_reach_home_03
+```
+
+The via posture is one the right arm was in on 2026-12-11 (`runs/next_hw_reach_pose_01`),
+hand in front at (0.40, -0.14, 0.82) m. The arm rises to it joint by joint in about
+17 s (the tool point stays between y = -0.28 and -0.14 m and above its start), then
+goes 15 cm forward and 5 cm down in straight lines; 28 s in all. In the simulation a
+3 s push on either part carried the hand 8 to 16 cm, the plan waited, and the arm
+was back on it 0.9 s after the release. `next_reach.py preview home --reach-via ...`
+draws it.
+
+On the robot on 2026-12-11 (`runs/next_hw_reach_home_01` untouched, `_02` pushed six
+times): every push carried the hand 6 to 16 cm, the plan waited, and the arm was
+back within the following lag of the plan about 1 s after the release. Two things
+were corrected afterwards and are not yet measured:
+
+- The bias is taken at home, where gravity loads no joint. With the arm raised the
+  untouched estimate reached 4.6 Nm on joints 1 and 2 and 2.6 Nm on joint 4, above
+  the default deadband, which moved the arm 0.04 rad and slowed the plan; with the
+  5 Nm/rad springs wanted for a light hand it would move it 0.3 rad. That error is
+  the same within 0.3 Nm at the same progress in both runs, so `--reach-bias RUN`
+  takes it from an untouched run of the same reach (`path_bias` in `reach.py`, 101
+  rows against progress) and subtracts it. Replayed on `_01` itself, the samples
+  past the default deadband fall from 72% to none. The run given must be untouched,
+  of the same arm and reach options, and must have finished; default springs are
+  the ones to record it with.
+- The servos sag with the arm held out: both runs ended 21 mm from the target
+  (J1 0.025 rad, J4 0.008 rad low). After arrival the command is now moved by the
+  measured joint error (`SAG_TIME_S`, `SAG_MAX_RAD` in `reach.py`).
+
+With both in place (`runs/next_hw_reach_home_03` untouched, `_04` pushed, 5 Nm/rad on
+joints 1 to 4, default deadband, `--reach-bias runs/next_hw_reach_home_01`):
+
+- Untouched, the offset stayed below 0.016 rad and the reach was done 29.8 s after
+  arming, as planned. The tool point was 20.6 mm from the target at arrival, 3.4 mm
+  1 s later and 0.04 mm at the end.
+- Six pushes of 7 to 11 Nm on joints 1 and 2 (13 to 21 Nm with the default springs)
+  moved a joint 0.11 to 0.24 rad and the hand up to 18 cm. The plan waited each time,
+  the offset had closed 0.8 s or less after the release, and the tool point ended
+  0.2 mm from the target.
+- After arrival the feedback is off: a push then works against the position servo.
+  In `_04` such a push moved the hand 14 cm; it came back to 0.2 mm.
+
+- In `_04` the arm did not stay where the hand held it: it yielded and came back at
+  the 0.3 rad/s speed limit, 0.05 to 0.1 rad every 0.5 to 0.8 s. The panel session of
+  the same morning with the same springs and the direction model did the same, so
+  it is the springs, not the reach: a spring's damper falls with it. The contact
+  damper is now the default springs' (`CONTACT_MEMORY_S` in `hardware_joint.py` has
+  the rest). Simulated only; a light push then carries the hand 9 to 12 cm and the
+  arm is back on the plan 0.7 to 0.8 s after the release.
+
+All four reach runs used `runs/next_hw_20261208_qv/best.pt`, not the panel's
+`checkpoints/qv_dir_script_teleop_1210/best.pt`. `--reach-bias` refuses a run made
+with another checkpoint: its estimate along the path is another one.
+
+### First test on the robot: arm only
+
+1. Park the arm where the reach should start and record it without moving anything
+   (a monitor session sends no command). Stop it after Ready.
+
+   ```bash
+   .venv/bin/python scripts/next_hardware_demo.py --hardware --mode monitor \
+     --checkpoint "$NEXT_CHECKPOINT" --robot-mapping "$NEXT_MAPPING" \
+     --left-url "$NEXT_LEFT_URL" --right-url "$NEXT_RIGHT_URL" --output runs/next_hw_reach_pose_01
+   ```
+
+2. Plan from that posture, offline, and look at `reach_preview.png` in the same folder:
+   where the tool point is now, the two legs, the duration and each joint's travel.
+   A target out of reach is reported here instead of at Enter.
+
+   ```bash
+   .venv/bin/python scripts/next_reach.py preview runs/next_hw_reach_pose_01 --arm right \
+     --reach-move 0.10 -0.03 -0.05 --reach-approach 0 0 0.05
+   ```
+
+3. Run the reach command above without moving the arm in between. Do one run
+   untouched, then one with a push of a few seconds partway along and a release.
+4. Draw each run. Orange is pushed, green dotted is done. The terminal lists each
+   push: how far the tool point was carried off the plan, how far it still was 1 s
+   after the release, and where the plan clock stood while it was held.
+
+   ```bash
+   .venv/bin/python scripts/next_reach.py plot runs/next_hw_reach_right_01
+   ```
+
+What stands behind it:
+
+- `tests/test_next_reach.py`: the robot model plans; the arm is a synthetic servo
+  (0.04 s lag, 0.005 to 0.015 rad droop) behind the session's shaper. Untouched, the
+  tool point stays within 1.2 mm of the two lines and arrives. Pushed for 3 s with
+  11 / 9 / 6 / 5 Nm on joints 1 to 4, it is carried 12 cm off the path, the clock
+  stands still, it is back within 3 mm of the path 1 s after the release having
+  advanced by 2%, and it arrives. A push in the last half second delays the
+  arrival until the arm is back. An estimate that stays 0.9 Nm outside the deadband
+  of joint 1 for the whole motion carries the arm beside the path and slows the
+  reach, and the arm still arrives, because the feedback is off at the end.
+- The real estimator worker process driven in real time by the same synthetic
+  servo: planned at arming (5 ms) and finished without a deadline fault.
+
+Not known until a session on the robot: how far the tool point rests from the
+target (the synthetic servo's droop is the same everywhere along the path; the real
+one's is not), and how the estimate behaves along a reach faster than the pushes
+recorded so far. The camera target and the gripper of the grasp demo are not
+connected to this yet.
+
 ## Demo 3: fixed hand goal, yield and return (`--admittance hand`)
 
 Every stop of 2026-12-07 and 2026-12-08 on the yielding arm came from this route's
@@ -659,6 +828,8 @@ lag, release behavior and worst errors; a single aggregate RMSE is insufficient.
 | `src/hexfellow_deploy/next/live.py` | Strict checkpoint loading, causal sampling and online inference. |
 | `src/hexfellow_deploy/next/hardware_runtime.py` | Spawned worker, frozen bias, state/freshness and source adapter. |
 | `src/hexfellow_deploy/next/hardware_joint.py` | Joint-by-joint admittance; no kinematics or solver. |
+| `src/hexfellow_deploy/next/reach.py` | Planned straight-line reach: the path, its clock and the pause while pushed. |
+| `scripts/next_reach.py` | Reach preview from a recorded posture, and the plot of a finished reach session. |
 | `src/hexfellow_deploy/next/hardware_cartesian.py` | Fixed-goal hand admittance, measured goal capture and owned IK. |
 | `src/hexfellow_deploy/next/compliance.py` | Virtual dynamics copied unchanged from `main`. |
 | `src/hexfellow_deploy/robotics/hardware/position_stream.py` | Frank's existing transport, extended with optional feedback hooks and mapping-revision checking. |
